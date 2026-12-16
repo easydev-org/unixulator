@@ -71,6 +71,12 @@ impl PtraceTrap {
                 Ok(())
             });
         }
+        // Detect a Go binary (its runtime reads argc from 0(%rsp); C crt needs
+        // entry %rsp == 8 mod 16). Scan the file for the Go buildinfo magic.
+        let is_go = std::fs::read(prog).ok().map(|b| {
+            b.windows(14).any(|w| w == b"\xff Go buildinf:")
+                || b.windows(9).any(|w| w == b"go1.")
+        }).unwrap_or(false);
         let child = cmd.spawn()?;
         let main_tid = child.id() as i32;
         let mut status = 0i32;
@@ -102,12 +108,18 @@ impl PtraceTrap {
                     // that read 0(%rsp) (netbsd shared _rt0_amd64) also see argc.
                     let argc_ptr = r.rsp;
                     r.rdi = argc_ptr;
-                    if std::env::var_os("UX_ALIGN").is_some() {
-                        let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, main_tid, argc_ptr as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
-                        r.rsp = argc_ptr - 8;
-                        unsafe { libc::ptrace(libc::PTRACE_POKEDATA, main_tid, (argc_ptr-8) as *mut libc::c_void, w as *mut libc::c_void); }
-                    } else {
+                    if is_go {
+                        // Go runtime reads argc from 0(%rsp).
                         r.rsp = argc_ptr;
+                    } else {
+                        // C crt: entry %rsp must be 8 (mod 16) so its
+                        // `push rbp; call` yields a 16-aligned frame for movaps.
+                        // Put argc at the new rsp too so 0(%rsp)/0(%rdi) agree.
+                        let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, main_tid,
+                            argc_ptr as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                        r.rsp = argc_ptr - 8;
+                        unsafe { libc::ptrace(libc::PTRACE_POKEDATA, main_tid,
+                            (argc_ptr - 8) as *mut libc::c_void, w as *mut libc::c_void); }
                     }
                     libc::ptrace(
                         libc::PTRACE_SETREGS,
