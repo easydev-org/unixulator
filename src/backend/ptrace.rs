@@ -166,9 +166,28 @@ impl PtraceTrap {
                     let argc_ptr = r.rsp;
                     r.rdi = argc_ptr;
                     if guest.eq_ignore_ascii_case("netbsd") && !is_go {
-                        // NetBSD crt _start: mov %rbx,%rsi; uses %rsi as the initial
-                        // stack (argv/auxv). The NetBSD kernel sets %rbx=stack ptr.
-                        r.rbx = argc_ptr;
+                        // NetBSD crt _start: mov %rbx,%rsi then reads a `struct ps_strings`
+                        // at %rbx: +0x0 ps_argvstr, +0x8 ps_nargvstr, +0x10 ps_envstr,
+                        // +0x18 ps_nenvstr. Build it in scratch stack below argc and set
+                        // %rbx to it; %rdx (cleanup/atexit fn) = 0.
+                        let peek = |a: u64| -> u64 {
+                            libc::ptrace(libc::PTRACE_PEEKDATA, main_tid, a as *mut libc::c_void, 0 as *mut libc::c_void) as u64
+                        };
+                        let poke = |a: u64, v: u64| {
+                            libc::ptrace(libc::PTRACE_POKEDATA, main_tid, a as *mut libc::c_void, v as *mut libc::c_void);
+                        };
+                        let argc = peek(argc_ptr);
+                        let argv_ptr = argc_ptr + 8;
+                        let envp_ptr = argv_ptr + (argc + 1) * 8;
+                        let mut envc = 0u64;
+                        while envc < 4096 && peek(envp_ptr + envc * 8) != 0 { envc += 1; }
+                        let ps = (argc_ptr - 0x40) & !0xf;
+                        poke(ps, argv_ptr);       // ps_argvstr
+                        poke(ps + 8, argc);       // ps_nargvstr
+                        poke(ps + 16, envp_ptr);  // ps_envstr
+                        poke(ps + 24, envc);      // ps_nenvstr
+                        r.rbx = ps;
+                        r.rdx = 0;
                         r.rsp = argc_ptr;
                     } else if is_go {
                         // Go runtime reads argc from 0(%rsp).
