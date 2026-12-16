@@ -3,7 +3,7 @@
 //!
 //! Two backends behind one translation core:
 //!   * **base-linux** (`backend::ptrace`): ptrace supervisor over a native Linux
-//!     guest — this is what runs on a dev/CI Linux host today.
+//!     guest — what runs on a dev/CI Linux host today.
 //!   * **easyos** (future): the same core driven by the easyos fault supervisor
 //!     (`SET_SUPERVISOR`/`FAULT_INFO`/`TASK_RESUME`).
 //!
@@ -14,7 +14,7 @@ mod translate;
 mod trap;
 
 use backend::ptrace::PtraceTrap;
-use translate::HostConsole;
+use translate::{HostConsole, HostFs, Linuxulator};
 use trap::Trap;
 
 fn usage() -> ! {
@@ -28,7 +28,7 @@ fn main() {
         usage();
     }
     let prog = argv.remove(1);
-    let args = argv; // remaining argv (argv[0] stays the program name for Command)
+    let args = argv;
 
     let mut trap = match PtraceTrap::spawn(&prog, &args) {
         Ok(t) => t,
@@ -37,10 +37,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut console = HostConsole;
+    let mut lu = Linuxulator::new(HostConsole, HostFs);
 
-    let code = trap.run(&mut |t, regs| {
-        translate::translate(t, &mut console, regs)
-    });
+    let code = trap.run(&mut |t, regs| lu.translate(t, regs));
     std::process::exit(code);
 }

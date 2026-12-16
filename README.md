@@ -42,9 +42,17 @@ Working (base-linux / ptrace backend), verified against unmodified static ELFs:
 
 | guest syscall | translation |
 |---|---|
-| `write` (0x1) | args read from guest memory; written via the supervisor's console; guest's call suppressed and return value faked to `len` |
+| `openat` (0x101) | path read from guest memory; opened on the fs backend; guest gets a linuxulator-allocated fd mapped to the host fd |
+| `read` (0x0) | reads the mapped host fd into a supervisor buffer, writes it into guest memory |
+| `write` (0x1) | fd 1/2 → console; file fds → the mapped host fd. Arg read from guest memory; guest's call suppressed, ret faked to bytes written |
+| `lseek` (0x8) | forwarded to the mapped host fd |
+| `close` (0x3) | drops the fd map entry, closes the host fd |
 | `exit` / `exit_group` (0x3c / 0xe7) | guest terminated, exit code propagated |
 | everything else | transparent passthrough (guest call runs unchanged on the host kernel) |
+
+File descriptors are translated, not passed through: the linuxulator keeps its own
+guest-fd → host-fd map and hands guests small fd numbers. This is the seam the
+easyos backend reuses (swap `FileSys` = host fds → easyrt `FsSession`).
 
 Example (unmodified `hello`):
 

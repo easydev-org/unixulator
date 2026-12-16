@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# run.sh — verify the linuxulator traps+translates an UNMODIFIED Linux ELF.
+# run.sh — verify the linuxulator traps+translates UNMODIFIED Linux ELF binaries.
 #
-# 1. build a plain static Linux binary (write + exit)
-# 2. run it directly (baseline) and under the linuxulator
-# 3. assert identical stdout and exit code
+# Builds two plain static Linux guests and checks each runs identically under the
+# linuxulator as it does directly (same stdout, same exit code):
+#   tests/hello.c : write + exit
+#   tests/fio.c   : openat + read + write + lseek + close + error path
 #
 # Requires: gcc, a ptrace-capable kernel (yama ptrace_scope <= 1 or CAP_SYS_PTRACE).
 set -eu
@@ -13,17 +14,30 @@ cd "$ROOT"
 
 echo "[lu] building linuxulator"
 cargo build --release
+LU="$ROOT/target/release/linuxulator"
 
-echo "[lu] building unmodified guest (tests/hello.c)"
-gcc -static -O2 -o "$HERE/hello" "$HERE/hello.c"
-file "$HERE/hello" | grep -q ELF || { echo "guest is not an ELF"; exit 1; }
+check() {
+    local name="$1" src="$2"
+    echo "[lu] building guest $name"
+    gcc -static -O2 -w -o "$HERE/$name" "$src"
+    file "$HERE/$name" | grep -q ELF || { echo "FAIL: $name not an ELF"; exit 1; }
+    local bout bcode lout lcode
+    bout="$("$HERE/$name")"; bcode=$?
+    lout="$("$LU" "$HERE/$name")"; lcode=$?
+    if [ "$bcode" != "$lcode" ] || [ "$bout" != "$lout" ]; then
+        echo "FAIL: $name  baseline(code=$bcode) vs linuxulator(code=$lcode)"
+        echo "  baseline out: $(printf '%q' "$bout")"
+        echo "  lu out      : $(printf '%q' "$lout")"
+        exit 1
+    fi
+    echo "[lu]   OK $name (code=$lcode)"
+}
 
-base_out="$("$HERE/hello")"; base_code=$?
-lu_out="$("$ROOT/target/release/linuxulator" "$HERE/hello")"; lu_code=$?
+check hello "$HERE/hello.c"
+check fio "$HERE/fio.c"
 
-echo "[lu] baseline    : code=$base_code out=$(printf '%q' "$base_out")"
-echo "[lu] linuxulator : code=$lu_code out=$(printf '%q' "$lu_out")"
+# The fio guest wrote /tmp/lu_foobar.txt through the translated path; confirm it
+# landed with the right bytes (proves open-at/write went through the supervisor).
+[ "$(cat /tmp/lu_foobar.txt 2>/dev/null)" = "roundtrip-data" ] || { echo "FAIL: fio file content"; exit 1; }
 
-[ "$base_code" = "$lu_code" ] || { echo "FAIL: exit code mismatch"; exit 1; }
-[ "$base_out" = "$lu_out" ]  || { echo "FAIL: stdout mismatch"; exit 1; }
-echo "LINUXULATOR_HELLO_PASS"
+echo "LINUXULATOR_TESTS_PASS"

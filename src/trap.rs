@@ -50,7 +50,6 @@ pub trait Trap {
     fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> usize;
 
     /// Write `buf` into guest memory at `addr`.
-    #[allow(dead_code)] // used once handlers that mutate guest memory land (stat, timespec).
     fn write_mem(&mut self, addr: u64, buf: &[u8]) -> usize;
 }
 
