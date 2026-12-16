@@ -21,96 +21,8 @@ use std::collections::HashMap;
 /// numbers (e.g. aarch64 openat=56, read=63; riscv64 follows the generic table), so
 /// porting the translate backend to those targets means supplying a per-arch `nr`
 /// table here; the `arch` register mapping and the `Trap` seam are already in place.
-#[cfg(target_arch = "x86_64")]
-pub mod nr {
-    pub const READ: u64 = 0;
-    pub const WRITE: u64 = 1;
-    pub const CLOSE: u64 = 3;
-    pub const LSEEK: u64 = 8;
-    pub const EXIT: u64 = 60;
-    pub const EXIT_GROUP: u64 = 231;
-    pub const OPEN: u64 = 2;
-    pub const OPENAT: u64 = 257;
-    pub const GETDENTS64: u64 = 217;
-    pub const NEWFSTATAT: u64 = 262;
-    pub const FSTAT: u64 = 5;
-    pub const FTRUNCATE: u64 = 77;
-    pub const FCHMOD: u64 = 91;
-    pub const FCHOWN: u64 = 93;
-    pub const FCHDIR: u64 = 81;
-    pub const FSYNC: u64 = 74;
-    pub const FDATASYNC: u64 = 75;
-    pub const FLOCK: u64 = 73;
-    pub const FCNTL: u64 = 72;
-    pub const PREAD64: u64 = 17;
-    pub const PWRITE64: u64 = 18;
-    pub const DUP: u64 = 32;
-    pub const DUP2: u64 = 33;
-    pub const DUP3: u64 = 292;
-    pub const IOCTL: u64 = 16;
-    pub const SENDFILE: u64 = 40;
-    pub const POLL: u64 = 7;
-    pub const PPOLL: u64 = 271;
-    pub const MMAP: u64 = 9;
-    pub const MUNMAP: u64 = 11;
-    pub const BRK: u64 = 12;
-    pub const CLOCK_GETTIME: u64 = 228;
-    pub const GETRANDOM: u64 = 318;
-}
 
-// aarch64 + riscv64 share the asm-generic syscall table (no open/dup2/poll; use
-// openat/dup3/ppoll). Missing entries are u64::MAX so their match arm never hits.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-pub mod nr {
-    pub const READ: u64 = 63;
-    pub const WRITE: u64 = 64;
-    pub const CLOSE: u64 = 57;
-    pub const LSEEK: u64 = 62;
-    pub const EXIT: u64 = 93;
-    pub const EXIT_GROUP: u64 = 94;
-    pub const OPEN: u64 = u64::MAX;
-    pub const OPENAT: u64 = 56;
-    pub const GETDENTS64: u64 = 61;
-    pub const NEWFSTATAT: u64 = 79;
-    pub const FSTAT: u64 = 80;
-    pub const FTRUNCATE: u64 = 46;
-    pub const FCHMOD: u64 = 52;
-    pub const FCHOWN: u64 = 55;
-    pub const FCHDIR: u64 = 50;
-    pub const FSYNC: u64 = 82;
-    pub const FDATASYNC: u64 = 83;
-    pub const FLOCK: u64 = 32;
-    pub const FCNTL: u64 = 25;
-    pub const PREAD64: u64 = 67;
-    pub const PWRITE64: u64 = 68;
-    pub const DUP: u64 = 23;
-    pub const DUP2: u64 = u64::MAX;
-    pub const DUP3: u64 = 24;
-    pub const IOCTL: u64 = 29;
-    pub const SENDFILE: u64 = 71;
-    pub const POLL: u64 = u64::MAX;
-    pub const PPOLL: u64 = 73;
-    pub const MMAP: u64 = 222;
-    pub const MUNMAP: u64 = 215;
-    pub const BRK: u64 = 214;
-    pub const CLOCK_GETTIME: u64 = 113;
-    pub const GETRANDOM: u64 = 278;
-}
 
-/// Syscalls we deliberately let run **unchanged** on the host kernel.
-///
-/// In the base-linux backend the guest *is* a native process, so its address space
-/// (`brk`/anonymous `mmap`/`munmap`) and clock/entropy are the same ones the kernel
-/// provides — translating them would mean hand-rolling a VM and a clock for no gain.
-/// They are listed explicitly so the intent is auditable, and so the easyos backend
-/// (where these DO differ and must be implemented) has a precise checklist.
-///
-/// NB: `mmap` is NOT here — a file-backed `mmap(fd,...)` carries a guest fd that must
-/// be mapped to a host fd first. File-backed mmap is handled in the table; only the
-/// anonymous case (fd ignored) takes the passthrough path via that handler.
-pub fn is_passthrough_by_design(n: u64) -> bool {
-    matches!(n, nr::BRK | nr::MUNMAP | nr::CLOCK_GETTIME | nr::GETRANDOM)
-}
 
 /// `mmap` flags: MAP_ANONYMOUS means the fd argument is ignored.
 const MAP_ANONYMOUS: u64 = 0x20;
@@ -191,17 +103,19 @@ pub struct Linuxulator<C: Console, F: FileSys> {
     /// native mode (base-linux): guest is a real Linux process, pass syscalls through
     /// and only intercept exit. false = full fd/ABI translation (easyos backend).
     native: bool,
+    /// The guest OS ABI (syscall-number table + errno mapping). Defaults to Linux.
+    guest: &'static dyn crate::guest::GuestAbi,
 }
 
 impl<C: Console, F: FileSys> Linuxulator<C, F> {
     pub fn new(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), native: false }
+        Linuxulator { console, fs, fds: HashMap::new(), native: false, guest: &crate::guest::linux::Linux }
     }
 
     /// Base-linux mode: the guest runs natively; only `exit` is intercepted. Use this
     /// when the guest is a real Linux process (ptrace backend on a Linux host).
     pub fn new_native(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), native: true }
+        Linuxulator { console, fs, fds: HashMap::new(), native: true, guest: &crate::guest::linux::Linux }
     }
 
     /// Resolve a guest fd to a host fd. The standard fds 0/1/2 pass straight
@@ -210,6 +124,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
     fn host_fd(&self, gfd: u64) -> Option<i32> {
         if gfd <= 2 { Some(gfd as i32) } else { self.fds.get(&gfd).copied() }
     }
+
+    /// Select the guest OS ABI (syscall table + errno). Default Linux.
+    pub fn set_guest(&mut self, g: &'static dyn crate::guest::GuestAbi) { self.guest = g; }
 
     fn map_in(&mut self, host_fd: i32) -> u64 {
         // Allocate the lowest free guest fd >= 3, like a real kernel (POSIX fd
@@ -258,13 +175,17 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         //    there is NO Linux kernel underneath and every syscall must be served by
         //    the supervisor (open/read/mmap/dup/... all synthesised).
         if self.native {
-            return match regs.nr {
-                nr::EXIT | nr::EXIT_GROUP => Action::Exit(regs.a[0] as i32),
+            // Native: guest is a real Linux process; only intercept exit by guest ABI.
+            return match self.guest.op(regs.nr) {
+                Some(crate::guest::Op::Exit) | Some(crate::guest::Op::ExitGroup) => Action::Exit(regs.a[0] as i32),
                 _ => Action::Pass,
             };
         }
-        match regs.nr {
-            nr::WRITE => {
+        // Map the guest's syscall number to a semantic Op via its ABI table; unknown
+        // numbers become Passthrough. The same core then serves every Unix guest.
+        let op = self.guest.op(regs.nr).unwrap_or(crate::guest::Op::Passthrough);
+        match op {
+            crate::guest::Op::Write => {
                 let gfd = regs.a[0];
                 let ptr = regs.a[1];
                 let len = regs.a[2] as usize;
@@ -283,7 +204,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Action::Return((-9i64) as u64) // -EBADF
                 }
             }
-            nr::READ => {
+            crate::guest::Op::Read => {
                 let gfd = regs.a[0];
                 let ptr = regs.a[1];
                 let len = regs.a[2] as usize;
@@ -302,7 +223,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64), // -EBADF
                 }
             }
-            nr::OPEN => {
+            crate::guest::Op::Open => {
                 // open(path, flags, mode) == openat(AT_FDCWD, path, flags, mode).
                 let path_ptr = regs.a[0];
                 let flags = regs.a[1] as i32;
@@ -312,7 +233,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Err(e) => Action::Return(e as u64),
                 }
             }
-            nr::OPENAT => {
+            crate::guest::Op::OpenAt => {
                 let dirfd = regs.a[0] as i64;
                 let path_ptr = regs.a[1];
                 let flags = regs.a[2] as i32;
@@ -332,7 +253,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Err(e) => Action::Return(e as u64),
                 }
             }
-            nr::CLOSE => {
+            crate::guest::Op::Close => {
                 let gfd = regs.a[0];
                 match self.fds.remove(&gfd) {
                     Some(hfd) => match self.fs.close(hfd) {
@@ -342,7 +263,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64), // -EBADF
                 }
             }
-            nr::LSEEK => {
+            crate::guest::Op::Lseek => {
                 let gfd = regs.a[0];
                 let off = regs.a[1] as i64;
                 let whence = regs.a[2] as i32;
@@ -354,9 +275,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64),
                 }
             }
-            nr::EXIT | nr::EXIT_GROUP => Action::Exit(regs.a[0] as i32),
+            crate::guest::Op::Exit | crate::guest::Op::ExitGroup => Action::Exit(regs.a[0] as i32),
             // --- fd-consuming path syscalls: perform with the mapped host fd ---
-            nr::GETDENTS64 => {
+            crate::guest::Op::Getdents64 => {
                 let gfd = regs.a[0];
                 let buf_ptr = regs.a[1];
                 let len = regs.a[2] as usize;
@@ -379,7 +300,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64), // -EBADF
                 }
             }
-            nr::FSTAT => {
+            crate::guest::Op::Fstat => {
                 let gfd = regs.a[0];
                 let stat_ptr = regs.a[1];
                 match self.host_fd(gfd) {
@@ -401,7 +322,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64),
                 }
             }
-            nr::NEWFSTATAT => {
+            crate::guest::Op::Newfstatat => {
                 // newfstatat(dirfd, path, statbuf, flags): resolve dirfd through the
                 // map, then perform it ourselves so struct stat matches.
                 // NB: dirfd is an `int`; the guest puts it in rdi zero-extended, so
@@ -442,7 +363,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // fcntl: file locks / flags. Executed by the supervisor on the host fd.
             // F_GETLK/F_SETLK/F_SETLKW carry a `struct flock*` in guest memory, which
             // we copy in/out (guest and supervisor are distinct processes).
-            nr::FCNTL => {
+            crate::guest::Op::Fcntl => {
                 let gfd = regs.a[0];
                 let cmd = regs.a[1] as i32;
                 let arg = regs.a[2];
@@ -484,7 +405,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // pread64/pwrite64: positioned I/O on the host fd; buffer is in guest
             // memory, so copy it across (guest and supervisor are distinct processes).
-            nr::PREAD64 | nr::PWRITE64 => {
+            crate::guest::Op::Pread64 | crate::guest::Op::Pwrite64 => {
                 let gfd = regs.a[0];
                 let buf_ptr = regs.a[1];
                 let count = regs.a[2] as usize;
@@ -493,7 +414,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Some(hfd) => {
                         let want = count.min(1 << 20);
                         let mut b = vec![0u8; want];
-                        if regs.nr == nr::PWRITE64 {
+                        if op == crate::guest::Op::Pwrite64 {
                             trap.read_mem(buf_ptr, &mut b);
                             // SAFETY: raw pwrite64(2) with our buffer.
                             let r = unsafe { libc::syscall(libc::SYS_pwrite64, hfd, b.as_ptr(), want, off) };
@@ -512,7 +433,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // the host fd and let the GUEST's own kernel perform the mapping (the
             // supervisor cannot map into the guest's address space — it is a
             // different process in base-linux).
-            nr::MMAP => {
+            crate::guest::Op::Mmap => {
                 let flags = regs.a[3];
                 if flags & MAP_ANONYMOUS != 0 || regs.a[4] == u64::MAX || regs.a[4] == (-1i64) as u64 {
                     Action::Pass
@@ -529,7 +450,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             // dup(fd) -> dup the host fd, give the guest a new guest fd.
-            nr::DUP => {
+            crate::guest::Op::Dup => {
                 let gfd = regs.a[0];
                 match self.host_fd(gfd) {
                     Some(hfd) => {
@@ -543,10 +464,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // dup2(oldfd, newfd) / dup3(old,new,flags): make newfd point at oldfd.
             // newfd may be any guest number; we honour it as the guest fd number.
-            nr::DUP2 | nr::DUP3 => {
+            crate::guest::Op::Dup2 | crate::guest::Op::Dup3 => {
                 let gold = regs.a[0];
                 let gnew = regs.a[1];
-                let flags = if regs.nr == nr::DUP3 { regs.a[2] as i32 } else { 0 };
+                let flags = if op == crate::guest::Op::Dup3 { regs.a[2] as i32 } else { 0 };
                 match self.host_fd(gold) {
                     Some(hold) => {
                         // If gnew currently maps a host fd, close it first (dup2 semantics).
@@ -554,7 +475,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         let gnew_c = gnew as i32;
                         // SAFETY: raw dup3(2) -> we materialise a fresh host fd for the
                         // new guest fd (can't assume host fd numbers line up).
-                        let r = if regs.nr == nr::DUP3 {
+                        let r = if op == crate::guest::Op::Dup3 {
                             unsafe { libc::syscall(libc::SYS_dup3, hold, gnew_c, flags) }
                         } else {
                             // aarch64 has no dup2; emulate it with dup3(flags=0).
@@ -571,7 +492,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             // ioctl(fd, req, arg): re-issue with the host fd (terminal size etc.).
-            nr::IOCTL => {
+            crate::guest::Op::Ioctl => {
                 let gfd = regs.a[0];
                 match self.host_fd(gfd) {
                     Some(hfd) => {
@@ -589,7 +510,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // sendfile(out_fd, in_fd, offset*, count): both fds mapped to host fds.
             // The offset pointer lives in guest memory: copy in the value, perform,
             // write the advanced offset back.
-            nr::SENDFILE => {
+            crate::guest::Op::Sendfile => {
                 let gout = regs.a[0];
                 let gin = regs.a[1];
                 let off_ptr = regs.a[2];
@@ -613,7 +534,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // poll / ppoll: walk the guest's struct pollfd array, rewrite each fd to
             // its host fd, perform, then restore the guest fd numbers in the result.
-            nr::POLL | nr::PPOLL => {
+            crate::guest::Op::Poll | crate::guest::Op::Ppoll => {
                 let fds_ptr = regs.a[0];
                 let nfds = regs.a[1] as usize;
                 if nfds == 0 {
@@ -637,7 +558,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // SAFETY: raw poll(2) over our rewritten array. ppoll has extra
                 // (sigmask, sigsetsize) args we pass as 0 (no mask change).
                 let r = unsafe {
-                    if regs.nr == nr::PPOLL {
+                    if op == crate::guest::Op::Ppoll {
                         libc::syscall(libc::SYS_ppoll, host_arr.as_mut_ptr(), n, regs.a[2], 0, 0)
                     } else {
                         // aarch64/riscv64 have no legacy poll; use ppoll(timeout in
@@ -667,8 +588,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // ftruncate(fd, len) / fdatasync(fd) / fsync(fd) / flock(fd,op) /
             // fchmod / fchown / fchdir: scalar fd-first syscalls done on the host fd.
-            nr::FTRUNCATE | nr::FDATASYNC | nr::FSYNC | nr::FLOCK | nr::FCHMOD
-            | nr::FCHOWN | nr::FCHDIR => {
+            crate::guest::Op::Ftruncate | crate::guest::Op::Fdatasync | crate::guest::Op::Fsync
+            | crate::guest::Op::Flock | crate::guest::Op::Fchmod | crate::guest::Op::Fchown
+            | crate::guest::Op::Fchdir => {
                 let gfd = regs.a[0];
                 match self.host_fd(gfd) {
                     Some(hfd) => {
@@ -689,10 +611,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64),
                 }
             }
-            // Explicitly-passed-through: the guest's own address space / clock /
-            // entropy are the kernel's, identical to the host. See the doc on
-            // `is_passthrough_by_design`.
-            n if is_passthrough_by_design(n) => Action::Pass,
+            // Passthrough: unknown guest syscall, or a pass-by-design op (anon mmap,
+            // address-space/clock/entropy that are the native kernel's on base-linux).
             _ => Action::Pass,
         }
     }

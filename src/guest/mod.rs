@@ -1,0 +1,81 @@
+//! Multi-guest Unix ABI layer.
+//!
+//! The translation core (`translate`) is written against a small set of semantic
+//! [`Op`]s (Read, Write, Open, ...), not against any one OS's syscall numbers. A
+//! [`GuestAbi`] maps a guest's syscall number to an `Op`, plus the guest<->host
+//! errno translation. Adding a new Unix guest = adding a `GuestAbi` impl (a table),
+//! which is why one core serves Linux, *BSD, Solaris-family, etc.
+//!
+//! Only guests whose stable ABI is the **syscall boundary** are modelled here (the
+//! "B" path). Windows (Win32 API) and macOS (libSystem+Mach) are NOT `GuestAbi`s —
+//! they need API-level reimplementation (Wine/Darling style), a different project.
+
+/// Backend-agnostic syscall operations the core knows how to translate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Op {
+    Read, Write, Close, Lseek,
+    Open, OpenAt,
+    Exit, ExitGroup,
+    Getdents64, Fstat, Newfstatat,
+    Ftruncate, Fchmod, Fchown, Fchdir, Fsync, Fdatasync, Flock, Fcntl,
+    Pread64, Pwrite64,
+    Dup, Dup2, Dup3,
+    Ioctl, Sendfile, Poll, Ppoll,
+    Mmap, Munmap, Brk,
+    ClockGettime, Getrandom,
+    /// Recognised but intentionally passed through unchanged (e.g. anonymous mmap,
+    /// address-space ops that are the native kernel's on base-linux).
+    Passthrough,
+}
+
+/// A guest OS ABI: syscall-number -> [`Op`] mapping + errno translation.
+pub trait GuestAbi {
+    /// Human name ("linux", "freebsd", ...).
+    fn name(&self) -> &'static str;
+    /// Whether the numbers have been validated against real binaries/tests (vs. a
+    /// best-effort table). The CLI prints this; tests gate on it.
+    fn verified(&self) -> bool;
+    /// Map a guest syscall number to a semantic op, or None (unknown -> passthrough).
+    fn op(&self, nr: u64) -> Option<Op>;
+    #[allow(dead_code)]
+    /// Translate a host errno to the guest's errno (identity for most Unix-on-Linux).
+    fn errno_host_to_guest(&self, host_errno: i64) -> i64 {
+        host_errno
+    }
+}
+
+#[allow(dead_code)]
+pub mod linux;
+#[allow(dead_code)]
+pub mod freebsd;
+#[allow(dead_code)]
+pub mod netbsd;
+#[allow(dead_code)]
+pub mod openbsd;
+#[allow(dead_code)]
+pub mod dragonfly;
+#[allow(dead_code)]
+pub mod illumos;
+#[allow(dead_code)]
+pub mod redox;
+#[allow(dead_code)]
+pub mod haiku;
+
+/// Every guest this build knows, by name.
+pub fn all() -> &'static [&'static dyn GuestAbi] {
+    &[
+        &linux::Linux,
+        &freebsd::FreeBsd,
+        &netbsd::NetBsd,
+        &openbsd::OpenBsd,
+        &dragonfly::DragonFly,
+        &illumos::Illumos,
+        &redox::Redox,
+        &haiku::Haiku,
+    ]
+}
+
+/// Look up a guest by name (case-insensitive), defaulting to Linux.
+pub fn by_name(name: &str) -> Option<&'static dyn GuestAbi> {
+    all().iter().copied().find(|g| g.name().eq_ignore_ascii_case(name))
+}

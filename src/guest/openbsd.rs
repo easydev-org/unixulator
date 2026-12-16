@@ -1,0 +1,51 @@
+//! OpenBSD guest ABI (amd64).
+//!
+//! OpenBSD — "B" guest (syscall boundary is the ABI). CAVEAT: OpenBSD deliberately
+//! does NOT promise cross-release binary stability; syscall numbers and struct
+//! layouts drift between releases. `verified() == false`. Only the classic 4.4BSD
+//! numbers (read/write/open/close/exit) are transcribed; treat this as a skeleton.
+
+use super::{GuestAbi, Op};
+
+pub struct OpenBsd;
+
+#[allow(dead_code)]
+mod n {
+    pub const EXIT: u64 = 1; pub const READ: u64 = 3; pub const WRITE: u64 = 4;
+    pub const OPEN: u64 = 5; pub const CLOSE: u64 = 6; pub const LSEEK: u64 = 199;
+    pub const FSTAT: u64 = 551; pub const FCNTL: u64 = 92; pub const IOCTL: u64 = 54;
+    pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const MMAP: u64 = 197;
+    pub const MUNMAP: u64 = 73; pub const FTRUNCATE: u64 = 201; pub const FSYNC: u64 = 95;
+    pub const GETDENTS: u64 = 99; pub const FSTATAT: u64 = 571; pub const OPENAT: u64 = 574;
+    pub const CLOCK_GETTIME: u64 = 87; pub const GETRANDOM: u64 = 7;
+}
+
+impl GuestAbi for OpenBsd {
+    fn name(&self) -> &'static str { "openbsd" }
+    fn verified(&self) -> bool { false }
+    fn op(&self, nr: u64) -> Option<Op> {
+        Some(match nr {
+            x if x == n::READ => Op::Read,
+            x if x == n::WRITE => Op::Write,
+            x if x == n::OPEN => Op::Open,
+            x if x == n::OPENAT => Op::OpenAt,
+            x if x == n::CLOSE => Op::Close,
+            x if x == n::LSEEK => Op::Lseek,
+            x if x == n::EXIT => Op::Exit,
+            x if x == n::FSTAT => Op::Fstat,
+            x if x == n::FSTATAT => Op::Newfstatat,
+            x if x == n::GETDENTS => Op::Getdents64,
+            x if x == n::FTRUNCATE => Op::Ftruncate,
+            x if x == n::FSYNC => Op::Fsync,
+            x if x == n::FCNTL => Op::Fcntl,
+            x if x == n::DUP => Op::Dup,
+            x if x == n::DUP2 => Op::Dup2,
+            x if x == n::IOCTL => Op::Ioctl,
+            x if x == n::MMAP => Op::Mmap,
+            x if x == n::MUNMAP => Op::Munmap,
+            x if x == n::CLOCK_GETTIME => Op::ClockGettime,
+            x if x == n::GETRANDOM => Op::Getrandom,
+            _ => return None,
+        })
+    }
+}

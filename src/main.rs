@@ -15,6 +15,7 @@
 //!     Linux kernel underneath. Selected with `--translate` (or on the easyos backend).
 
 mod arch;
+mod guest;
 mod backend;
 mod translate;
 mod trap;
@@ -35,10 +36,17 @@ fn main() {
     }
     // Optional leading mode flag.
     let mut translate_mode = false;
-    // `--version` / `--help` work with no guest.
+    let mut guest_name: Option<String> = None;
+    // `--version` / `--help` / `--list-guests` work with no guest.
     if let Some(a) = argv.get(1) {
         match a.as_str() {
             "--version" => { println!("unixulator (arch {})", arch::NAME); std::process::exit(0); }
+            "--list-guests" => {
+                for g in guest::all() {
+                    println!("{:<10} verified={}", g.name(), g.verified());
+                }
+                std::process::exit(0);
+            }
             "--help" | "-h" => usage(),
             _ => {}
         }
@@ -47,14 +55,35 @@ fn main() {
         match argv[1].as_str() {
             "--translate" => translate_mode = true,
             "--native" => translate_mode = false,
+            "--guest" => {
+                if argv.len() < 4 { eprintln!("--guest needs a name"); usage(); }
+                guest_name = Some(argv[2].clone());
+                argv.remove(2);
+            }
             _ => { eprintln!("unknown flag: {}", argv[1]); usage(); }
         }
         argv.remove(1);
+    }
+    if argv.len() < 2 {
+        usage();
     }
     let prog = argv.remove(1);
     // `argv` still has our own argv[0] at index 0; the guest's argv[0] is the program
     // path (Command sets it), so pass only the arguments after it.
     let args = if argv.is_empty() { Vec::new() } else { argv[1..].to_vec() };
+
+    // Resolve the guest ABI (default Linux). Unknown name -> error.
+    let guest_abi: &'static dyn guest::GuestAbi = match guest_name.as_deref() {
+        None => &guest::linux::Linux,
+        Some(n) => match guest::by_name(n) {
+            Some(g) => g,
+            None => {
+                eprintln!("unknown guest '{n}'; known:");
+                for g in guest::all() { eprintln!("  {}", g.name()); }
+                std::process::exit(2);
+            }
+        },
+    };
 
     let mut trap = match PtraceTrap::spawn(&prog, &args) {
         Ok(t) => t,
@@ -70,6 +99,7 @@ fn main() {
     } else {
         Linuxulator::new_native(HostConsole, HostFs)
     };
+    lu.set_guest(guest_abi);
 
     let code = trap.run(&mut |t, regs| lu.translate(t, regs));
     std::process::exit(code);
