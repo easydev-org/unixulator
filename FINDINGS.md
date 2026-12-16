@@ -754,3 +754,25 @@ last illumos wall is faithfully invoking libc's runtime-init callback (0x1160f0)
 via DT_HASH, stdio `_iob` COPY, MAP_ALIGN arenas, brk) is now implemented and working.
 
 5 distros fully pass; easyos real-musl + FreeBSD-ABI pass; easyvm needs easyemu_vmm source.
+
+## illumos: CI init runs (malloc-ready SET); realloc fails at arena/brk base (2026-12)
+
+New evidence this round:
+- Registered ld.so (interp) exports into the cross-object symbol table so libc's external
+  JUMP_SLOTs (_ld_libc, dlopen, ...) bind to ld.so — committed.
+- RTLDINFO layout decoded: at libc vaddr 0x1984e0 header {version=1,n=6}, then 16-byte
+  Lc_interface entries; entry tag=9 has ptr (RELATIVE addend 0x1160f0) = the libc init
+  callback that sets the malloc-ready flag (base+0x19cdd8) and does ulwp/TLS setup.
+- Instrumenting at syscall-entry confirmed the malloc-ready flag DOES become 1 (the CI init
+  callback runs) — so malloc IS initialized after my mmapobj RELATIVE relocs relocate the
+  RTLDINFO pointers. Earlier "malloc not ready" was wrong; the rtld does process RTLDINFO.
+
+Remaining: sort's `safe_realloc(NULL, size)` (size small, ~0x1000) still returns NULL on the
+first grow. The 64 KiB MAP_ALIGN arena mmap succeeds and is trimmed correctly, so the failure
+is in libc malloc's arena bookkeeping — most likely the `sbrk`/`brk` base mismatch: illumos
+libc's initial curbrk = `_end` (0x419898) vs the Linux process break which is at a different
+absolute address, so brk(_end+n) doesn't extend the way illumos malloc expects. Needs matching
+illumos's brk base to the guest's actual heap (or emulating sbrk with a supervisor-managed
+heap). This is the final, narrow malloc-arena detail.
+
+5 distros pass; easyos real-musl+FreeBSD-ABI pass; easyvm needs easyemu_vmm source.
