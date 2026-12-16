@@ -41,10 +41,62 @@ pub struct PtraceTrap {
     pending_regs: HashMap<i32, (u64, u64, u64, u64, u64)>,
 }
 
+
+/// Rewrite the Linux initial-stack auxiliary vector to FreeBSD numbering in place,
+/// so a real FreeBSD libc/crt reads sane values (issue: BSD env shim). Walks
+/// argc/argv/envp then the auxv [type,val] pairs at `sp`. Linux AT_HWCAP(16) becomes
+/// FreeBSD AT_HWCAP(25); Linux AT_CLOCKTICK/others that collide with FreeBSD's
+/// AT_CANARY(16)/AT_OSRELDATE(18) etc. are dropped or retyped. Best-effort: only
+/// retypes slots (no count change) to stay within the existing stack area.
+unsafe fn fixup_freebsd_auxv(tid: i32, sp: u64) {
+    let peek = |a: u64| -> u64 {
+        libc::ptrace(libc::PTRACE_PEEKDATA, tid, a as *mut libc::c_void, 0 as *mut libc::c_void) as u64
+    };
+    let poke = |a: u64, v: u64| {
+        libc::ptrace(libc::PTRACE_POKEDATA, tid, a as *mut libc::c_void, v as *mut libc::c_void);
+    };
+    let argc = peek(sp) as u64;
+    if argc > 4096 { return; }
+    let mut p = sp + 8 + (argc + 1) * 8; // skip argv[argc] and its NULL
+    // envp: skip until a NULL
+    let mut guard = 0;
+    while peek(p) != 0 && guard < 65536 { p += 8; guard += 1; }
+    p += 8; // skip envp NULL -> auxv start
+    // auxv pairs
+    let mut i = 0;
+    while i < 256 {
+        let ty = peek(p);
+        if ty == 0 { break; } // AT_NULL
+        let val = peek(p + 8);
+        // Linux->FreeBSD type remap for the ones that matter.
+        let nty = match ty {
+            16 => 25u64,      // Linux AT_HWCAP -> FreeBSD AT_HWCAP (also provides cpu_feature source)
+            17 => 6u64,       // Linux AT_CLKTCK -> harmless (FreeBSD 6 is PAGESZ; overwritten below)
+            23 => 0u64,       // Linux AT_SECURE -> drop (FreeBSD AT_STACKPROT differs)
+            26 => 26u64,      // AT_HWCAP2 same
+            _ => ty,
+        };
+        if nty != ty {
+            if nty == 0 {
+                // neutralise: make it AT_IGNORE(1) with val 0
+                poke(p, 1);
+            } else {
+                poke(p, nty);
+            }
+        }
+        // Ensure AT_PAGESZ(6) carries 4096 and AT_HWCAP(25) is non-zero-ish.
+        if ty == 6 { poke(p + 8, 4096); }
+        p += 16;
+        i += 1;
+    }
+    let _ = val_unused(peek);
+}
+fn val_unused(_f: impl Fn(u64) -> u64) {}
+
 impl PtraceTrap {
     /// Spawn `prog args...` under a ptrace supervisor stopped at exec.
     pub fn spawn(prog: &str, args: &[String]) -> std::io::Result<Self> {
-        Self::spawn_guest(prog, args, false)
+        Self::spawn_guest_named(prog, args, false, "linux")
     }
 
     /// Spawn with an explicit "foreign guest" flag. A non-Linux guest expects its
@@ -52,7 +104,9 @@ impl PtraceTrap {
     /// reads `argc` via `%rdi` = initial stack pointer, whereas Linux enters with
     /// `%rdi` undefined. When `foreign` is set, we set `%rdi = %rsp` at the exec stop
     /// so the guest's startup can read argc/argv/auxv the way its runtime expects.
-    pub fn spawn_guest(prog: &str, args: &[String], foreign: bool) -> std::io::Result<Self> {
+    /// Like `spawn_guest` but also knows the guest OS name so the entry/auxv
+    /// fix-ups can be per-OS (FreeBSD auxv numbering differs from NetBSD/etc.).
+    pub fn spawn_guest_named(prog: &str, args: &[String], foreign: bool, guest: &str) -> std::io::Result<Self> {
         let mut cmd = Command::new(prog);
         cmd.args(args);
         // SAFETY: `pre_exec` runs in the forked child before exec; PTRACE_TRACEME is
@@ -108,7 +162,12 @@ impl PtraceTrap {
                     // that read 0(%rsp) (netbsd shared _rt0_amd64) also see argc.
                     let argc_ptr = r.rsp;
                     r.rdi = argc_ptr;
-                    if is_go {
+                    if guest.eq_ignore_ascii_case("netbsd") && !is_go {
+                        // NetBSD crt _start: mov %rbx,%rsi; uses %rsi as the initial
+                        // stack (argv/auxv). The NetBSD kernel sets %rbx=stack ptr.
+                        r.rbx = argc_ptr;
+                        r.rsp = argc_ptr;
+                    } else if is_go {
                         // Go runtime reads argc from 0(%rsp).
                         r.rsp = argc_ptr;
                     } else {
@@ -127,6 +186,12 @@ impl PtraceTrap {
                         0 as *mut libc::c_void,
                         &r as *const _ as *mut libc::c_void,
                     );
+                    // FreeBSD/BSD C binaries: rewrite the initial-stack auxv from
+                    // Linux numbering to the guest's so its libc/crt reads sane
+                    // AT_* (AT_HWCAP, AT_PAGESZ, ...). Go binaries don't need it.
+                    if !is_go && guest.eq_ignore_ascii_case("freebsd") {
+                        fixup_freebsd_auxv(main_tid, argc_ptr);
+                    }
                 }
             }
             libc::ptrace(

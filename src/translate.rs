@@ -475,12 +475,33 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let mut raw = [0u8; 8];
                 trap.read_mem(name_ptr, &mut raw[..(namelen as usize * 4).min(8)]);
                 for i in 0..2 { mib[i] = u32::from_ne_bytes([raw[i*4],raw[i*4+1],raw[i*4+2],raw[i*4+3]]); }
-                // CTL_HW=6; HW_NCPU=3, HW_NCPUONLINE=16, HW_PAGESIZE=7
-                let val: u32 = if mib[0] == 6 {
-                    match mib[1] { 3 | 16 => 1, 7 => 4096, _ => 1 }
+                // KERN_ARND (CTL_KERN=1, KERN_ARND=24): fill old with *oldlenp random
+                // bytes; libc's arc4random uses this. Without it the RNG buffer is
+                // left as arith-0 and later pointer math corrupts (jemalloc crash).
+                if mib[0] == 1 && mib[1] == 24 {
+                    let mut l = [0u8; 8];
+                    trap.read_mem(oldlenp, &mut l);
+                    let want = u64::from_ne_bytes(l) as usize;
+                    let n = want.min(256);
+                    let mut rnd = [0u8; 256];
+                    // cheap xorshift PRNG seeded from a monotonic counter (sufficient
+                    // for arc4random seeding in a compat layer)
+                    let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ (&rnd as *const _ as u64);
+                    for b in rnd[..n].iter_mut() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; *b = x as u8; }
+                    trap.write_mem(old, &rnd[..n]);
+                    return Action::Return(0);
+                }
+                if mib[0] == 1 && mib[1] == 41 { // KERN_USRSTACK / version-ish: leave 0
+                    return Action::Return(0);
+                }
+                // CTL_HW=6: HW_NCPU(3)=1, HW_NCPUONLINE(16)=1, HW_PAGESIZE(7)=4096,
+                // HW_PHYSMEM(5)/HW_REALMEM(12)=256MiB.
+                let val: u64 = if mib[0] == 6 {
+                    match mib[1] { 3 | 16 => 1, 7 => 4096, 5 | 12 => 256*1024*1024, _ => 1 }
                 } else { 0 };
-                // write value to *old (int), size to *oldlenp
-                trap.write_mem(old, &val.to_ne_bytes());
+                if old != 0 {
+                    trap.write_mem(old, &(val as u32).to_ne_bytes());
+                }
                 let sz = 4u64;
                 trap.write_mem(oldlenp, &sz.to_ne_bytes());
                 Action::Return(0)
