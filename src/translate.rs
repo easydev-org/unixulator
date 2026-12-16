@@ -196,6 +196,37 @@ pub fn remap_path(rootfs: Option<&str>, path: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(feature="std")]
+
+/// Convert a Linux amd64 `struct stat` (144 bytes) into a FreeBSD amd64 `struct stat`
+/// layout (216 bytes). ld.so/libc read st_size at FreeBSD offset 0x70, not Linux 0x30,
+/// so a raw Linux stat makes ld.so compute wrong mmap sizes. Linux offsets: dev0 ino8
+/// nlink16 mode24 uid28 gid32 rdev40 size48 blksize56 blocks64. FreeBSD offsets: dev0
+/// ino8 nlink16 mode24(16) bsdflags26 uid28 gid32 rdev40 atim48 mtim64 ctim80
+/// birthtim96 size112 blocks120 blksize128(32) flags132 gen136.
+pub fn linux_stat_to_freebsd(lin: &[u8; 144]) -> [u8; 216] {
+    let r64 = |o: usize| u64::from_ne_bytes([lin[o],lin[o+1],lin[o+2],lin[o+3],lin[o+4],lin[o+5],lin[o+6],lin[o+7]]);
+    let r32 = |o: usize| u32::from_ne_bytes([lin[o],lin[o+1],lin[o+2],lin[o+3]]);
+    let mut o = [0u8; 216];
+    let put64 = |o: &mut [u8;216], off: usize, v: u64| o[off..off+8].copy_from_slice(&v.to_ne_bytes());
+    let put32 = |o: &mut [u8;216], off: usize, v: u32| o[off..off+4].copy_from_slice(&v.to_ne_bytes());
+    put64(&mut o, 0,  r64(0));   // st_dev
+    put64(&mut o, 8,  r64(8));   // st_ino
+    put64(&mut o, 16, r64(16));  // st_nlink
+    put32(&mut o, 24, r32(24) & 0xffff); // st_mode (u16)
+    put32(&mut o, 28, r32(28));  // st_uid
+    put32(&mut o, 32, r32(32));  // st_gid
+    put64(&mut o, 40, r64(40));  // st_rdev
+    // atim/mtim/ctim: Linux 72/88/104 -> FreeBSD 48/64/80 (copy 16 bytes each)
+    o[48..64].copy_from_slice(&lin[72..88]);
+    o[64..80].copy_from_slice(&lin[88..104]);
+    o[80..96].copy_from_slice(&lin[104..120]);
+    put64(&mut o, 112, r64(48)); // st_size
+    put64(&mut o, 120, r64(64)); // st_blocks
+    put32(&mut o, 128, r32(56) as u32); // st_blksize
+    o
+}
+
+#[cfg(feature="std")]
 fn errno() -> i32 {
     // Read errno directly (no std::io::Error). errno is a per-thread C int; the
     // libc crate exposes __errno_location on Linux/glibc+musl. This keeps the core
@@ -616,7 +647,15 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Some(hfd) => {
                         let mut st = [0u8; 144];
                         match self.fs.fstat(hfd, &mut st) {
-                            Ok(()) => { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                            Ok(()) => {
+                                if self.guest.name().eq_ignore_ascii_case("freebsd") {
+                                    let fb = linux_stat_to_freebsd(&st);
+                                    trap.write_mem(stat_ptr, &fb);
+                                } else {
+                                    trap.write_mem(stat_ptr, &st);
+                                }
+                                Action::Return(0)
+                            }
                             Err(e) => Action::Return(e as u64),
                         }
                     }
@@ -790,7 +829,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     match self.host_fd(gfd) {
                         Some(hfd) => {
                             if foreign {
-                                Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], flags, hfd as u64, regs.a[5]])
+                                // Strip FreeBSD-only mmap flags that Linux rejects:
+                                // NOCORE(0x40000), NOSYNC(0x80000). Keep PRIVATE(2)/FIXED(0x10)/SHARED(1).
+                                let lf = flags & !0x40000u64 & !0x80000u64 & !0x1000u64;
+                                Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], lf, hfd as u64, regs.a[5]])
                             } else {
                                 let mut a = regs.a;
                                 a[4] = hfd as u64;
