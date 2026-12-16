@@ -50,6 +50,18 @@ Two **translation modes** (what the core does with each syscall):
   Linux kernel underneath** — every syscall must be served by the supervisor. This is
   the core that ports to the easyos fault-supervisor backend.
 
+## Two backends, one verified on each side
+
+- **base-linux (ptrace)** — the mature, fully-tested path (busybox/heavy/dynamic/
+  toolchain/production all green). Runs any Linux binary natively.
+- **easyos (microkernel supervisor)** — the target path. Verified end-to-end on a
+  qemu+KVM boot of the easyos kernel with syscall delegation (kernel f1e1c1f):
+  a supervisor spawned a Linux ABI binary, the kernel delegated its `syscall`s, the
+  supervisor read `nr=1 (write)`/`nr=60 (exit)` via `SUP_GETREGS`, translated, and
+  resumed via `SUP_SET_RET` — guest ran write→exit cleanly. See
+  `src/backend/easyos.rs` for the exact syscall contract and the two remaining
+  kernel gaps (guest-memory access for buffer syscalls; ELF must link ≥ 0x8000000000).
+
 ## Guests supported
 
 The core translates **semantic ops** (read/write/open/mmap/...) and takes the mapping
