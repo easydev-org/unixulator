@@ -31,6 +31,12 @@ pub struct PtraceTrap {
     cur: i32,
     /// Exit code once the whole process group has exited.
     exit_code: Option<i32>,
+    /// Pending Action::ThreadCreate requests, keyed by the cloning (parent) tid. When
+    /// the matching PTRACE_EVENT_CLONE arrives, the new thread's RIP/RDI/TLS are set
+    /// from here so it starts at `entry(arg)`.
+    pending_thread: HashMap<i32, (u64, u64, u64)>,
+    /// New-tid -> (entry,arg,tls) to apply at the child's first (SIGSTOP) stop.
+    wait_child_start: HashMap<i32, (u64, u64, u64)>,
 }
 
 impl PtraceTrap {
@@ -104,7 +110,7 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new() })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -165,7 +171,17 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.entry(new_tid as i32).or_default();
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None });
+                    // If this clone came from an Action::ThreadCreate, point the new
+                    // thread at entry(arg) with the requested %fs (TLS). The child is
+                    // stopped at its first instruction (clone's return in the parent's
+                    // code); we override RIP/RDI so it runs `entry(arg)` instead.
+                    if let Some((entry, arg, tls)) = self.pending_thread.remove(&tid) {
+                        // Defer: apply at the child's own first stop (no race with it
+                        // running). Stash by the new tid.
+                        let _ = tls;
+                        self.wait_child_start.insert(new_tid as i32, (entry, arg, tls));
+                    }
                     // This thread is NOT at a syscall boundary; keep its phase, resume.
                     handle_syscall = false;
                 } else if event == libc::PTRACE_EVENT_EXEC {
@@ -191,8 +207,17 @@ impl Trap for PtraceTrap {
                     self.threads.entry(tid).or_default().in_syscall = true;
                     handle_syscall = false;
                 } else if event == libc::PTRACE_EVENT_STOP || sig == libc::SIGSTOP {
-                    // New-thread initial stop (ptrace attach of a cloned thread): it
-                    // starts before any syscall, so force entry phase and resume.
+                    // New-thread initial stop: apply any pending ThreadCreate start
+                    // (RIP=entry, RDI=arg) here — the child is stopped, so no race.
+                    if let Some((entry, arg, _tls)) = self.wait_child_start.remove(&tid) {
+                        let mut nr: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid,
+                                0 as *mut libc::c_void, &mut nr as *mut _ as *mut libc::c_void) } >= 0 {
+                            nr.rip = entry; nr.rdi = arg;
+                            unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid,
+                                0 as *mut libc::c_void, &nr as *const _ as *mut libc::c_void); }
+                        }
+                    }
                     self.threads.entry(tid).or_default().in_syscall = true;
                     handle_syscall = false;
                 } else if sig == (libc::SIGTRAP | 0x80) {
@@ -229,6 +254,34 @@ impl Trap for PtraceTrap {
                             crate::arch::cur::set_args(&mut r, args);
                             self.setregs(tid, &r);
                             self.threads.entry(tid).or_default().in_syscall = false;
+                        }
+                        Action::ThreadCreate { entry, arg, stack_top, tls } => {
+                            // Issue Linux clone() in the GUEST (new thread lands in the
+                            // guest's address space). SetTLS + thread flags. The child's
+                            // RIP/RDI are fixed at the CLONE event so it runs entry(arg).
+                            self.pending_thread.insert(tid, (entry, arg, tls));
+                            const CLONE_VM: u64 = 0x100;
+                            const CLONE_FS: u64 = 0x200;
+                            const CLONE_FILES: u64 = 0x400;
+                            const CLONE_SIGHAND: u64 = 0x800;
+                            const CLONE_THREAD: u64 = 0x10000;
+                            const CLONE_SYSVSEM: u64 = 0x40000;
+                            const CLONE_SETTLS: u64 = 0x80000;
+                            const CLONE_PARENT_SETTID: u64 = 0x100000;
+                            const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+                            let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND
+                                | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS
+                                | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+                            // Linux clone(flags, child_stack, ptid, ctid, tls)
+                            r.orig_rax = 56; r.rax = 56;
+                            crate::arch::cur::set_args(&mut r, [flags, stack_top, 0, 0, tls, 0]);
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.in_syscall = false;
+                            // clone returns the child tid in the parent; FreeBSD thr_new
+                            // returns 0 on success, so force the parent's return to 0 at
+                            // its exit stop.
+                            st.suppress_ret = Some(0);
                         }
                         Action::Return(v) => {
                             crate::arch::cur::suppress(&mut r, v);

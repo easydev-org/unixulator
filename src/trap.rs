@@ -49,6 +49,11 @@ pub enum Action {
     Return(u64),
     /// Terminate the guest: the program called a translated exit.
     Exit(i32),
+    /// Create a thread: the backend issues Linux clone(flags, stack_top, ...) and, at
+    /// the resulting PTRACE_EVENT_CLONE, sets the new thread's RIP=entry and RDI=arg so
+    /// it starts at `entry(arg)` on the supplied stack with the given TLS. Used to map
+    /// FreeBSD thr_new (which passes start_func/arg/stack/tls) onto Linux clone.
+    ThreadCreate { entry: u64, arg: u64, stack_top: u64, tls: u64 },
 }
 
 /// A backend that can trap a guest's syscalls and run its loop.

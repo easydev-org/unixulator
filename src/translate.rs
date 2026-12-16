@@ -41,8 +41,12 @@ pub struct HostConsole;
 impl Console for HostConsole {
     fn write(&mut self, _fd: u64, buf: &[u8]) {
         // SAFETY: RUST: writing our own buffer to our own fd 1; `write(2)` copies.
-        unsafe {
-            libc::write(1, buf.as_ptr() as *const libc::c_void, buf.len());
+        // Write the whole buffer, looping on partial writes.
+        let mut off = 0usize;
+        while off < buf.len() {
+            let r = unsafe { libc::write(1, buf.as_ptr().add(off) as *const libc::c_void, buf.len() - off) };
+            if r <= 0 { break; }
+            off += r as usize;
         }
     }
 }
@@ -192,6 +196,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let len = regs.a[2] as usize;
                 let mut cap = vec![0u8; len.min(64 * 1024)];
                 let got = trap.read_mem(ptr, &mut cap);
+                if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] WRITE fd={} ptr={:#x} len={} got={} first={:?}", gfd, ptr, len, got, &cap[..got.min(16)]); }
                 // fd 1/2 -> console; any file fd -> the mapped host fd.
                 if gfd == 1 || gfd == 2 {
                     self.console.write(gfd, &cap[..got]);
@@ -296,7 +301,20 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // Identity calls: re-issue as the Linux syscall of the same meaning so the
             // guest's own kernel answers (FreeBSD getpid=20 vs Linux getpid=39, etc.).
-            crate::guest::Op::ThrNew => Action::Return((-11i64) as u64), // EAGAIN: real thread-create not yet implemented
+            // FreeBSD thr_new(455): thrparam* in a0. struct thrparam (amd64):
+            //   start_func(0) arg(8) stack_base(16) stack_size(24) tls_base(32)
+            //   tls_size(40) child_tid(48) parent_tid(56)
+            // Map to Linux clone with the child started at start_func(arg), stack top =
+            // stack_base+stack_size, and %fs = tls_base (Go's TLS).
+            crate::guest::Op::ThrNew => {
+                let mut p = [0u8; 64];
+                trap.read_mem(regs.a[0], &mut p);
+                let rd = |o: usize| u64::from_ne_bytes([p[o], p[o+1], p[o+2], p[o+3], p[o+4], p[o+5], p[o+6], p[o+7]]);
+                let start = rd(0); let arg = rd(8);
+                let stack_base = rd(16); let stack_size = rd(24);
+                let tls = rd(32);
+                if std::env::var_os("UX_FAKE_THREAD").is_some() { Action::Return(0) } else { Action::ThreadCreate { entry: start, arg, stack_top: stack_base + stack_size, tls } }
+            }
             // _umtx_op(obj, op, val, uaddr1, ut): translate WAIT/WAKE to Linux futex.
             // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
             crate::guest::Op::Umtx => Action::Return(0), // best-effort (see FINDINGS)
@@ -319,6 +337,12 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::Getrandom => Action::Syscall(318, regs.a),    // Linux getrandom
             crate::guest::Op::Brk => Action::Syscall(12, regs.a),           // Linux brk
             crate::guest::Op::Munmap => Action::Syscall(11, regs.a),        // Linux munmap
+            // Foreign exit: re-issue as Linux exit_group so the kernel tears down all
+            // threads after finishing (no abrupt SIGKILL race). Native Linux never
+            // reaches here (it Passes).
+            crate::guest::Op::Exit | crate::guest::Op::ExitGroup
+                if !self.guest.name().eq_ignore_ascii_case("linux") =>
+                Action::Syscall(231, [regs.a[0], 0, 0, 0, 0, 0]),
             crate::guest::Op::Exit | crate::guest::Op::ExitGroup => Action::Exit(regs.a[0] as i32),
             // --- fd-consuming path syscalls: perform with the mapped host fd ---
             crate::guest::Op::Getdents64 => {
