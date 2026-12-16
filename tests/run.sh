@@ -41,4 +41,5 @@ check memtime "$HERE/memtime.c"
 # landed with the right bytes (proves open-at/write went through the supervisor).
 [ "$(cat /tmp/lu_foobar.txt 2>/dev/null)" = "roundtrip-data" ] || { echo "FAIL: fio file content"; exit 1; }
 
+bash "$HERE/busybox.sh" || { echo "FAIL: busybox suite"; exit 1; }
 echo "LINUXULATOR_TESTS_PASS"

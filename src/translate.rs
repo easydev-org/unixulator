@@ -25,6 +25,9 @@ pub mod nr {
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
     pub const OPENAT: u64 = 257;
+    pub const GETDENTS64: u64 = 217;
+    pub const NEWFSTATAT: u64 = 262;
+    pub const FSTAT: u64 = 5;
     pub const MMAP: u64 = 9;
     pub const MUNMAP: u64 = 11;
     pub const BRK: u64 = 12;
@@ -240,6 +243,90 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             nr::EXIT | nr::EXIT_GROUP => Action::Exit(regs.a[0] as i32),
+            // --- fd-consuming path syscalls: perform with the mapped host fd ---
+            nr::GETDENTS64 => {
+                let gfd = regs.a[0];
+                let buf_ptr = regs.a[1];
+                let len = regs.a[2] as usize;
+                match self.fds.get(&gfd).copied() {
+                    Some(hfd) => {
+                        let want = len.min(1 << 20);
+                        let mut buf = vec![0u8; want];
+                        // SAFETY: raw getdents64(2) into our own buffer on a host fd.
+                        let r = unsafe {
+                            libc::syscall(libc::SYS_getdents64, hfd, buf.as_mut_ptr(), want)
+                        };
+                        if r < 0 {
+                            Action::Return((-(errno() as i64)) as u64)
+                        } else {
+                            let n = r as usize;
+                            trap.write_mem(buf_ptr, &buf[..n]);
+                            Action::Return(n as u64)
+                        }
+                    }
+                    None => Action::Return((-9i64) as u64), // -EBADF
+                }
+            }
+            nr::FSTAT => {
+                let gfd = regs.a[0];
+                let stat_ptr = regs.a[1];
+                match self.fds.get(&gfd).copied() {
+                    Some(hfd) => {
+                        // x86_64 struct stat is 144 bytes; guest and host are both
+                        // x86_64 Linux, so the layout is byte-identical.
+                        let mut st = [0u8; 144];
+                        // SAFETY: raw fstat(2) fills our 144-byte buffer.
+                        let r = unsafe {
+                            libc::syscall(libc::SYS_fstat, hfd, st.as_mut_ptr())
+                        };
+                        if r < 0 {
+                            Action::Return((-(errno() as i64)) as u64)
+                        } else {
+                            trap.write_mem(stat_ptr, &st);
+                            Action::Return(0)
+                        }
+                    }
+                    None => Action::Return((-9i64) as u64),
+                }
+            }
+            nr::NEWFSTATAT => {
+                // newfstatat(dirfd, path, statbuf, flags): resolve dirfd through the
+                // map, then perform it ourselves so struct stat matches.
+                // NB: dirfd is an `int`; the guest puts it in rdi zero-extended, so
+                // AT_FDCWD (-100) arrives as 0xFFFFFF9C. Sign-extend the low 32 bits.
+                let gdirfd = regs.a[0] as u32 as i32;
+                let path_ptr = regs.a[1];
+                let stat_ptr = regs.a[2];
+                let flags = regs.a[3] as i32;
+                let path = Self::read_path(trap, path_ptr);
+                let hdirfd: i32 = if gdirfd == AT_FDCWD as i32 {
+                    libc::AT_FDCWD
+                } else {
+                    match self.fds.get(&(gdirfd as u32 as u64)).copied() {
+                        Some(h) => h,
+                        None => return Action::Return((-9i64) as u64), // -EBADF
+                    }
+                };
+                let mut c = vec![0u8; path.len() + 1];
+                c[..path.len()].copy_from_slice(&path);
+                let mut st = [0u8; 144];
+                // SAFETY: raw newfstatat(2) with a valid NUL-terminated path + buffer.
+                let r = unsafe {
+                    libc::syscall(
+                        libc::SYS_newfstatat,
+                        hdirfd,
+                        c.as_ptr() as *const libc::c_char,
+                        st.as_mut_ptr(),
+                        flags,
+                    )
+                };
+                if r < 0 {
+                    Action::Return((-(errno() as i64)) as u64)
+                } else {
+                    trap.write_mem(stat_ptr, &st);
+                    Action::Return(0)
+                }
+            }
             // Explicitly-passed-through: the guest's own address space / clock /
             // entropy are the kernel's, identical to the host. See the doc on
             // `is_passthrough_by_design`.

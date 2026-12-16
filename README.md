@@ -38,7 +38,19 @@ base-linux path uses **ptrace** directly instead of those calls.
 
 ## Status
 
-Working (base-linux / ptrace backend), verified against unmodified static ELFs:
+Working (base-linux / ptrace backend), verified against unmodified static ELFs **and
+a real static busybox** (22 applets, byte-identical stdout + exit code):
+
+```
+$ tests/busybox.sh
+[bb] pass=22 fail=0
+BUSYBOX_STATIC_PASS
+```
+
+The busybox suite exercises the syscall mix a real program needs — `openat`,
+`getdents64`, `fstat`/`newfstatat`, `readlinkat`, `clock_gettime`, `getrandom`,
+`brk`, `read`/`write`/`lseek`/`close` — across `ls`/`cat`/`grep`/`find`/`md5sum`/
+`readlink`/`date`/... All pass.
 
 | guest syscall | translation |
 |---|---|
@@ -47,6 +59,8 @@ Working (base-linux / ptrace backend), verified against unmodified static ELFs:
 | `write` (0x1) | fd 1/2 → console; file fds → the mapped host fd. Arg read from guest memory; guest's call suppressed, ret faked to bytes written |
 | `lseek` (0x8) | forwarded to the mapped host fd |
 | `close` (0x3) | drops the fd map entry, closes the host fd |
+| `getdents64` (0xd9) | directory read on the mapped host fd; result written into guest memory |
+| `fstat` (0x5) / `newfstatat` (0x106) | performed on the mapped host fd (or AT_FDCWD) with a byte-identical x86_64 `struct stat` |
 | `exit` / `exit_group` (0x3c / 0xe7) | guest terminated, exit code propagated |
 | `brk`(0xc) / `mmap`(0x9) / `munmap`(0xb) | **passthrough by design** — the guest is a native process; its address space is the kernel's |
 | `clock_gettime` (0xe4) / `getrandom` (0x13e) | **passthrough by design** — same clock/entropy as the host |
