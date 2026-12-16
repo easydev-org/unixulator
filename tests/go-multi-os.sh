@@ -36,13 +36,17 @@ check() {
     local out rc
     if [ "$mode" = native ]; then
         out=$(timeout 25 "$LU" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
+    elif [ "$mode" = loader ]; then
+        # dynamically-linked guest (openbsd/solaris/illumos): go through guestld.
+        bash "$ROOT/tools/build-guestld.sh" "$os" "$TMP/guestld_$os" 2>/dev/null
+        out=$(timeout 25 "$LU" --translate --guest "$os" "$TMP/guestld_$os" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
     else
         out=$(timeout 25 "$LU" --translate --guest "$os" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
     fi
     rc=$?
     if printf '%s' "$out" | grep -q "go-multi-ok"; then
         pass=$((pass+1)); echo "[gmo]   OK   $os ($mode) -> $(printf '%s' "$out"|head -1)"
-    elif [ "$os" = linux ] || [ "$os" = freebsd ] || [ "$os" = netbsd ] || [ "$os" = dragonfly ]; then
+    elif [ "$os" = linux ] || [ "$os" = freebsd ] || [ "$os" = netbsd ] || [ "$os" = dragonfly ] || [ "$os" = openbsd ]; then
         fail=$((fail+1)); failed="$failed\n  FAIL $os ($mode) rc=$rc out=[$(printf '%s' "$out"|head -1)]"
     else
         skip=$((skip+1)); echo "[gmo]   todo $os (translate/$mode: entry+ABI pending)"
@@ -52,7 +56,7 @@ check() {
 check linux      native
 check freebsd    translate
 check netbsd     translate
-check openbsd    translate
+check openbsd    loader
 check dragonfly  translate
 check solaris    translate
 check illumos    translate
