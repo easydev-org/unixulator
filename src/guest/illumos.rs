@@ -54,7 +54,7 @@ impl GuestAbi for Illumos {
             x if x == n::MUNMAP => Op::Munmap,
             x if x == n::CLOCK_GETTIME => Op::ClockGettime,
             x if x == n::SYSTEMINFO => Op::Systeminfo,
-            x if x == n::MEMCNTL => Op::Mprotect,
+            x if x == n::MEMCNTL => Op::Memcntl,
             x if x == n::RESOLVEPATH => Op::Resolvepath,
             x if x == n::MMAPOBJ => Op::Mmapobj,
             x if x == n::LWP_PRIVATE => Op::LwpPrivate,

@@ -692,6 +692,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if self.guest.name().eq_ignore_ascii_case("illumos") && prot & 0x4 != 0 { prot |= 0x1; }
                 Action::Syscall(10, [regs.a[0], regs.a[1], prot, regs.a[3], regs.a[4], regs.a[5]])
             }      // Linux mprotect
+            crate::guest::Op::Memcntl => Action::Return(0),
             crate::guest::Op::LwpPrivate => {
                 // lwp_private(cmd, arg): 0=_LWP_SETPRIVATE(%fs=arg), 1=_LWP_GETPRIVATE(return %fs).
                 let cmd = regs.a[0];
