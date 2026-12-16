@@ -41,6 +41,8 @@ pub enum Op {
     Getcwd,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).
     SetFsTcb,
+    /// BSD `__syscall(nr, args...)` indirect gate: re-dispatch a[0] as the real nr.
+    IndirectSyscall,
     /// FreeBSD thr_new (455): thread creation. Best-effort (see handler).
     ThrNew,
     /// NetBSD _lwp_setprivate(317): a0 = TLS pointer -> arch_prctl(SET_FS, a0).

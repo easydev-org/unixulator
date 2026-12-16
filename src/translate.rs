@@ -632,6 +632,15 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // _umtx_op(obj, op, val, uaddr1, ut): translate WAIT/WAKE to Linux futex.
             // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
             crate::guest::Op::Umtx => Action::Return(0), // best-effort (see FINDINGS)
+            crate::guest::Op::IndirectSyscall => {
+                // BSD __syscall(nr, a1..a5): re-dispatch a[0] with args shifted down.
+                let real_nr = regs.a[0];
+                let mut r2 = Regs { nr: real_nr, a: [regs.a[1], regs.a[2], regs.a[3], regs.a[4], regs.a[5], 0], arg4_alt: regs.a[4], ret: 0, sp: regs.sp };
+                // Only handle the case where the target is one we translate; recurse.
+                // Avoid infinite recursion if a[0]==198.
+                if real_nr == regs.nr { Action::Return((-38i64) as u64) }
+                else { self.translate(trap, &mut r2) }
+            }
             crate::guest::Op::Getpid => Action::Syscall(39, [0; 6]),
             crate::guest::Op::Mprotect => Action::Syscall(10, regs.a),      // Linux mprotect
             crate::guest::Op::Getcwd => {
@@ -1112,6 +1121,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if self.guest.name().eq_ignore_ascii_case("linux") {
                     Action::Pass
                 } else {
+                    if trace_on!("UX_EN") { #[cfg(feature="std")] eprintln!("[en] nr={:#x} a0={:#x} a1={:#x} a2={:#x} a3={:#x}", regs.nr, regs.a[0], regs.a[1], regs.a[2], regs.a[3]); }
                     Action::Return((-38i64) as u64) // -ENOSYS
                 }
             }
