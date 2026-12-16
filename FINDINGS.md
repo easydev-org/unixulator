@@ -776,3 +776,23 @@ illumos's brk base to the guest's actual heap (or emulating sbrk with a supervis
 heap). This is the final, narrow malloc-arena detail.
 
 5 distros pass; easyos real-musl+FreeBSD-ABI pass; easyvm needs easyemu_vmm source.
+
+## illumos malloc: allocator internals traced (2026-12)
+
+malloc@0x9fe20 -> allocator@0x9fea0 (a free-list/bins allocator over globals at
+lzero+... 0x1990a0..). Small allocs come from cached bins; when empty it grows via
+grow@0xa0750 which calls **sbrk@0xf1b20(0)** then checks `rax == -1` (fail). sbrk@0xf1b20
+first checks the malloc-ready flag (0x18d2d0, set=1 confirmed) then _sbrk_unlocked@0xf1ba0,
+which reads `__curbrk` (0x19cb20); if 0 it initialises it via syscall-wrapper @0x11da20 =
+`mov $0x11,%eax; syscall` (illumos **brk nr 17 via the `syscall` instruction**).
+
+Our Op::Brk(17)->Linux brk(12) works: brk(0) returns the process break (Linux uses a single
+break shared with ld.so, so it is ~0x3daf000, not illumos `_end`=0x419898). sbrk/malloc should
+still work from that base since sbrk is relative. The remaining realloc-NULL is a narrow
+allocator-internal bookkeeping/arena detail (the 0x10000 MAP_ALIGN arena mmap succeeds and is
+trimmed to a 64 KiB-aligned base, but the allocator still fails to carve a block), needing
+guest-level single-step of malloc@0x9fea0's bin walk / grow. This is the final, small step.
+
+Everything before it on illumos works: full library closure load, all 5 reloc types,
+DT_HASH cross-object symbols, ld.so export registration, stdio _iob COPY, MAP_ALIGN arenas,
+brk, and the libc CI init (malloc-ready set).
