@@ -1006,7 +1006,11 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                                 f
                             }
                         };
-                        Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], lflags, u64::MAX, regs.a[5]])
+                        // illumos MAP_ALIGN(0x200): addr is an alignment request (not a
+                        // fixed address). Linux has no equivalent and can return a small
+                        // literal addr; pass addr=0 unless MAP_FIXED(0x10) is set.
+                        let addr = if illumos && (flags & 0x10 == 0) { 0 } else { regs.a[0] };
+                        Action::Syscall(9, [addr, regs.a[1], regs.a[2], lflags, u64::MAX, regs.a[5]])
                     } else {
                         Action::Pass
                     }

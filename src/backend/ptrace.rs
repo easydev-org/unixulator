@@ -55,6 +55,10 @@ pub struct PtraceTrap {
     /// symbols). Undefined symbols in later objects are bound against this map (libc
     /// loads before libshell, so libshell's __stack_chk_guard etc. resolve here).
     ill_symtab: HashMap<Vec<u8>, u64>,
+    /// illumos ET_EXEC main executable path: re-apply its COPY/GLOB_DAT relocs after each
+    /// library mmapobj (illumos ld.so binds the main object's COPY before the definer is
+    /// mapped, leaving data imports zero).
+    ill_main: Option<String>,
 }
 
 
@@ -412,7 +416,7 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new() })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new(), ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None } })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -421,6 +425,99 @@ impl PtraceTrap {
 
     fn setregs(&self, tid: i32, r: &libc::user_regs_struct) {
         crate::arch::cur::setregs(tid, r);
+    }
+
+    fn apply_main_relocs(&mut self) {
+        use std::os::unix::fs::FileExt;
+        use crate::trap::Trap;
+        let path = match &self.ill_main { Some(p) => p.clone(), None => return };
+        let f = match std::fs::File::open(&path) { Ok(f) => f, Err(_) => return };
+        let mut eh = [0u8; 64];
+        if f.read_at(&mut eh, 0).unwrap_or(0) < 64 || &eh[0..4] != b"\x7fELF" || eh[4] != 2 { return; }
+        if u16::from_le_bytes([eh[16], eh[17]]) != 2 { return; }
+        let e_phoff = u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+        let e_phentsize = u16::from_le_bytes([eh[54],eh[55]]) as u64;
+        let e_phnum = u16::from_le_bytes([eh[56],eh[57]]) as u64;
+        let mut dyn_off = 0u64; let mut dyn_sz = 0u64;
+        let mut loads: Vec<(u64,u64,u64)> = Vec::new();
+        for i in 0..e_phnum {
+            let mut ph = [0u8; 56];
+            if f.read_at(&mut ph, e_phoff + i*e_phentsize).unwrap_or(0) < 56 { break; }
+            let t = u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]);
+            if t == 1 {
+                loads.push((u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]),
+                            u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]),
+                            u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]])));
+            } else if t == 2 {
+                dyn_off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+                dyn_sz = u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]);
+            }
+        }
+        if dyn_sz == 0 { return; }
+        let va2off = |va: u64| -> Option<u64> {
+            for &(pv,po,fs) in &loads { if va >= pv && va < pv + fs { return Some(po + (va - pv)); } }
+            None
+        };
+        let mut rela_va=0u64; let mut rela_sz=0u64; let mut symtab_va=0u64; let mut strtab_va=0u64;
+        let mut d=[0u8;16];
+        for i in 0..(dyn_sz/16) as usize {
+            if f.read_at(&mut d, dyn_off+(i as u64)*16).unwrap_or(0)<16 { break; }
+            let tag=u64::from_le_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]]);
+            let val=u64::from_le_bytes([d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]]);
+            if tag==0 { break; }
+            match tag { 7=>rela_va=val, 8=>rela_sz=val, 6=>symtab_va=val, 5=>strtab_va=val, _=>{} }
+        }
+        if rela_va==0||rela_sz==0||symtab_va==0 { return; }
+        let symtab_off=va2off(symtab_va).unwrap_or(0);
+        let strtab_off=va2off(strtab_va).unwrap_or(0);
+        let rela_off=va2off(rela_va).unwrap_or(0);
+        if symtab_off==0||rela_off==0 { return; }
+        let sym_name=|si:u32|->Vec<u8>{
+            let mut se=[0u8;24];
+            if f.read_at(&mut se, symtab_off+(si as u64)*24).unwrap_or(0)<24 { return Vec::new(); }
+            let st_name=u32::from_le_bytes([se[0],se[1],se[2],se[3]]) as u64;
+            if strtab_off==0||st_name==0 { return Vec::new(); }
+            let mut nm=Vec::new(); let mut b=[0u8;1]; let mut o=strtab_off+st_name;
+            while f.read_at(&mut b,o).unwrap_or(0)==1 && b[0]!=0 && nm.len()<256 { nm.push(b[0]); o+=1; }
+            nm
+        };
+        let sym_meta=|si:u32|->(u64,u16,u64){
+            let mut se=[0u8;24];
+            if f.read_at(&mut se, symtab_off+(si as u64)*24).unwrap_or(0)<24 { return (0,0,0); }
+            (u64::from_le_bytes([se[8],se[9],se[10],se[11],se[12],se[13],se[14],se[15]]),
+             u16::from_le_bytes([se[6],se[7]]),
+             u64::from_le_bytes([se[16],se[17],se[18],se[19],se[20],se[21],se[22],se[23]]))
+        };
+        let mut rb2=[0u8;24];
+        for i in 0..(rela_sz/24) as usize {
+            if f.read_at(&mut rb2, rela_off+(i as u64)*24).unwrap_or(0)<24 { break; }
+            let r_offset=u64::from_le_bytes([rb2[0],rb2[1],rb2[2],rb2[3],rb2[4],rb2[5],rb2[6],rb2[7]]);
+            let r_info=u64::from_le_bytes([rb2[8],rb2[9],rb2[10],rb2[11],rb2[12],rb2[13],rb2[14],rb2[15]]);
+            let r_type=(r_info & 0xffff_ffff) as u32;
+            let r_sym=(r_info>>32) as u32;
+            let addend=u64::from_le_bytes([rb2[16],rb2[17],rb2[18],rb2[19],rb2[20],rb2[21],rb2[22],rb2[23]]);
+            match r_type {
+                8 => { self.write_mem(r_offset, &addend.to_le_bytes()); }
+                6 | 7 => {
+                    let (stv,shn,_)=sym_meta(r_sym);
+                    let v = if shn!=0 && shn!=0xfff1 { stv }
+                            else { let nm=sym_name(r_sym); if !nm.is_empty(){*self.ill_symtab.get(&nm).unwrap_or(&0)}else{0} };
+                    if v!=0 { self.write_mem(r_offset,&v.to_le_bytes()); }
+                }
+                5 => {
+                    let (_,_,sz)=sym_meta(r_sym);
+                    let nm=sym_name(r_sym);
+                    let src = if !nm.is_empty(){*self.ill_symtab.get(&nm).unwrap_or(&0)}else{0};
+                    if src!=0 {
+                        let mut sz=sz; if sz==0||sz>65536 { sz=8; }
+                        let mut cb=vec![0u8; sz as usize];
+                        let n=self.read_mem(src,&mut cb);
+                        self.write_mem(r_offset,&cb[..n]);
+                    }
+                }
+                _=>{}
+            }
+        }
     }
 }
 
@@ -750,6 +847,7 @@ impl Trap for PtraceTrap {
                         }
                     }
                 } else {
+                    if std::env::var_os("UX_R2").is_some() && (r.orig_rax==9||r.orig_rax==12) { eprintln!("[r2] nr={} rax={:#x}", r.orig_rax, r.rax); }
                     // Syscall-exit stop: if a file-mmap fill is pending, the guest's
                     // anonymous mmap has now returned its address in rax; read the file
                     // bytes via the supervisor's own fd and poke them into the guest.
@@ -1029,6 +1127,7 @@ impl Trap for PtraceTrap {
                             self.write_mem(n_ptr, &(results.len() as u32).to_le_bytes());
                             let _ = span;
                         }
+                        self.apply_main_relocs();
                         crate::arch::cur::set_ret(&mut r, 0);
                         self.setregs(tid, &r);
                     }
