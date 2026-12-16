@@ -1,0 +1,40 @@
+--- src/sched.rs.bak2	2026-12-16 21:58:55.882242796 +0000
++++ src/sched.rs	2026-12-16 22:03:16.035990962 +0000
+@@ -125,6 +125,7 @@
+     /// Saved register frame (arch TrapFrame, opaque 256 bytes) of a task parked in
+     /// ST_UNIX_SYSCALL so the supervisor can read/write its GPRs.
+     pub unix_frame: [u64; 32],
++    pub unix_resume_ready: bool,
+     pub fault_addr: u64, // CR2 of the last fault (valid while BLK_FAULTED)
+     pub fault_rip: u64,  // instruction pointer at the fault
+     pub fault_err: u64,  // error code / vector
+@@ -201,6 +202,7 @@
+             unix_sup: -1,
+             unix_notif: -1,
+             unix_frame: [0; 32],
++            unix_resume_ready: false,
+             fault_addr: 0,
+             fault_rip: 0,
+             fault_err: 0,
+@@ -1239,7 +1241,9 @@
+ /// reload after the supervisor resumes it). None if not parked.
+ pub fn unix_guest_frame(tid: usize) -> Option<[u64; 32]> {
+     if tid == 0 || tid >= MAX_TASKS { return None; }
+-    let t = task(tid);
++    let _l = crate::sync::SCHED.lock();
++    let t = task_mut(tid);
++    if t.unix_resume_ready { t.unix_resume_ready = false; return Some(t.unix_frame); }
+     if t.state != ST_UNIX_SYSCALL { return None; }
+     Some(t.unix_frame)
+ }
+@@ -1254,8 +1258,9 @@
+     let t = task_mut(tid);
+     if t.state != ST_UNIX_SYSCALL { return false; }
+     t.unix_frame[ri] = val;
+-    t.unix_frame[pi] = t.unix_frame[pi].wrapping_add(crate::arch::UNIX_SYSCALL_LEN);
++    let _ = pi;
+     t.state = ST_RUNNABLE;
++    t.unix_resume_ready = true;
+     rq_enqueue_locked(tid);
+     true
+ }
