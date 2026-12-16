@@ -20,6 +20,8 @@ pub enum Op {
     Stat,
     /// getrlimit/setrlimit (resource limits; libthr/libc init needs these).
     Getrlimit, Setrlimit,
+    /// illumos systeminfo(cmd, buf, len): return architecture/ISA strings.
+    Systeminfo,
     Ftruncate, Fchmod, Fchown, Fchdir, Fsync, Fdatasync, Flock, Fcntl,
     Pread64, Pwrite64,
     Dup, Dup2, Dup3,

@@ -19,7 +19,7 @@ mod n {
     pub const IOCTL: u64 = 54; pub const DUP: u64 = 41; pub const DUP2: u64 = 90;
     pub const MMAP: u64 = 115; pub const MUNMAP: u64 = 117; pub const FTRUNCATE: u64 = 130;
     pub const FSYNC: u64 = 58; pub const OPENAT: u64 = 244; pub const FSTATAT: u64 = 244;
-    pub const CLOCK_GETTIME: u64 = 243;
+    pub const CLOCK_GETTIME: u64 = 243; pub const SYSTEMINFO: u64 = 139; pub const MEMCNTL: u64 = 131;
 }
 
 impl GuestAbi for Illumos {
@@ -48,6 +48,8 @@ impl GuestAbi for Illumos {
             x if x == n::MMAP => Op::Mmap,
             x if x == n::MUNMAP => Op::Munmap,
             x if x == n::CLOCK_GETTIME => Op::ClockGettime,
+            x if x == n::SYSTEMINFO => Op::Systeminfo,
+            x if x == n::MEMCNTL => Op::Mprotect,
             _ => return None,
         })
     }

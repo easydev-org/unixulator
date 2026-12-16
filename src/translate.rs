@@ -642,6 +642,22 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 else { self.translate(trap, &mut r2) }
             }
             crate::guest::Op::Getpid => Action::Syscall(39, [0; 6]),
+            crate::guest::Op::Systeminfo => {
+                // illumos systeminfo(cmd, buf, len). Return NUL-terminated strings for the
+                // architecture/ISA queries the rtld wants; 0 for other cmds.
+                let cmd = regs.a[0]; let buf = regs.a[1]; let len = regs.a[2] as usize;
+                let s: &[u8] = match cmd {
+                    5 | 6 => b"amd64\0",          // SI_MACHINE / SI_ARCHITECTURE
+                    7 => b"amd64\0",               // SI_ISALIST
+                    1 => b"SunOS\0",               // SI_SYSNAME
+                    8 => b"i86pc\0",               // SI_PLATFORM
+                    3 => b"5.11\0",                // SI_RELEASE
+                    _ => b"\0",
+                };
+                let n = s.len().min(len);
+                if buf != 0 && n > 0 { trap.write_mem(buf, &s[..n]); }
+                Action::Return(n as u64)
+            }
             crate::guest::Op::Mprotect => Action::Syscall(10, regs.a),      // Linux mprotect
             crate::guest::Op::Getcwd => {
                 let buf = regs.a[0];
