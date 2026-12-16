@@ -83,7 +83,6 @@ impl FileSys for EasyosFs {
     fn open(&mut self, path: &[u8], _flags: i32) -> Result<i32, i64> {
         match self.find(path) {
             Some(i) => {
-                // pick a free synthetic host-fd slot (we only track via the guest map)
                 let h = 100 + self.open.len() as i32;
                 self.open.insert(h as u64, (i, 0));
                 Ok(h)
@@ -157,13 +156,14 @@ impl Trap for EasyosTrap {
                 ret: e::sup_getregs(self.tid, RAX),
                 sp: 0,
             };
-            match on_entry(self, &mut r) {
+            let act = on_entry(self, &mut r);
+            match act {
                 Action::Exit(code) => {
                     let _ = e::sup_set_ret(self.tid, 0);
                     return code;
                 }
                 Action::Return(v) => {
-                    let _ = e::sup_set_ret(self.tid, v);
+                        let _ = e::sup_set_ret(self.tid, v);
                 }
                 _ => {
                     // Rewrite/Syscall/Pass: easyos has no host kernel to re-run a
