@@ -18,7 +18,7 @@ mod n {
     pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const MMAP: u64 = 197;
     pub const MUNMAP: u64 = 73; pub const FTRUNCATE: u64 = 201; pub const FSYNC: u64 = 95;
     pub const GETDENTS: u64 = 99; pub const FSTATAT: u64 = 571; pub const OPENAT: u64 = 574;
-    pub const CLOCK_GETTIME: u64 = 87; pub const GETRANDOM: u64 = 7;
+    pub const CLOCK_GETTIME: u64 = 87; pub const GETRANDOM: u64 = 7; pub const GETLOGIN: u64 = 49;
 }
 
 impl GuestAbi for OpenBsd {
@@ -49,6 +49,7 @@ impl GuestAbi for OpenBsd {
             x if x == n::MUNMAP => Op::Munmap,
             x if x == n::CLOCK_GETTIME => Op::ClockGettime,
             x if x == n::GETRANDOM => Op::Getrandom,
+            x if x == n::GETLOGIN => Op::Getlogin,
             _ => return None,
         })
     }

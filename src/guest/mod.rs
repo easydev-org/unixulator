@@ -34,7 +34,7 @@ pub enum Op {
     Sigaltstack, Sigprocmask, Sigaction,
     /// getpid/gettid-like identity calls (return the supervisor's is close enough for
     /// many guests; can be virtualised later).
-    Getpid, Getppid, Getuid, Geteuid, Getgid, Getegid,
+    Getpid, Getppid, Getuid, Geteuid, Getgid, Getegid, Getlogin,
     /// FreeBSD thr_new (455): thread creation. Best-effort (see handler).
     ThrNew,
     /// NetBSD _lwp_setprivate(317): a0 = TLS pointer -> arch_prctl(SET_FS, a0).

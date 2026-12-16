@@ -607,6 +607,12 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
             crate::guest::Op::Umtx => Action::Return(0), // best-effort (see FINDINGS)
             crate::guest::Op::Getpid => Action::Syscall(39, [0; 6]),
+            crate::guest::Op::Getlogin => {
+                // getlogin(namebuf, namelen): write "root\0", return 0.
+                let buf = regs.a[0]; let cap = regs.a[1] as usize;
+                if buf != 0 && cap > 0 { let n = cap.min(5); trap.write_mem(buf, &b"root\0"[..n]); }
+                Action::Return(0)
+            }
             crate::guest::Op::Getppid => Action::Syscall(110, [0; 6]),
             crate::guest::Op::Getuid => Action::Syscall(102, [0; 6]),
             crate::guest::Op::Geteuid => Action::Syscall(107, [0; 6]),
