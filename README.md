@@ -50,7 +50,29 @@ Two **translation modes** (what the core does with each syscall):
   Linux kernel underneath** — every syscall must be served by the supervisor. This is
   the core that ports to the easyos fault-supervisor backend.
 
+## Guests supported
+
+The core translates **semantic ops** (read/write/open/mmap/...) and takes the mapping
+from a per-guest `GuestAbi` table, so one engine serves many Unix guests — all of which
+have their stable ABI at the syscall boundary (the "B" class; Windows/macOS do not).
+
+| guest | status | notes |
+|---|---|---|
+| `linux` | **verified** (native: busybox/heavy/dynamic/toolchain/production green) | x86_64 + asm-generic |
+| `freebsd` | table (amd64 numbers) | struct/errno fixups + runtime pending easyos backend |
+| `netbsd` | table | + sysctl tree is the big extra |
+| `openbsd` | skeleton | OpenBSD does not promise cross-release ABI |
+| `dragonfly` | skeleton | FreeBSD-4.x ancestry, drifted numbers |
+| `illumos` | skeleton | doors/STREAMS not modelled |
+| `redox` | placeholder | numbers not transcribed; ~no binary ecosystem |
+| `haiku` | placeholder | BeOS kits live above the syscall boundary |
+
+`--list-guests` prints this live (with each guest's `verified` flag). Windows/macOS are
+**not** guests here: their stable ABI is Win32 / libSystem+Mach, so they need
+API-level reimplementation (Wine/Darling style), not syscall translation.
+
 ## Status
+
 
 Working (base-linux / ptrace backend). Two test dimensions:
 
