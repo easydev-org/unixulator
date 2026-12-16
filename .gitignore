@@ -2,3 +2,4 @@
 tests/hello
 tests/fio
 tests/memtime
+core.*
