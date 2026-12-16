@@ -21,6 +21,7 @@ use std::collections::HashMap;
 /// numbers (e.g. aarch64 openat=56, read=63; riscv64 follows the generic table), so
 /// porting the translate backend to those targets means supplying a per-arch `nr`
 /// table here; the `arch` register mapping and the `Trap` seam are already in place.
+#[cfg(target_arch = "x86_64")]
 pub mod nr {
     pub const READ: u64 = 0;
     pub const WRITE: u64 = 1;
@@ -45,16 +46,55 @@ pub mod nr {
     pub const PWRITE64: u64 = 18;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
+    pub const DUP3: u64 = 292;
     pub const IOCTL: u64 = 16;
     pub const SENDFILE: u64 = 40;
     pub const POLL: u64 = 7;
-    pub const DUP3: u64 = 292;
     pub const PPOLL: u64 = 271;
     pub const MMAP: u64 = 9;
     pub const MUNMAP: u64 = 11;
     pub const BRK: u64 = 12;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const GETRANDOM: u64 = 318;
+}
+
+// aarch64 + riscv64 share the asm-generic syscall table (no open/dup2/poll; use
+// openat/dup3/ppoll). Missing entries are u64::MAX so their match arm never hits.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+pub mod nr {
+    pub const READ: u64 = 63;
+    pub const WRITE: u64 = 64;
+    pub const CLOSE: u64 = 57;
+    pub const LSEEK: u64 = 62;
+    pub const EXIT: u64 = 93;
+    pub const EXIT_GROUP: u64 = 94;
+    pub const OPEN: u64 = u64::MAX;
+    pub const OPENAT: u64 = 56;
+    pub const GETDENTS64: u64 = 61;
+    pub const NEWFSTATAT: u64 = 79;
+    pub const FSTAT: u64 = 80;
+    pub const FTRUNCATE: u64 = 46;
+    pub const FCHMOD: u64 = 52;
+    pub const FCHOWN: u64 = 55;
+    pub const FCHDIR: u64 = 50;
+    pub const FSYNC: u64 = 82;
+    pub const FDATASYNC: u64 = 83;
+    pub const FLOCK: u64 = 32;
+    pub const FCNTL: u64 = 25;
+    pub const PREAD64: u64 = 67;
+    pub const PWRITE64: u64 = 68;
+    pub const DUP: u64 = 23;
+    pub const DUP2: u64 = u64::MAX;
+    pub const DUP3: u64 = 24;
+    pub const IOCTL: u64 = 29;
+    pub const SENDFILE: u64 = 71;
+    pub const POLL: u64 = u64::MAX;
+    pub const PPOLL: u64 = 73;
+    pub const MMAP: u64 = 222;
+    pub const MUNMAP: u64 = 215;
+    pub const BRK: u64 = 214;
+    pub const CLOCK_GETTIME: u64 = 113;
+    pub const GETRANDOM: u64 = 278;
 }
 
 /// Syscalls we deliberately let run **unchanged** on the host kernel.
