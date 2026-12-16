@@ -658,7 +658,14 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if buf != 0 && n > 0 { trap.write_mem(buf, &s[..n]); }
                 Action::Return(n as u64)
             }
-            crate::guest::Op::Mprotect => Action::Syscall(10, regs.a),      // Linux mprotect
+            crate::guest::Op::Mprotect => {
+                if trace_on!("UX_MU"){#[cfg(feature="std")]eprintln!("[mprot] addr={:#x} len={:#x} prot={:#x}", regs.a[0], regs.a[1], regs.a[2]);}
+                let mut prot = regs.a[2];
+                // illumos/libc may mprotect(PROT_EXEC) expecting exec implies read; Linux
+                // PROT_EXEC alone is not readable (x86 needs read for exec anyway). Add READ.
+                if self.guest.name().eq_ignore_ascii_case("illumos") && prot & 0x4 != 0 { prot |= 0x1; }
+                Action::Syscall(10, [regs.a[0], regs.a[1], prot, regs.a[3], regs.a[4], regs.a[5]])
+            }      // Linux mprotect
             crate::guest::Op::Getcwd => {
                 let buf = regs.a[0];
                 if buf != 0 { trap.write_mem(buf, b"/\0"); }
@@ -719,7 +726,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             crate::guest::Op::Getrandom => Action::Syscall(318, regs.a),    // Linux getrandom
             crate::guest::Op::Brk => Action::Syscall(12, regs.a),           // Linux brk
-            crate::guest::Op::Munmap => Action::Syscall(11, regs.a),        // Linux munmap
+            crate::guest::Op::Munmap => { if trace_on!("UX_MU"){#[cfg(feature="std")]eprintln!("[munmap] addr={:#x} len={:#x}", regs.a[0], regs.a[1]);} Action::Syscall(11, regs.a) }        // Linux munmap
             // Foreign exit: re-issue as Linux exit_group so the kernel tears down all
             // threads after finishing (no abrupt SIGKILL race). Native Linux never
             // reaches here (it Passes).
@@ -894,6 +901,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // different process in base-linux).
             crate::guest::Op::Mmap => {
                 let flags = regs.a[3];
+                if trace_on!("UX_MM") { #[cfg(feature="std")] eprintln!("[mm] addr={:#x} len={:#x} prot={:#x} fl={:#x} fd={}", regs.a[0],regs.a[1],regs.a[2],regs.a[3],regs.a[4] as i64); }
                 // FreeBSD MAP_ANON=0x1000, Linux MAP_ANONYMOUS=0x20; fd=-1 (any width)
                 // also means anonymous on both. For a foreign guest the syscall number
                 // (e.g. FreeBSD 477) is not mmap on Linux, so we must re-issue it as
