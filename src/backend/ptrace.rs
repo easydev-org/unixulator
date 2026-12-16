@@ -90,7 +90,16 @@ impl PtraceTrap {
                     &mut r as *mut _ as *mut libc::c_void,
                 ) >= 0
                 {
-                    r.rdi = r.rsp;
+                    // FreeBSD/NetBSD/DragonFly entry convention:
+                    //  * argc is read from %rdi (= original stack pointer, where argc sits)
+                    //  * at entry %rsp must be 8 (mod 16), because their crt1 `_start`
+                    //    does `push rbp; ...; call __libc_start1` with no re-alignment,
+                    //    so the callee only gets the ABI-correct 8 (mod 16) if entry
+                    //    %rsp is 8 (mod 16). Linux hands us %rsp == 0 (mod 16).
+                    // Fix: keep %rdi pointing at argc, but drop %rsp by 8.
+                    let argc_ptr = r.rsp;
+                    r.rdi = argc_ptr;
+                    r.rsp = argc_ptr - 8;
                     libc::ptrace(
                         libc::PTRACE_SETREGS,
                         main_tid,
@@ -245,7 +254,7 @@ impl Trap for PtraceTrap {
                     if std::env::var_os("LU_SIGTRACE").is_some() {
                         let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                         unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                        eprintln!("[pt] tid={} deliver signal={} rip={:#x} rsp={:#x} r8={:#x} r9={:#x}", tid, sig, q.rip, q.rsp, q.r8, q.r9);
+                        eprintln!("[pt] tid={} deliver signal={} rip={:#x} rsp={:#x} rbp={:#x} rsi={:#x} rdi={:#x}", tid, sig, q.rip, q.rsp, q.rbp, q.rsi, q.rdi);
                     }
                     resume_sig = sig;
                     handle_syscall = false;

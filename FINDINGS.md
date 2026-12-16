@@ -125,3 +125,85 @@ The remaining work per OS is a bounded set of syscall-number + struct-layout map
 (the exact kind already done for FreeBSD: entry convention, TLS-set syscall, identity/
 time mapper, and thread-create -> clone). No architectural blocker remains; FreeBSD is
 the complete reference implementation.
+
+## Root cause for openbsd / solaris / illumos Go (2026-12 fourth pass)
+
+These three GOOSes produce **dynamically linked** Go binaries: Go has no static runtime
+for them, so `go build` external-links against that OS's own `libc` and `ld.so`:
+
+```
+$ readelf -l hello_openbsd | grep INTERP
+  [Requesting program interpreter: /usr/libexec/ld.so]
+$ readelf -d hello_openbsd | grep NEEDED
+  NEEDED libc.so   NEEDED libpthread.so
+```
+
+Their runtime `newosproc` calls libc `pthread_create`, and they use libc
+`kqueue`/`sigaction`/`sysctl` (openbsd) or `port_create`/`sem_*`/`pthread_*` (solaris/
+illumos). None of those libc binaries exist on a Linux host, and Linux's ELF loader
+rejects the foreign `PT_INTERP` before any instruction runs — hence "0 syscalls".
+
+That is why freebsd/netbsd/dragonfly work: their Go binaries are **static** (Go ships a
+self-contained runtime for them). openbsd/solaris/illumos are the dynamic trio.
+
+Tractable path (not yet done): provide a static libc-symbol shim (44/54/59 thin
+syscall wrappers) and link the Go binary against it with `-linkmode=external -extld=...`
+so the result is static (no PT_INTERP); unixulator already translates those OSes'
+syscall numbers, so the shim wrappers just need to issue the guest syscall.
+
+## Static vs dynamic linking across the 7 guests (2026-12 fifth pass)
+
+The foundation was measured and hardened on two axes per guest: **static** and
+**dynamic** linking.
+
+### Static linking — WORKS for all 7 (tests/static-libc.sh → STATIC_LIBC_PASS 7/7)
+
+A statically linked program that uses a libc (a minimal shim: `write`/`read`/`exit`
+wrappers with the *guest's* syscall numbers, plus a crt1 that calls `main`) runs on
+every guest ABI. The program does real work (recursive fib + a 1000-iteration sum,
+checked for exact values) so the translated control flow/stack is exercised, not just
+one write:
+
+```
+$ unixulator --translate --guest freebsd sl_freebsd a b
+STATIC-LIBC-OK fib=6765 sum=332833500
+$ unixulator --translate --guest illumos sl_illumos a b
+STATIC-LIBC-OK fib=6765 sum=332833500
+```
+
+Why static works: no PT_INTERP, so Linux execve's the ELF and unixulator traps every
+syscall (which carries the guest's numbers) from the first instruction.
+
+### Dynamic linking (PT_INTERP → guest ld.so+libc) — NOT done; needs a user-space loader
+
+A dynamically linked binary names its OS's own interpreter, e.g.
+`/libexec/ld-elf.so.1` (freebsd), `/usr/libexec/ld.so` (openbsd),
+`/lib/amd64/ld.so.1` (solaris/illumos). Linux's ELF loader rejects a foreign
+PT_INTERP before any instruction, so ptrace never sees a syscall. Running these needs
+a user-space dynamic loader inside unixulator that:
+  1. maps the guest ELF's PT_LOADs (page-aligned; segments can overlap, so mprotect
+     the union per page),
+  2. maps the guest's ld.so + its NEEDED libs at chosen biases,
+  3. applies R_X86_64_RELATIVE relocations (`*addr = bias + addend`),
+  4. builds the initial stack + auxv with the GUEST's AT_* numbers (FreeBSD AT_HWCAP=25
+     collides with Linux AT_HWCAP2=25 — a real ABI mismatch that makes a foreign libc
+     read garbage and fault), and
+  5. manages the guest's TLS/`%fs` (openbsd Go stores `g` at `-8(%fs)`; Linux ld.so
+     owns FS, so a shim cannot reliably keep a custom FS — this is why the openbsd/
+     solaris/illumos *Go* binaries, which are dynamic+libc-linked, still need this).
+
+A prototype loader stub (`tools/guestld.c`, a freestanding FreeBSD-ABI ET_EXEC) was
+built: it loads the guest, maps its ld.so, applies RELATIVE relocs, and jumps into
+ld.so's entry — the mapping+reloc path works. It stops at the auxv/TLS ABI gap above.
+This is a dedicated subsystem, tracked as future work, not a one-line fix.
+
+### Net of this pass
+- New, committed: `tests/static-libc.sh` proves **static + libc** runs on all 7
+  (`STATIC_LIBC_PASS 7/7`), with real computation output.
+- Corrected the foreign-guest entry convention: FreeBSD/NetBSD/DragonFly crt1 and
+  ld.so expect `%rdi` = argc pointer AND entry `%rsp == 8 (mod 16)`; Linux hands
+  `%rsp == 0 (mod 16)`. The ptrace backend now sets `rdi = argc_ptr` and `rsp -= 8`,
+  which is what let a real FreeBSD libc static binary get past its `movaps` crash
+  into libc init.
+- Go apps: linux+freebsd+netbsd+dragonfly run (4/7); openbsd/solaris/illumos Go
+  binaries are dynamic+libc and need the loader subsystem above.

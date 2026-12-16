@@ -47,5 +47,6 @@ bash "$HERE/dynamic.sh" || { echo "FAIL: dynamic suite"; exit 1; }
 bash "$HERE/toolchain.sh" || { echo "FAIL: toolchain suite"; exit 1; }
 bash "$HERE/production.sh" || { echo "FAIL: production suite"; exit 1; }
 bash "$HERE/multi-os.sh" || { echo "FAIL: multi-os suite"; exit 1; }
+bash "$HERE/static-libc.sh" || { echo "FAIL: static-libc suite"; exit 1; }
 bash "$HERE/go-apps.sh" || { echo "FAIL: go-apps suite"; exit 1; }
 echo "UNIXULATOR_TESTS_PASS"

@@ -20,7 +20,7 @@ mod n {
     pub const READ: u64 = 3; pub const WRITE: u64 = 4; pub const OPEN: u64 = 5;
     pub const CLOSE: u64 = 6; pub const LSEEK: u64 = 199; pub const PREAD: u64 = 475; pub const SYSARCH: u64 = 165;
     pub const SIGALTSTACK: u64 = 53; pub const SIGPROCMASK: u64 = 340; pub const SIGACTION: u64 = 416;
-    pub const THR_NEW: u64 = 455; pub const UMTX_OP: u64 = 454; pub const GETPID: u64 = 20; pub const GETPPID: u64 = 39; pub const GETUID: u64 = 24; pub const GETEUID: u64 = 25; pub const GETGID: u64 = 47; pub const GETEGID: u64 = 43;
+    pub const THR_NEW: u64 = 455; pub const SYSCTL: u64 = 202; pub const UMTX_OP: u64 = 454; pub const GETPID: u64 = 20; pub const GETPPID: u64 = 39; pub const GETUID: u64 = 24; pub const GETEUID: u64 = 25; pub const GETGID: u64 = 47; pub const GETEGID: u64 = 43;
     pub const PWRITE: u64 = 476; pub const EXIT: u64 = 1; pub const FSTAT: u64 = 189;
     pub const FTRUNCATE: u64 = 480; pub const FSYNC: u64 = 95; pub const FCNTL: u64 = 92;
     pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const IOCTL: u64 = 54;
@@ -48,6 +48,7 @@ impl GuestAbi for FreeBsd {
             x if x == n::SIGPROCMASK => Op::Sigprocmask,
             x if x == n::SIGACTION => Op::Sigaction,
             x if x == n::THR_NEW => Op::ThrNew,
+            x if x == n::SYSCTL => Op::Sysctl,
             x if x == n::UMTX_OP => Op::Umtx,
             x if x == n::GETPID => Op::Getpid,
             x if x == n::GETPPID => Op::Getppid,
