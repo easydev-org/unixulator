@@ -45,4 +45,5 @@ bash "$HERE/busybox.sh" || { echo "FAIL: busybox suite"; exit 1; }
 bash "$HERE/heavy.sh" || { echo "FAIL: heavy suite (build them via build-heavy.sh first)"; exit 1; }
 bash "$HERE/dynamic.sh" || { echo "FAIL: dynamic suite"; exit 1; }
 bash "$HERE/toolchain.sh" || { echo "FAIL: toolchain suite"; exit 1; }
+bash "$HERE/production.sh" || { echo "FAIL: production suite"; exit 1; }
 echo "LINUXULATOR_TESTS_PASS"
