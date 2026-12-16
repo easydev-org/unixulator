@@ -1,6 +1,6 @@
 //! Backend-agnostic syscall-trap abstraction.
 //!
-//! The linuxulator has two ways to intercept a guest program's syscalls, but they
+//! The translator has two ways to intercept a guest program's syscalls, but they
 //! expose the same thing to the translation core:
 //!
 //! * **base-linux** (`backend::ptrace`): the guest is a native Linux process; a

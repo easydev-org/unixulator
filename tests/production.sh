@@ -6,7 +6,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/.." && pwd)"; cd "$ROOT"
 echo "[pr] building linuxulator"; cargo build --release
-LU="$ROOT/target/release/linuxulator"
+LU="$ROOT/target/release/unixulator"
 pass=0; fail=0; skip=0; failed=""
 chk(){ local d="$1" b l bc lc; b=$(eval "$2" 2>&1); bc=$?; l=$(eval "$3" 2>&1); lc=$?
   if [ "$b" = "$l" ] && [ "$bc" = "$lc" ]; then pass=$((pass+1)); echo "[pr]   OK $d";

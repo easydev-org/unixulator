@@ -22,7 +22,7 @@ file "$BUSYBOX" | grep -q "statically linked" || { echo "SKIP: $BUSYBOX is not s
 cd "$ROOT"
 echo "[bb] building linuxulator"
 cargo build --release
-LU="$ROOT/target/release/linuxulator"
+LU="$ROOT/target/release/unixulator"
 
 # Drop the shell's "last command" marker from the guest env for a stable compare.
 unset _

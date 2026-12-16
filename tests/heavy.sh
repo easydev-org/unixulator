@@ -11,7 +11,7 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 BINS="${HEAVY_BINS:-/tmp/staticbins}"
-LU="$ROOT/target/release/linuxulator"
+LU="$ROOT/target/release/unixulator"
 
 cd "$ROOT"
 echo "[hv] building linuxulator"

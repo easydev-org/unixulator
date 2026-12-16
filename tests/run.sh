@@ -12,13 +12,13 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 cd "$ROOT"
 
-echo "[lu] building linuxulator"
+echo "[ux] building linuxulator"
 cargo build --release
-LU="$ROOT/target/release/linuxulator"
+LU="$ROOT/target/release/unixulator"
 
 check() {
     local name="$1" src="$2"
-    echo "[lu] building guest $name"
+    echo "[ux] building guest $name"
     gcc -static -O2 -w -o "$HERE/$name" "$src"
     file "$HERE/$name" | grep -q ELF || { echo "FAIL: $name not an ELF"; exit 1; }
     local bout bcode lout lcode
@@ -30,7 +30,7 @@ check() {
         echo "  lu out      : $(printf '%q' "$lout")"
         exit 1
     fi
-    echo "[lu]   OK $name (code=$lcode)"
+    echo "[ux]   OK $name (code=$lcode)"
 }
 
 check hello "$HERE/hello.c"
@@ -46,4 +46,4 @@ bash "$HERE/heavy.sh" || { echo "FAIL: heavy suite (build them via build-heavy.s
 bash "$HERE/dynamic.sh" || { echo "FAIL: dynamic suite"; exit 1; }
 bash "$HERE/toolchain.sh" || { echo "FAIL: toolchain suite"; exit 1; }
 bash "$HERE/production.sh" || { echo "FAIL: production suite"; exit 1; }
-echo "LINUXULATOR_TESTS_PASS"
+echo "UNIXULATOR_TESTS_PASS"

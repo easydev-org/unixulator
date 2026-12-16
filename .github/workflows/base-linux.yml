@@ -1,6 +1,6 @@
 name: base-linux
 
-# base-linux correctness net for the linuxulator: run unmodified Linux binaries
+# base-linux correctness net for the unixulator: run unmodified Linux binaries
 # NATIVELY under the ptrace supervisor — no KVM, no QEMU, no VM.
 #
 # Phase 1 target is x86_64 (the ptrace backend, syscall numbers and test guests are
@@ -39,7 +39,7 @@ jobs:
         with:
           go-version: 'stable'
 
-      - name: Build linuxulator
+      - name: Build unixulator
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --release
@@ -85,7 +85,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustc --version; cargo --version
 
-      - name: Build linuxulator (native arm64)
+      - name: Build unixulator (native arm64)
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --release

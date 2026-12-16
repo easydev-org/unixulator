@@ -12,7 +12,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 cd "$ROOT"
 echo "[dy] building linuxulator"
 cargo build --release
-LU="$ROOT/target/release/linuxulator"
+LU="$ROOT/target/release/unixulator"
 
 pass=0; fail=0; skip=0; failed=""
 # run <desc> <prog> <args...>   (compares direct vs linuxulator)

@@ -9,7 +9,7 @@ ROOT="$(cd "$HERE/.." && pwd)"
 cd "$ROOT"
 echo "[tc] building linuxulator"
 cargo build --release
-LU="$ROOT/target/release/linuxulator"
+LU="$ROOT/target/release/unixulator"
 
 pass=0; fail=0; skip=0; failed=""
 run() { local d="$1" prog="$2"; shift 2

@@ -1,4 +1,4 @@
-# easy-os-linuxulator
+# unixulator
 
 Run **unmodified Linux ELF binaries** on easyos by trapping and translating their
 syscalls — the FreeBSD `linuxulator` idea, but as a user-space supervisor over the
@@ -138,7 +138,7 @@ $ echo $?
 
 ```
 cargo build --release
-./target/release/linuxulator <guest-elf> [args...]
+./target/release/unixulator <guest-elf> [args...]
 ```
 
 Requires ptrace permission (`/proc/sys/kernel/yama/ptrace_scope` ≤ 1, or CAP_SYS_PTRACE).

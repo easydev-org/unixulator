@@ -1,5 +1,5 @@
-//! easy-os-linuxulator — run unmodified Linux ELF binaries on easyos by trapping
-//! and translating their syscalls (FreeBSD-linuxulator style).
+//! unixulator — run unmodified Linux ELF binaries on easyos by trapping
+//! and translating their syscalls (FreeBSD-style syscall translation).
 //!
 //! Two backends behind one trap/translation core:
 //!   * **base-linux** (`backend::ptrace`): a ptrace supervisor over a native Linux
@@ -24,7 +24,7 @@ use translate::{HostConsole, HostFs, Linuxulator};
 use trap::Trap;
 
 fn usage() -> ! {
-    eprintln!("usage: linuxulator [--translate] <guest-elf> [args...]");
+    eprintln!("usage: unixulator [--translate] <guest-elf> [args...]");
     std::process::exit(2);
 }
 
@@ -38,7 +38,7 @@ fn main() {
     // `--version` / `--help` work with no guest.
     if let Some(a) = argv.get(1) {
         match a.as_str() {
-            "--version" => { println!("linuxulator (arch {})", arch::NAME); std::process::exit(0); }
+            "--version" => { println!("unixulator (arch {})", arch::NAME); std::process::exit(0); }
             "--help" | "-h" => usage(),
             _ => {}
         }
@@ -59,7 +59,7 @@ fn main() {
     let mut trap = match PtraceTrap::spawn(&prog, &args) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("linuxulator: spawn {prog}: {e}");
+            eprintln!("unixulator: spawn {prog}: {e}");
             std::process::exit(1);
         }
     };

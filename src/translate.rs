@@ -2,14 +2,14 @@
 //!
 //! Each handler receives the guest's syscall args and guest-memory access via the
 //! [`Trap`], and returns an [`Action`]. This is the "linux_sysent[]" analogue from
-//! FreeBSD's linuxulator: a table from Linux syscall number to a translator.
+//! FreeBSD's syscall translator: a table from Linux syscall number to a translator.
 //!
 //! ## File descriptors
 //!
 //! File syscalls (`openat`/`read`/`write`/`close`/`lseek`) are **translated**, not
-//! passed through: the linuxulator performs the operation itself and keeps a
+//! passed through: the unixulator performs the operation itself and keeps a
 //! guest-fd → host-fd map, handing the guest its own small fd numbers. This is the
-//! shape a user-space linuxulator must have (Valgrind / user-mode QEMU do the same),
+//! shape a user-space syscall translator must have (Valgrind / user-mode QEMU do the same),
 //! and it is exactly the seam the easyos backend reuses — only [`FileSys`] changes
 //! (real host fds here; easyrt `FsSession` on easyos).
 

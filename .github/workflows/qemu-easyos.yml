@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - name: Checkout linuxulator
+      - name: Checkout unixulator
         uses: actions/checkout@v4
 
       - name: Checkout userland (services + tools/mkcpio.py)
@@ -83,7 +83,7 @@ jobs:
           rustup target add x86_64-unknown-none
           qemu-system-x86_64 --version | head -1
 
-      - name: Build linuxulator
+      - name: Build unixulator
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --release
@@ -164,7 +164,7 @@ jobs:
             qemu-user gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
           rustup toolchain install stable --profile minimal
           rustup target add riscv64gc-unknown-linux-gnu
-      - name: Build linuxulator for riscv64
+      - name: Build unixulator for riscv64
         env:
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
         run: |
