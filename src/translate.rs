@@ -1050,7 +1050,16 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // Passthrough: unknown guest syscall, or a pass-by-design op (anon mmap,
             // address-space/clock/entropy that are the native kernel's on base-linux).
-            _ => Action::Pass,
+            // For a FOREIGN guest, an unknown nr must NOT run on the Linux kernel with
+            // the foreign number (e.g. OpenBSD getlogin=49 would run Linux bind=49 and
+            // corrupt libc state), so return -ENOSYS instead.
+            _ => {
+                if self.guest.name().eq_ignore_ascii_case("linux") {
+                    Action::Pass
+                } else {
+                    Action::Return((-38i64) as u64) // -ENOSYS
+                }
+            }
         }
     }
 }
