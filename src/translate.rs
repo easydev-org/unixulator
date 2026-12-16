@@ -196,6 +196,33 @@ pub fn remap_path(rootfs: Option<&str>, path: &[u8]) -> Vec<u8> {
     out
 }
 
+
+/// Convert Linux amd64 struct stat (144B) -> illumos amd64 struct stat (128B).
+/// illumos order: dev@0 ino@8 mode@16 nlink@20 uid@24 gid@28 rdev@32 size@40
+/// atim@48 mtim@64 ctim@80 blksize@96 blocks@104 fstype@112.
+pub fn linux_stat_to_illumos(lin: &[u8; 144]) -> [u8; 128] {
+    let r64 = |o: usize| u64::from_ne_bytes([lin[o],lin[o+1],lin[o+2],lin[o+3],lin[o+4],lin[o+5],lin[o+6],lin[o+7]]);
+    let r32 = |o: usize| u32::from_ne_bytes([lin[o],lin[o+1],lin[o+2],lin[o+3]]);
+    let mut o = [0u8; 128];
+    let p64 = |o: &mut [u8;128], off: usize, v: u64| o[off..off+8].copy_from_slice(&v.to_ne_bytes());
+    let p32 = |o: &mut [u8;128], off: usize, v: u32| o[off..off+4].copy_from_slice(&v.to_ne_bytes());
+    p64(&mut o, 0,  r64(0));   // st_dev
+    p64(&mut o, 8,  r64(8));   // st_ino
+    p32(&mut o, 16, r32(24));  // st_mode
+    p32(&mut o, 20, r32(16));  // st_nlink (linux u64 -> low32)
+    p32(&mut o, 24, r32(28));  // st_uid
+    p32(&mut o, 28, r32(32));  // st_gid
+    p64(&mut o, 32, r64(40));  // st_rdev
+    p64(&mut o, 40, r64(48));  // st_size
+    // atim/mtim/ctim: linux 72/88/104 -> illumos 48/64/80
+    o[48..64].copy_from_slice(&lin[72..88]);
+    o[64..80].copy_from_slice(&lin[88..104]);
+    o[80..96].copy_from_slice(&lin[104..120]);
+    p64(&mut o, 96, r64(56));  // st_blksize
+    p64(&mut o, 104, r64(64)); // st_blocks
+    o
+}
+
 /// Convert a Linux amd64 `struct stat` (144 bytes) into a FreeBSD amd64 `struct stat`
 /// layout (216 bytes). ld.so/libc read st_size at FreeBSD offset 0x70, not Linux 0x30,
 /// so a raw Linux stat makes ld.so compute wrong mmap sizes. Linux offsets: dev0 ino8
@@ -666,6 +693,14 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if self.guest.name().eq_ignore_ascii_case("illumos") && prot & 0x4 != 0 { prot |= 0x1; }
                 Action::Syscall(10, [regs.a[0], regs.a[1], prot, regs.a[3], regs.a[4], regs.a[5]])
             }      // Linux mprotect
+            crate::guest::Op::Resolvepath => {
+                // resolvepath(path, buf, bufsiz): copy path (as-is) into buf, return length.
+                let path_ptr = regs.a[0]; let buf = regs.a[1]; let cap = regs.a[2] as usize;
+                let path = Self::read_path(trap, path_ptr);
+                let n = path.len().min(cap.saturating_sub(1));
+                if buf != 0 && n > 0 { trap.write_mem(buf, &path[..n]); trap.write_mem(buf + n as u64, &[0]); }
+                Action::Return(n as u64)
+            }
             crate::guest::Op::Getcwd => {
                 let buf = regs.a[0];
                 if buf != 0 { trap.write_mem(buf, b"/\0"); }
@@ -764,6 +799,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                                 } else if self.guest.name().eq_ignore_ascii_case("openbsd") {
                                     let ob = linux_stat_to_openbsd(&st);
                                     trap.write_mem(stat_ptr, &ob);
+                                } else if self.guest.name().eq_ignore_ascii_case("illumos") {
+                                    let il = linux_stat_to_illumos(&st);
+                                    trap.write_mem(stat_ptr, &il);
                                 } else {
                                     trap.write_mem(stat_ptr, &st);
                                 }

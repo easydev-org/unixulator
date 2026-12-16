@@ -41,6 +41,8 @@ pub enum Op {
     Mprotect,
     /// getcwd(buf,len): fill with "/" and return it.
     Getcwd,
+    /// illumos resolvepath(path, buf, bufsiz): copy the path into buf, return its length.
+    Resolvepath,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).
     SetFsTcb,
     /// BSD `__syscall(nr, args...)` indirect gate: re-dispatch a[0] as the real nr.
