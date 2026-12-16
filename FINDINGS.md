@@ -638,3 +638,23 @@ illumos ksh to produce output on base-linux. DISTRO_ILLUMOS_PENDING.
 
 State: 5 distros full pass; illumos loads+relocates libs and enters libc init (faults on
 %fs:0 because no TCB is installed).
+
+## illumos: the two coupled mandatories (precise, decoded 2026-12)
+
+Decoded by PEEKTEXT + module-base mapping:
+- libc DOES contain `syscall(166)` (lwp_private) — so libc's TLS init (which installs %fs)
+  exists but is NEVER REACHED: libc faults before it, because with %fs=0 the very first
+  `mov %fs:0,%rax` (or the atexit/PLT path) faults.
+- Giving %fs a ZEROED mapped TCB makes `%fs:0` read 0 (the `test rax;je` no-TCB path is
+  taken) and moves past that, but the run then executes at `libc_base + 0x62` (an ELF-header
+  / initial lazy-PLT slot offset) — i.e. an unbound JUMP_SLOT / unresolvable CI_TLS_STATMOD
+  function pointer. That is the rtld's lazy PLT + symbol binding not being performed.
+
+So illumos needs BOTH at once, and they are mutually bootstrapping:
+1. an initial TCB in %fs (the kernel normally provides a bootstrap TCB; illumos's boot model
+   gives %fs a valid TCB before ld.so/libc run), AND
+2. the rtld's PLT/symbol resolution to bind libc's dlopen/dlsym/_ld_libc + CI_* callbacks.
+This is reimplementing the illumos kernel's initial-TCB + ld.so's PLT engine. Bounded but
+substantial; and it is base-linux-only (unrelated to the easyos half).
+
+State verified: 5 DISTRO passes + go 7/7 + dyn-go 3/3 + UNIXULATOR_TESTS_PASS. Tree clean.
