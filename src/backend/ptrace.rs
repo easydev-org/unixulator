@@ -574,7 +574,8 @@ impl Trap for PtraceTrap {
                         if std::env::var_os("LU_SIGTRACE").is_some() {
                             let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                             unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                            eprintln!("[pt] tid={} sig={} rip={:#x}", tid, sig, q.rip);
+                            { let mut si: libc::siginfo_t = unsafe{std::mem::zeroed()};
+   unsafe{ if libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void)>=0 { eprintln!("[pt] rip={:#x} si_addr={:#x} code={}", q.rip, si.si_addr() as usize, si.si_code); } } }
                         }
                         resume_sig = sig;
                     }
@@ -800,6 +801,65 @@ impl Trap for PtraceTrap {
                                 if p_flags & 2 != 0 { prot |= 2; }
                                 if p_flags & 1 != 0 { prot |= 4; }
                                 results.push([dst, p_msz, p_fsz, p_off, prot]);
+                            }
+                            // illumos mmapobj == the kernel ELF loader: it applies
+                            // R_X86_64_RELATIVE relocations itself (ld.so.1 does NOT
+                            // re-relocate mmapobj-loaded objects). Apply them: value =
+                            // base + addend, at base + r_offset, from DT_RELA/DT_RELASZ.
+                            {
+                                let mut dyn_va = 0u64; let mut dyn_sz = 0u64;
+                                let mut dyn_off = 0u64;
+                                for i in 0..e_phnum {
+                                    let mut ph = [0u8; 56];
+                                    if pread(e_phoff + i*e_phentsize, &mut ph) < 56 { break; }
+                                    let t = u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]);
+                                    if t == 2 { // PT_DYNAMIC
+                                        dyn_va = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
+                                        dyn_sz = u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]);
+                                        dyn_off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+                                    }
+                                }
+                                if dyn_sz > 0 {
+                                    let ndyn = (dyn_sz / 16) as usize;
+                                    let mut rela_va = 0u64; let mut rela_sz = 0u64;
+                                    let mut d = [0u8; 16];
+                                    for i in 0..ndyn {
+                                        if pread(dyn_off + (i as u64)*16, &mut d) < 16 { break; }
+                                        let tag = u64::from_le_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]]);
+                                        let val = u64::from_le_bytes([d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]]);
+                                        if tag == 0 { break; }
+                                        if tag == 7 { rela_va = val; }       // DT_RELA
+                                        else if tag == 8 { rela_sz = val; }  // DT_RELASZ
+                                    }
+                                    if rela_va != 0 && rela_sz != 0 {
+                                        // rela_va is a vaddr; find its file offset via PT_LOADs
+                                        // (same mapping used for segment fill: file offset).
+                                        let mut rela_off = 0u64;
+                                        for i in 0..e_phnum {
+                                            let mut ph = [0u8; 56];
+                                            if pread(e_phoff + i*e_phentsize, &mut ph) < 56 { break; }
+                                            if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) != 1 { continue; }
+                                            let p_off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+                                            let p_va  = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
+                                            let p_fsz = u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]);
+                                            if rela_va >= p_va && rela_va < p_va + p_fsz { rela_off = p_off + (rela_va - p_va); }
+                                        }
+                                        if rela_off != 0 {
+                                            let nrel = (rela_sz / 24) as usize;
+                                            let mut rb2 = [0u8; 24];
+                                            for i in 0..nrel {
+                                                if pread(rela_off + (i as u64)*24, &mut rb2) < 24 { break; }
+                                                let r_offset = u64::from_le_bytes([rb2[0],rb2[1],rb2[2],rb2[3],rb2[4],rb2[5],rb2[6],rb2[7]]);
+                                                let r_type = (u64::from_le_bytes([rb2[8],rb2[9],rb2[10],rb2[11],rb2[12],rb2[13],rb2[14],rb2[15]]) & 0xffff_ffff) as u32;
+                                                let addend = u64::from_le_bytes([rb2[16],rb2[17],rb2[18],rb2[19],rb2[20],rb2[21],rb2[22],rb2[23]]);
+                                                if r_type != 8 { continue; } // R_X86_64_RELATIVE
+                                                let target = base + r_offset;
+                                                let val = base.wrapping_add(addend);
+                                                self.write_mem(target, &val.to_le_bytes());
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             // write mmapobj_result_t[]: mr_addr,msize,fsize,offset,prot(u32),flags(u32)
                             for (k, rres) in results.iter().enumerate() {
