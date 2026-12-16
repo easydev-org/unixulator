@@ -18,6 +18,8 @@ pub enum Op {
     Exit, ExitGroup,
     Getdents64, Fstat, Newfstatat,
     Stat,
+    /// getrlimit/setrlimit (resource limits; libthr/libc init needs these).
+    Getrlimit, Setrlimit,
     Ftruncate, Fchmod, Fchown, Fchdir, Fsync, Fdatasync, Flock, Fcntl,
     Pread64, Pwrite64,
     Dup, Dup2, Dup3,

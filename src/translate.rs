@@ -514,6 +514,21 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64),
                 }
             }
+            crate::guest::Op::Getrlimit => {
+                // getrlimit(which, struct rlimit*): return generous limits so libthr/
+                // libc init is happy (stack 64MiB, everything else unlimited-ish).
+                // FreeBSD struct rlimit { rlim_t cur; rlim_t max; } matches Linux.
+                let which = regs.a[0] as i32;
+                let ptr = regs.a[1];
+                // RLIMIT_STACK(3 on freebsd) -> 64MiB; others -> big.
+                let v: u64 = if which == 3 { 64 * 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&v.to_ne_bytes());
+                b[8..16].copy_from_slice(&v.to_ne_bytes());
+                trap.write_mem(ptr, &b);
+                Action::Return(0)
+            }
+            crate::guest::Op::Setrlimit => Action::Return(0),
             crate::guest::Op::Stat => {
                 // stat(path, buf) / lstat(path, buf): reroot the path, stat it.
                 let path_ptr = regs.a[0];
