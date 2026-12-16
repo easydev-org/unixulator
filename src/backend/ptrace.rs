@@ -62,6 +62,8 @@ pub struct PtraceTrap {
     /// library mmapobj (illumos ld.so binds the main object's COPY before the definer is
     /// mapped, leaving data imports zero).
     ill_main: Option<String>,
+    ill_interp: Option<(String, u64)>,
+    ill_interp_reg: bool,
 }
 
 
@@ -254,6 +256,74 @@ unsafe fn fixup_freebsd_auxv(tid: i32, sp: u64) {
 }
 fn val_unused(_f: impl Fn(u64) -> u64) {}
 
+
+fn elf_interp(path: &str) -> Option<String> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path).ok()?;
+    let mut eh = [0u8; 64];
+    if f.read_at(&mut eh, 0).ok()? < 64 || &eh[0..4] != b"\x7fELF" { return None; }
+    let e_phoff = u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+    let e_phentsize = u16::from_le_bytes([eh[54],eh[55]]) as u64;
+    let e_phnum = u16::from_le_bytes([eh[56],eh[57]]) as u64;
+    for i in 0..e_phnum {
+        let mut ph = [0u8; 56];
+        if f.read_at(&mut ph, e_phoff + i*e_phentsize).ok()? < 56 { break; }
+        if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) == 3 {
+            let off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+            let sz = u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]);
+            let mut b = vec![0u8; sz as usize];
+            f.read_at(&mut b, off).ok()?;
+            if let Some(nul) = b.iter().position(|&c| c == 0) { b.truncate(nul); }
+            return String::from_utf8(b).ok();
+        }
+    }
+    None
+}
+
+fn register_exports_at(path: &str, base: u64, map: &mut std::collections::HashMap<Vec<u8>, u64>) {
+    use std::os::unix::fs::FileExt;
+    let f = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return };
+    let mut eh = [0u8; 64];
+    if f.read_at(&mut eh, 0).unwrap_or(0) < 64 || &eh[0..4] != b"\x7fELF" { return; }
+    let e_phoff = u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+    let e_phentsize = u16::from_le_bytes([eh[54],eh[55]]) as u64;
+    let e_phnum = u16::from_le_bytes([eh[56],eh[57]]) as u64;
+    let mut loads: Vec<(u64,u64,u64)> = Vec::new(); let mut dyn_off=0u64; let mut dyn_sz=0u64;
+    for i in 0..e_phnum {
+        let mut ph=[0u8;56]; if f.read_at(&mut ph, e_phoff+i*e_phentsize).unwrap_or(0)<56 { break; }
+        let t=u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]);
+        if t==1 { loads.push((u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]),u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]),u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]))); }
+        else if t==2 { dyn_off=u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]); dyn_sz=u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]); }
+    }
+    if dyn_sz==0 { return; }
+    let v2o=|va:u64|->Option<u64>{ for &(pv,po,fs) in &loads { if va>=pv && va<pv+fs { return Some(po+(va-pv)); } } None };
+    let mut symt=0u64; let mut strt=0u64; let mut hashv=0u64; let mut d=[0u8;16];
+    for i in 0..(dyn_sz/16) as usize {
+        if f.read_at(&mut d, dyn_off+(i as u64)*16).unwrap_or(0)<16 { break; }
+        let tag=u64::from_le_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]]);
+        let val=u64::from_le_bytes([d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]]);
+        if tag==0 { break; }
+        match tag { 6=>symt=val, 5=>strt=val, 4=>hashv=val, _=>{} }
+    }
+    if symt==0||strt==0||hashv==0 { return; }
+    let (so,sto,ho)=(v2o(symt).unwrap_or(0),v2o(strt).unwrap_or(0),v2o(hashv).unwrap_or(0));
+    if so==0||sto==0||ho==0 { return; }
+    let mut hd=[0u8;8]; if f.read_at(&mut hd,ho).unwrap_or(0)<8 { return; }
+    let nchain=u32::from_le_bytes([hd[4],hd[5],hd[6],hd[7]]) as u64;
+    if nchain==0||nchain>400000 { return; }
+    for i in 0..nchain {
+        let mut se=[0u8;24]; if f.read_at(&mut se, so+i*24).unwrap_or(0)<24 { break; }
+        let shn=u16::from_le_bytes([se[6],se[7]]);
+        if shn==0||shn==0xfff1 { continue; }
+        let stv=u64::from_le_bytes([se[8],se[9],se[10],se[11],se[12],se[13],se[14],se[15]]);
+        let stn=u32::from_le_bytes([se[0],se[1],se[2],se[3]]) as u64;
+        if stn==0 { continue; }
+        let mut nm=Vec::new(); let mut b=[0u8;1]; let mut o=sto+stn;
+        while f.read_at(&mut b,o).unwrap_or(0)==1 && b[0]!=0 && nm.len()<256 { nm.push(b[0]); o+=1; }
+        if !nm.is_empty() { map.entry(nm).or_insert(base.wrapping_add(stv)); }
+    }
+}
+
 impl PtraceTrap {
     /// Spawn `prog args...` under a ptrace supervisor stopped at exec.
     pub fn spawn(prog: &str, args: &[String]) -> std::io::Result<Self> {
@@ -295,6 +365,7 @@ impl PtraceTrap {
         let child = cmd.spawn()?;
         let main_tid = child.id() as i32;
         let mut status = 0i32;
+        let mut ill_interp_info: Option<(String, u64)> = None;
         // SAFETY: valid tid, valid status pointer. First stop is the exec trap, at the
         // ELF entry point before the first instruction.
         unsafe {
@@ -380,6 +451,14 @@ impl PtraceTrap {
                         for i in 0..2048u64 { poke(tcb + i*8, 0); }  // 16 KiB: covers ulwp_t %fs:offsets (~0x2980)
                         r.fs_base = tcb;
                         unsafe { libc::ptrace(libc::PTRACE_SETREGS, main_tid, 0 as *mut libc::c_void, &r as *const _ as *mut libc::c_void); }
+                        if let Some(ip) = elf_interp(prog) {
+                            use std::os::unix::fs::FileExt;
+                            let mut e = [0u8; 64];
+                            if std::fs::File::open(&ip).and_then(|f| f.read_at(&mut e, 0)).unwrap_or(0) >= 64 {
+                                let ee = u64::from_le_bytes([e[24],e[25],e[26],e[27],e[28],e[29],e[30],e[31]]);
+                                ill_interp_info = Some((ip, r.rip.wrapping_sub(ee)));
+                            }
+                        }
                     }
                     if !is_go && guest.eq_ignore_ascii_case("freebsd") {
                         fixup_freebsd_auxv(main_tid, argc_ptr);
@@ -419,7 +498,7 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new(), ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None } })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new(), ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: false })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -1152,6 +1231,9 @@ impl Trap for PtraceTrap {
                             }
                             self.write_mem(n_ptr, &(results.len() as u32).to_le_bytes());
                             let _ = span;
+                        }
+                        if let Some((ip, ibase)) = self.ill_interp.clone() {
+                            if !self.ill_interp_reg { register_exports_at(&ip, ibase, &mut self.ill_symtab); self.ill_interp_reg = true; }
                         }
                         self.apply_main_relocs();
                         crate::arch::cur::set_ret(&mut r, 0);
