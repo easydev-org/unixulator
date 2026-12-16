@@ -703,3 +703,12 @@ for "all six distros on easyos": (a) each BSD/illumos binary is dynamically link
 its own ld.so+libc on easyos (a per-OS port of the syscall translation into the easyos no_std
 backend, plus relinking high); (b) illumos still needs its full ld.so even on base-linux.
 easyvm (nested easyemu VMM) is a separate multi-component bring-up.
+
+## illumos: 3 libs load, TLS gate passed, into libshell init (2026-12)
+
+After fixing the mmapobj reloc engine (dynsym-based GLOB_DAT/JUMP_SLOT binding, SHN_ABS
+external handling, JUMP_SLOT plt-stub bias, 16 KiB scratch TCB, lwp_private zero-SET no-op),
+illumos 64-bit ksh's rtld loads libumem + libc + libshell and clears the TLS/no-TCB gate.
+Remaining fault: a NULL deref inside libshell's init (mov (%rax),rcx with rax=0) — a
+cross-object dynamic symbol (libshell->ksh/libc) that full ld.so resolution must provide.
+That is the last mile: a complete cross-object symbol binder + init-array invocation.
