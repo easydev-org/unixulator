@@ -22,6 +22,8 @@ struct Thread {
     pending_fill: Option<(i32, u64, u64)>,
 }
 
+static STORE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct PtraceTrap {
     /// Kept so the guest process is reaped/owned for our lifetime (its pid/threads
     /// are driven via ptrace, not the `Child` API, but dropping it releases the slot).
@@ -42,6 +44,8 @@ pub struct PtraceTrap {
     wait_child_start: HashMap<i32, (u64, u64, u64)>,
     /// New-tid -> full (entry,rsp,r8,r9,r12) for NetBSD-style thread start.
     pending_regs: HashMap<i32, (u64, u64, u64, u64, u64)>,
+    /// True for illumos guests: enables int $0xd2 fast-syscall trap handling.
+    guest_is_illumos: bool,
 }
 
 
@@ -346,7 +350,7 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new() })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos") })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -475,13 +479,55 @@ impl Trap for PtraceTrap {
                 } else if sig == (libc::SIGTRAP | 0x80) {
                     // syscall-stop: handled below.
                 } else {
-                    // A real signal (not a syscall stop): forward it.
-                    if std::env::var_os("LU_SIGTRACE").is_some() {
+                    // A real signal (not a syscall stop): forward it — UNLESS it is an
+                    // illumos `int $0xd2` fast-syscall trap (which Linux raises as
+                    // SIGSEGV). Then synthesize a syscall: read eax as the nr, translate,
+                    // write rax, advance RIP by 2, and resume without the signal.
+                    let mut handled_trap = false;
+                    if sig == libc::SIGSEGV && self.guest_is_illumos {
                         let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-                        unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                        eprintln!("[pt] tid={} sig={} rip={:#x}", tid, sig, q.rip);
+                        if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void) } >= 0 {
+                            let w = unsafe { libc::ptrace(libc::PTRACE_PEEKTEXT, tid, q.rip as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                            if (w as u8) == 0xcd && ((w >> 8) as u8) == 0xd2 {
+                                // illumos syscall: eax = nr, args rdi/rsi/rdx/r10/r8/r9.
+                                let mut regs = crate::arch::cur::extract(&q);
+                                regs.nr = q.rax; // illumos passes nr in eax
+                                let act = on_entry(self, &mut regs);
+                                // Deliver the result into rax and advance RIP past int 0xd2.
+                                let ret = match act {
+                                    Action::Return(v) => v as i64,
+                                    Action::Exit(code) => {
+                                        self.exit_code = Some(code);
+                                        unsafe { libc::kill(self.child.id() as i32, libc::SIGKILL); }
+                                        return code;
+                                    }
+                                    Action::Syscall(nr, a) | Action::SyscallN(nr, _, a) => {
+                                        // Re-issue as a real Linux syscall in the guest: set
+                                        // rax=nr,args and DON'T advance rip; but int 0xd2 must
+                                        // advance. So execute via a single-syscall trick:
+                                        // emulate by running syscall(2) ourselves is out of
+                                        // scope; treat as unsupported->ENOSYS.
+                                        let _ = (nr, a);
+                                        -38
+                                    }
+                                    _ => -38,
+                                };
+                                q.rax = ret as u64;
+                                q.rip = q.rip.wrapping_add(2);
+                                unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid, 0 as *mut libc::c_void, &q as *const _ as *mut libc::c_void); }
+                                resume_sig = 0;
+                                handled_trap = true;
+                            }
+                        }
                     }
-                    resume_sig = sig;
+                    if !handled_trap {
+                        if std::env::var_os("LU_SIGTRACE").is_some() {
+                            let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+                            unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
+                            eprintln!("[pt] tid={} sig={} rip={:#x}", tid, sig, q.rip);
+                        }
+                        resume_sig = sig;
+                    }
                     handle_syscall = false;
                 }
             }
