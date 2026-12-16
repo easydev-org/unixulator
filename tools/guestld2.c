@@ -271,12 +271,16 @@ int main_proto(long argc,char**argv){
     sc(0x1000 /*unixulator SETFS_PRIV*/, fsb, 0,0,0,0,0);
     // Build a minimal FreeBSD/OpenBSD-style stack and jump to the Go entry.
     u64 stk=sc(G_MMAP,0,0x40000,3,G_MAP_ANON, -1,0)+0x40000;
-    int nargs=argc-1; u64 ap[64]; int na=nargs>60?60:nargs;
+    // argv[0]=guestld2, argv[1]=go-elf, argv[2..]=the program's own args.
+    int nargs=argc-2; if(nargs<0)nargs=0; u64 ap[64]; int na=nargs>60?60:nargs;
     u64 cur=stk-512;
-    for(int i=0;i<na;i++){ const char*s=argv[1+i]; unsigned long n=0;while(s[n])n++; n++; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=s[k]; ap[i]=cur; }
+    for(int i=0;i<na;i++){ const char*s=argv[2+i]; unsigned long n=0;while(s[n])n++; n++; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=s[k]; ap[i]=cur; }
+    // argv[0] = program name (go-elf path); then the real args. Go's os.Args[0] is
+    // argv[0], so os.Args[1:] == the program's arguments.
+    { const char*g=path; unsigned long n=0;while(g[n])n++; n++; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=g[k]; }
     u64 p=cur&~15ull;
-    u64* q=(u64*)(p-(2+na+2)*8); u64*w=q;
-    *w++=(u64)na; for(int i=0;i<na;i++)*w++=ap[i]; *w++=0; *w++=0; *w++=0; *w++=0;
+    u64* q=(u64*)(p-(2+(na+1)+2)*8); u64*w=q;
+    *w++=(u64)(na+1); *w++=(u64)cur; for(int i=0;i<na;i++)*w++=ap[i]; *w++=0; *w++=0; *w++=0; *w++=0;
     u64 entry=eh.e_entry;
     // OpenBSD rt0 reads argc from (%rsp) (standard SysV); set rsp=q. Also set
     // %rdi=q for guests whose crt prefers the FreeBSD argc-in-rdi convention.
