@@ -54,4 +54,5 @@ bash "$HERE/dynamic-go.sh" || { echo "FAIL: dynamic-go suite"; exit 1; }
 bash "$HERE/distro-linux.sh" || { echo "FAIL: distro-linux suite"; exit 1; }
 bash "$HERE/distro-freebsd-static.sh" || { echo "FAIL: distro-freebsd-static"; exit 1; }
 bash "$HERE/distro-freebsd-dynamic.sh" || { echo "FAIL: distro-freebsd-dynamic"; exit 1; }
+bash "$HERE/distro-openbsd.sh" || { echo "FAIL: distro-openbsd"; exit 1; }
 echo "UNIXULATOR_TESTS_PASS"

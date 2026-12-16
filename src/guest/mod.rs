@@ -35,6 +35,12 @@ pub enum Op {
     /// getpid/gettid-like identity calls (return the supervisor's is close enough for
     /// many guests; can be virtualised later).
     Getpid, Getppid, Getuid, Geteuid, Getgid, Getegid, Getlogin,
+    /// mprotect(addr,len,prot): re-issue as Linux mprotect(10).
+    Mprotect,
+    /// getcwd(buf,len): fill with "/" and return it.
+    Getcwd,
+    /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).
+    SetFsTcb,
     /// FreeBSD thr_new (455): thread creation. Best-effort (see handler).
     ThrNew,
     /// NetBSD _lwp_setprivate(317): a0 = TLS pointer -> arch_prctl(SET_FS, a0).

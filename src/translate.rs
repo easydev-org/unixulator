@@ -51,12 +51,13 @@ pub struct HostConsole;
 
 #[cfg(feature="std")]
 impl Console for HostConsole {
-    fn write(&mut self, _fd: u64, buf: &[u8]) {
-        // SAFETY: RUST: writing our own buffer to our own fd 1; `write(2)` copies.
-        // Write the whole buffer, looping on partial writes.
+    fn write(&mut self, fd: u64, buf: &[u8]) {
+        // Route guest fd 2 to our stderr, everything else to stdout (keeps stdout
+        // clean for pipelines/assertions).
+        let hostfd = if fd == 2 { 2 } else { 1 };
         let mut off = 0usize;
         while off < buf.len() {
-            let r = unsafe { libc::write(1, buf.as_ptr().add(off) as *const libc::c_void, buf.len() - off) };
+            let r = unsafe { libc::write(hostfd, buf.as_ptr().add(off) as *const libc::c_void, buf.len() - off) };
             if r <= 0 { break; }
             off += r as usize;
         }
@@ -224,6 +225,31 @@ pub fn linux_stat_to_freebsd(lin: &[u8; 144]) -> [u8; 216] {
     o
 }
 
+
+/// Convert a Linux amd64 `struct stat` (144 bytes) into an OpenBSD amd64 `struct stat`
+/// (128 bytes). OpenBSD puts st_mode FIRST (offset 0), unlike FreeBSD/Linux.
+pub fn linux_stat_to_openbsd(lin: &[u8; 144]) -> [u8; 128] {
+    let r64 = |o: usize| u64::from_ne_bytes([lin[o],lin[o+1],lin[o+2],lin[o+3],lin[o+4],lin[o+5],lin[o+6],lin[o+7]]);
+    let r32 = |o: usize| u32::from_ne_bytes([lin[o],lin[o+1],lin[o+2],lin[o+3]]);
+    let mut o = [0u8; 128];
+    let p64 = |o: &mut [u8;128], off: usize, v: u64| o[off..off+8].copy_from_slice(&v.to_ne_bytes());
+    let p32 = |o: &mut [u8;128], off: usize, v: u32| o[off..off+4].copy_from_slice(&v.to_ne_bytes());
+    p32(&mut o, 0,  r32(24)); // st_mode
+    p32(&mut o, 4,  r32(0) as u32);  // st_dev (linux dev at 0 is u64; take low 32)
+    p64(&mut o, 8,  r64(8));  // st_ino
+    p32(&mut o, 16, r32(16)); // st_nlink (linux u64 -> low32)
+    p32(&mut o, 20, r32(28)); // st_uid
+    p32(&mut o, 24, r32(32)); // st_gid
+    // rdev: linux 40 u64 -> openbsd 28 (as u64? from layout rdev=28, but 28+8=36 overlaps uid/gid; likely u32 at 28)
+    p32(&mut o, 28, r32(40));
+    o[48..64].copy_from_slice(&lin[72..88]);  // atim
+    o[64..80].copy_from_slice(&lin[88..104]); // mtim
+    o[80..96].copy_from_slice(&lin[104..120]);// ctim
+    p64(&mut o, 88, r64(48)); // st_size
+    p64(&mut o, 96, r64(64)); // st_blocks
+    p32(&mut o, 104, r32(56)); // st_blksize
+    o
+}
 /// Translate FreeBSD open(2) flags to Linux flags. The access mode (low 2 bits),
 /// O_CREAT(0x200), O_TRUNC(0x400), O_APPEND(0x8) coincide. The dangerous one is
 /// FreeBSD O_VERIFY(0x200000), which collides with Linux O_PATH(0x200000) and would
@@ -607,11 +633,31 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
             crate::guest::Op::Umtx => Action::Return(0), // best-effort (see FINDINGS)
             crate::guest::Op::Getpid => Action::Syscall(39, [0; 6]),
+            crate::guest::Op::Mprotect => Action::Syscall(10, regs.a),      // Linux mprotect
+            crate::guest::Op::Getcwd => {
+                let buf = regs.a[0];
+                if buf != 0 { trap.write_mem(buf, b"/\0"); }
+                Action::Return(buf)
+            }
+            crate::guest::Op::SetFsTcb => {
+                // OpenBSD __set_tcb(tcb): install %fs via arch_prctl(ARCH_SET_FS=0x1002).
+                let tcb = regs.a[0];
+                Action::Syscall(158, [0x1002, tcb, 0, 0, 0, 0])
+            }
             crate::guest::Op::Getlogin => {
-                // getlogin(namebuf, namelen): write "root\0", return 0.
-                let buf = regs.a[0]; let cap = regs.a[1] as usize;
-                if buf != 0 && cap > 0 { let n = cap.min(5); trap.write_mem(buf, &b"root\0"[..n]); }
-                Action::Return(0)
+                // OpenBSD nr 0x31 is used BOTH as getlogin and (via a libc mmap stub) to
+                // allocate the TLS block: the mmap form passes fd=-1 (r8) and
+                // flags=MAP_ANON|PRIVATE (0x1002) in arg4. Detect that and issue an
+                // anonymous mmap; otherwise it's a real getlogin.
+                let r8 = regs.a[4];
+                if r8 == u64::MAX || r8 == (-1i64) as u64 || (r8 as u32) == 0xffff_ffff {
+                    // mmap(addr=0, len, prot, flags=0x1002 -> anon|priv, fd=-1, 0)
+                    Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], 0x22, u64::MAX, 0])
+                } else {
+                    let buf = regs.a[0]; let cap = regs.a[1] as usize;
+                    if buf != 0 && cap > 0 { let n = cap.min(5); trap.write_mem(buf, &b"root\0"[..n]); }
+                    Action::Return(0)
+                }
             }
             crate::guest::Op::Getppid => Action::Syscall(110, [0; 6]),
             crate::guest::Op::Getuid => Action::Syscall(102, [0; 6]),
@@ -683,6 +729,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                                 if self.guest.name().eq_ignore_ascii_case("freebsd") {
                                     let fb = linux_stat_to_freebsd(&st);
                                     trap.write_mem(stat_ptr, &fb);
+                                } else if self.guest.name().eq_ignore_ascii_case("openbsd") {
+                                    let ob = linux_stat_to_openbsd(&st);
+                                    trap.write_mem(stat_ptr, &ob);
                                 } else {
                                     trap.write_mem(stat_ptr, &st);
                                 }
