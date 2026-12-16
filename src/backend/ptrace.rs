@@ -45,6 +45,36 @@ pub struct PtraceTrap {
 }
 
 
+
+/// Return the PIE load base (guest entry - ELF e_entry) if `path` is ET_DYN.
+fn pie_load_base(path: &str, guest_entry: u64) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::File::open(path).ok()?;
+    let mut eh = [0u8; 32];
+    f.read_at(&mut eh, 0).ok()?;
+    if &eh[0..4] != b"\x7fELF" || eh[4] != 2 { return None; }
+    if u16::from_le_bytes([eh[16], eh[17]]) != 3 { return None; }
+    let e_entry = u64::from_le_bytes([eh[24],eh[25],eh[26],eh[27],eh[28],eh[29],eh[30],eh[31]]);
+    Some(guest_entry.wrapping_sub(e_entry))
+}
+
+/// Overwrite the value of auxv entry `ty` on the guest's initial stack (best effort).
+unsafe fn set_auxv_value(tid: i32, sp: u64, ty: u64, val: u64) {
+    let peek = |a: u64| libc::ptrace(libc::PTRACE_PEEKDATA, tid, a as *mut libc::c_void, 0 as *mut libc::c_void) as u64;
+    let poke = |a: u64, v: u64| { libc::ptrace(libc::PTRACE_POKEDATA, tid, a as *mut libc::c_void, v as *mut libc::c_void); };
+    let argc = peek(sp);
+    if argc > 65536 { return; }
+    let mut p = sp + 8 + (argc + 1) * 8;
+    let mut g = 0; while g < 65536 && peek(p) != 0 { p += 8; g += 1; }
+    p += 8; // auxv start
+    for _ in 0..512 {
+        let t = peek(p);
+        if t == 0 { break; }
+        if t == ty { poke(p + 8, val); return; }
+        p += 16;
+    }
+}
+
 /// Self-relocate a foreign static-PIE in the guest at exec time. A PIE exec'd with no
 /// PT_INTERP is not relocated by the Linux kernel, so its R_X86_64_RELATIVE relocs are
 /// unapplied and PLT/GOT jumps go to wrong addresses. Compute the load bias from
@@ -289,7 +319,15 @@ impl PtraceTrap {
                         // crt (_start runs a relocator over dynsym/RELA using the stack
                         // auxv), so pre-relocating them here would double-apply and
                         // corrupt. They only need %rsp==argc_ptr + a sane auxv.
-                        if !guest.eq_ignore_ascii_case("openbsd") {
+                        if guest.eq_ignore_ascii_case("openbsd") {
+                            // OpenBSD's crt self-relocator computes the load base from
+                            // auxv AT_BASE (type 7); Linux sets AT_BASE=0 for an
+                            // interp-less PIE, so set it to the actual load address
+                            // (guest entry - e_entry).
+                            if let Some(base) = pie_load_base(prog, r.rip) {
+                                set_auxv_value(main_tid, argc_ptr, 7, base);
+                            }
+                        } else {
                             self_relocate_pie(main_tid, prog, r.rip);
                         }
                     }
