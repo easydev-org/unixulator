@@ -145,6 +145,49 @@ unsafe fn self_relocate_pie(tid: i32, path: &str, guest_entry: u64) {
 }
 
 /// Rewrite the Linux initial-stack auxiliary vector to FreeBSD numbering in place,
+/// Augment the Linux auxv for an illumos guest: illumos's Runtime Link-Editor needs
+/// AT_SUN_LDELF(2004) = the interpreter's (ld.so) own ELF header (= AT_BASE) and
+/// AT_SUN_LDDATA(2016) = its data segment, plus AT_SUN_PLATFORM(2008). Linux provides
+/// AT_BASE(7) but not the AT_SUN_* aliases. We reuse Linux-only auxv slots (which illumos
+/// ignores) to carry them. Also set AT_SUN_HWCAP(2009)=0.
+unsafe fn augment_illumos_auxv(tid: i32, sp: u64) {
+    let peek = |a: u64| libc::ptrace(libc::PTRACE_PEEKDATA, tid, a as *mut libc::c_void, 0 as *mut libc::c_void) as u64;
+    let poke = |a: u64, v: u64| { libc::ptrace(libc::PTRACE_POKEDATA, tid, a as *mut libc::c_void, v as *mut libc::c_void); };
+    let argc = peek(sp);
+    if argc > 65536 { return; }
+    let mut p = sp + 8 + (argc + 1) * 8;
+    let mut g = 0; while g < 65536 && peek(p) != 0 { p += 8; g += 1; }
+    p += 8; // auxv start
+    let mut ld_base = 0u64;
+    let mut slots: Vec<u64> = Vec::new(); // auxv entry addresses by index
+    for _ in 0..256 {
+        let t = peek(p);
+        if t == 0 { break; }
+        if t == 7 { ld_base = peek(p + 8); } // AT_BASE = ld.so ehdr
+        slots.push(p);
+        p += 16;
+    }
+    // Reuse Linux-only slots for illumos AT_SUN_* entries.
+    let mut used = 0;
+    for &sp_addr in &slots {
+        let t = peek(sp_addr);
+        // Linux-only / illumos-ignorable types we can repurpose.
+        let repurpose = matches!(t, 51 | 26 | 16 | 17 | 33);
+        if !repurpose { continue; }
+        let (nt, nv) = match used {
+            0 => (2004u64, ld_base),          // AT_SUN_LDELF = ld.so ELF header
+            1 => (2016u64, ld_base.wrapping_add(0x61000)), // AT_SUN_LDDATA = ld.so RW LOAD
+            2 => (2009u64, 0u64),             // AT_SUN_HWCAP
+            3 => (2017u64, 0u64),             // AT_SUN_AUXFLAGS
+            _ => (2007u64, 4096u64),          // AT_SUN_LPAGESZ
+        };
+        poke(sp_addr, nt);
+        poke(sp_addr + 8, nv);
+        used += 1;
+        if used >= 5 { break; }
+    }
+}
+
 /// so a real FreeBSD libc/crt reads sane values (issue: BSD env shim). Walks
 /// argc/argv/envp then the auxv [type,val] pairs at `sp`. Linux AT_HWCAP(16) becomes
 /// FreeBSD AT_HWCAP(25); Linux AT_CLOCKTICK/others that collide with FreeBSD's
@@ -312,6 +355,9 @@ impl PtraceTrap {
                     // FreeBSD/BSD C binaries: rewrite the initial-stack auxv from
                     // Linux numbering to the guest's so its libc/crt reads sane
                     // AT_* (AT_HWCAP, AT_PAGESZ, ...). Go binaries don't need it.
+                    if guest.eq_ignore_ascii_case("illumos") {
+                        augment_illumos_auxv(main_tid, argc_ptr);
+                    }
                     if !is_go && guest.eq_ignore_ascii_case("freebsd") {
                         fixup_freebsd_auxv(main_tid, argc_ptr);
                     }
