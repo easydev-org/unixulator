@@ -466,3 +466,33 @@ beyond the static-crt auxv shim that already works.
 So: FreeBSD *static* distribution binaries run (FB-LIBC-OK). NetBSD/OpenBSD/DragonFly/
 illumos and all dynamic ld.so distro binaries remain blocked on per-OS rtld
 bootstrap-environment emulation. easyos still blocked on kernel #6.
+
+## OpenBSD / DragonFly / illumos static-PIE progress (2026-12)
+
+OpenBSD (and DragonFly/illumos) ship most userland as **static PIE** (ET_DYN, no
+PT_INTERP, some with their own crt relocator). Concrete findings and fixes:
+
+- **Self-relocation**: the Linux kernel does not apply R_X86_64_RELATIVE for an
+  interp-less ET_DYN, so PLT/GOT are all-zero and the first call faults. Added
+  `self_relocate_pie()` (backend): read the on-disk ELF, bias = guest_entry - e_entry,
+  apply every R_X86_64_RELATIVE into the guest. Used for DragonFly/illumos.
+- **OpenBSD self-relocates in crt** (its _start runs a relocator over dynsym/RELA using
+  the stack auxv), so pre-relocating it double-applies and corrupts — OpenBSD is
+  EXCLUDED from self_relocate_pie.
+- **OpenBSD entry**: crt does `mov %rsp,%r12` and reads argc/argv from %r12, so entry
+  %rsp must == argc_ptr (not the C-crt -8). 
+- **OpenBSD auxv AT_BASE(7)**: its crt relocator locates the load base via auxv AT_BASE;
+  Linux sets AT_BASE=0 for an interp-less PIE. `set_auxv_value()` overwrites it with the
+  PIE load base. Without this it computed base 0 and jumped into .rela.dyn.
+- **Foreign unknown syscall must return -ENOSYS**, not Pass: passing e.g. OpenBSD
+  getlogin(49) to the Linux kernel runs Linux bind(49) and corrupts state.
+
+Current state: OpenBSD /bin/cat now runs through crt relocation + __libc_start1 into
+deeper libc init (preinit-array / stdio), i.e. real OpenBSD libc code executes; the
+remaining wall is OpenBSD-crt-internal (.init_array/.preinit_array resolution + stdio/
+locale init) — same class of substantial per-OS work as NetBSD's deep libc init.
+
+NetBSD: builds struct ps_strings at %rbx, KERN_ARND=81; reaches deep libc (environ/locale)
+init. DragonFly/illumos: Go targets run; real static-PIE userland not yet brought up.
+
+All of this is base-linux only. easyos (kernel #6) and easyvm remain blocked/unverified.
