@@ -269,6 +269,14 @@ impl Trap for PtraceTrap {
                         }
                         Action::ThreadCreateRegs { entry, rsp, r8, r9, r12, tls } => {
                             self.pending_regs.insert(tid, (entry, rsp, r8, r9, r12));
+                            // If no explicit TLS, inherit the parent thread's %fs base so the
+                            // child's lwp_tramp `mov g,%fs:-8` works (single-M startup).
+                            let tls = if tls != 0 { tls } else {
+                                let mut fsb: u64 = 0;
+                                // SAFETY: read this (parent) thread's fs base.
+                                unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1003u64, &mut fsb as *mut u64); }
+                                fsb
+                            };
                             const CLONE_VM: u64 = 0x100; const CLONE_FS: u64 = 0x200;
                             const CLONE_FILES: u64 = 0x400; const CLONE_SIGHAND: u64 = 0x800;
                             const CLONE_THREAD: u64 = 0x10000; const CLONE_SYSVSEM: u64 = 0x40000;
