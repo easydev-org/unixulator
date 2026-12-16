@@ -309,6 +309,17 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // NetBSD __sysctl(202):(name*, namelen, old, oldlenp*, new, newlen).
             // The runtime queries CTL_HW{HW_NCPUONLINE, HW_NCPU, HW_PAGESIZE}; answer
             // with sane values (1 CPU, 4096 page) and write back the size.
+            // DragonFly set_tls_area(which=0, tls_info*, size): tls_info[0] = TLS base.
+            // umtx sleep/wakeup -> Linux futex (WAIT would block without real peer
+            // waker; return -ETIMEDOUT=110 so the runtime rechecks, like FreeBSD).
+            crate::guest::Op::UmtxSleep => Action::Return((-35i64) as u64), // DragonFly EAGAIN
+            crate::guest::Op::UmtxWake => Action::Syscall(202, [regs.a[0], 0x81, regs.a[1], 0, 0, 0]),
+            crate::guest::Op::SettlsInfo => {
+                let mut b = [0u8; 8];
+                trap.read_mem(regs.a[1], &mut b); // a1 = tls_info ptr
+                let base = u64::from_ne_bytes(b);
+                Action::Syscall(158, [0x1002, base, 0, 0, 0, 0])
+            }
             crate::guest::Op::Sysctl => {
                 let name_ptr = regs.a[0]; let namelen = regs.a[1];
                 let old = regs.a[2]; let oldlenp = regs.a[3];

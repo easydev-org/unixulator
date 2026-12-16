@@ -10,7 +10,7 @@ pub struct DragonFly;
 
 #[allow(dead_code)]
 mod n {
-    pub const EXIT: u64 = 1; pub const READ: u64 = 3; pub const WRITE: u64 = 4;
+    pub const EXIT: u64 = 1; pub const SET_TLS_AREA: u64 = 472; pub const SYSCTL: u64 = 202; pub const UMTX_SLEEP: u64 = 469; pub const UMTX_WAKEUP: u64 = 470; pub const READ: u64 = 3; pub const WRITE: u64 = 4;
     pub const OPEN: u64 = 5; pub const CLOSE: u64 = 6; pub const LSEEK: u64 = 199;
     pub const FSTAT: u64 = 189; pub const FCNTL: u64 = 92; pub const IOCTL: u64 = 54;
     pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const MMAP: u64 = 197;
@@ -31,6 +31,10 @@ impl GuestAbi for DragonFly {
             x if x == n::CLOSE => Op::Close,
             x if x == n::LSEEK => Op::Lseek,
             x if x == n::EXIT => Op::Exit,
+            x if x == n::SET_TLS_AREA => Op::SettlsInfo,
+            x if x == n::SYSCTL => Op::Sysctl,
+            x if x == n::UMTX_SLEEP => Op::UmtxSleep,
+            x if x == n::UMTX_WAKEUP => Op::UmtxWake,
             x if x == n::FSTAT => Op::Fstat,
             x if x == n::FSTATAT => Op::Newfstatat,
             x if x == n::GETDIRENTRIES => Op::Getdents64,
