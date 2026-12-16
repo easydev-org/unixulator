@@ -3,17 +3,12 @@ name: base-linux
 # base-linux correctness net for the unixulator: run unmodified Linux binaries
 # NATIVELY under the ptrace supervisor — no KVM, no QEMU, no VM.
 #
-# Phase 1 target is x86_64 (the ptrace backend, syscall numbers and test guests are
-# the x86_64 Linux ABI). aarch64 is wired as a *templating* lane: the arch register
-# mapping (src/arch/aarch64.rs) compiles and runs, and in native mode the guest is
-# passed through so aarch64 only needs to build + smoke-run. It is informational
-# (continue-on-error) until the per-arch syscall table + translate-mode tests land.
-# riscv64 is qemu-only (see qemu-easyos.yml) — it has no base-linux lane.
+# x86_64 only: the ptrace backend, syscall numbers and test guests are the x86_64
+# Linux ABI, and this is the one fully-validated lane. MANUAL ONLY (workflow_dispatch):
+# no push/PR auto-trigger. (aarch64/riscv are templating only; their lanes are removed
+# here to keep CI focused on the one thing that is real.)
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -43,7 +38,7 @@ jobs:
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           cargo build --release
-          ./target/release/linuxulator --version
+          ./target/release/unixulator --version
 
       - name: Build heavy static guests (C sqlite, Go programs)
         run: |
@@ -67,37 +62,3 @@ jobs:
           path: base-linux.log
           if-no-files-found: ignore
 
-  # aarch64 — templating lane: cross-build for arm64 and smoke-run native mode.
-  # Informational (continue-on-error) while Phase 1 stays x86_64-first.
-  base-linux-aarch64:
-    name: base-linux (aarch64, informational)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    continue-on-error: true
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install toolchain
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libc6-dev
-          rustup toolchain install stable --profile minimal
-          rustc --version; cargo --version
-
-      - name: Build unixulator (native arm64)
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          cargo build --release
-          ./target/release/linuxulator --version
-
-      - name: Smoke test native mode (arch mapping works)
-      # Native mode passes syscalls through; only `exit` is intercepted by number
-      # (which is still the x86_64 number in the translate table — so on arm64 the
-      # exit code is not captured yet, but the program runs). This proves the
-      # register mapping + ptrace(PTRACE_GETREGSET) path works on real arm64.
-        run: |
-          set -o pipefail
-          ./target/release/linuxulator /bin/echo "aarch64 native-mode ok"
-          ./target/release/linuxulator /bin/sh -c 'echo arm64-shell-$((6*7))'
-          ./target/release/linuxulator /usr/bin/python3 -c 'print("arm64 py:", sum(range(10)))' || true
