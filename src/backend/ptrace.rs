@@ -24,6 +24,9 @@ struct Thread {
     /// syscall-exit of the anon mmap that maps the whole span, the backend fills each
     /// PT_LOAD from the file and writes mmapobj_result_t[].
     pending_mmapobj: Option<(i32, u64, u64, u64, u64)>,
+    /// Pending illumos MAP_ALIGN: (len, align). At exit the mmap returned a base; trim
+    /// head/tail so the surviving region is `align`-aligned and `len` bytes.
+    pending_align: Option<(u64, u64)>,
 }
 
 static STORE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -415,7 +418,7 @@ impl PtraceTrap {
             );
         }
         let mut threads = HashMap::new();
-        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None });
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None });
         Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new(), ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None } })
     }
 
@@ -570,7 +573,7 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None });
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None });
                     // If this clone came from an Action::ThreadCreate, point the new
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
@@ -829,6 +832,16 @@ impl Trap for PtraceTrap {
                                 st.suppress_ret = Some((-8i64) as u64); st.in_syscall = false;
                             }
                         }
+                        Action::MmapAlign(len, prot, lflags, align) => {
+                            // Over-map len+align anonymously at addr=0; trim at exit so the
+                            // surviving base is `align`-aligned and `len` bytes.
+                            r.orig_rax = 9; r.rax = 9;
+                            crate::arch::cur::set_args(&mut r, [0, len.wrapping_add(align), prot, lflags, u64::MAX, 0]);
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.in_syscall = false;
+                            st.pending_align = Some((len, align));
+                        }
                         Action::SetFs(base) => {
                             // x86_64 libc user_regs_struct carries fs_base; setting it
                             // and PTRACE_SETREGS installs the FS base for the tracee.
@@ -847,7 +860,20 @@ impl Trap for PtraceTrap {
                         }
                     }
                 } else {
-                    if std::env::var_os("UX_R2").is_some() && (r.orig_rax==9||r.orig_rax==12) { eprintln!("[r2] nr={} rax={:#x}", r.orig_rax, r.rax); }
+                    // illumos MAP_ALIGN: trim the over-mapped region to an aligned `len`.
+                    if let Some((alen, align)) = self.threads.entry(tid).or_default().pending_align.take() {
+                        let base = r.rax;
+                        if (base as i64) > 0 && align > 0 {
+                            let aligned = (base + align - 1) & !(align - 1);
+                            let head = aligned - base;
+                            let tail_start = aligned + alen;
+                            let over_end = base + alen + align;
+                            if head > 0 { let _ = unsafe { libc::syscall(libc::SYS_munmap, base as *mut libc::c_void, head) }; }
+                            if tail_start < over_end { let _ = unsafe { libc::syscall(libc::SYS_munmap, tail_start as *mut libc::c_void, over_end - tail_start) }; }
+                            crate::arch::cur::set_ret(&mut r, aligned);
+                            self.setregs(tid, &r);
+                        }
+                    }
                     // Syscall-exit stop: if a file-mmap fill is pending, the guest's
                     // anonymous mmap has now returned its address in rax; read the file
                     // bytes via the supervisor's own fd and poke them into the guest.
