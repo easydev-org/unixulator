@@ -114,9 +114,23 @@ int main_proto(long argc, char**argv){
     { unsigned long n=slen(prog)+1; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=prog[k]; ap[0]=cur; }
     for(int i=0;i<na;i++){ const char*s=argv[4+i]; unsigned long n=slen(s)+1; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=s[k]; ap[1+i]=cur; }
     u64 p=cur&~15ull;
-    // FreeBSD auxv: AT_PHDR=3 AT_PHENT=4 AT_PHNUM=5 AT_PAGESZ=6 AT_BASE=7 AT_ENTRY=9 AT_HWCAP=25
-    // AT_PHDR must point at the PROGRAM's phdr (we stored it in pbase), AT_BASE = ld.so base.
-    u64 A[][2]={{3,pbase},{4,p_phent},{5,p_phnum},{6,4096},{7,lbias},{9,pentry},{25,0},{0,0}};
+    // FreeBSD auxv (full set ld.so's rtld bootstrap expects):
+    //  AT_PHDR=3 PHENT=4 PHNUM=5 PAGESZ=6 BASE=7 FLAGS=8 ENTRY=9
+    //  AT_CANARY=16 CANARYLEN=17 OSRELDATE=18 NCPUS=19 PAGESIZES=20 PAGESIZESLEN=21
+    //  AT_HWCAP=25 HWCAP2=26 ARGC=28 ARGV=29
+    // rtld reads AT_PAGESIZES (a pointer to an array of page sizes) to size its
+    // init; without it esi=0 -> idiv crash. Provide a one-entry pagesizes array.
+    u64 pagesizes[2] = { 4096, 0 };
+    u64 canary[2] = { 0x243f6a8885a308d3ull, 0 }; // 16-byte SSP canary, arbitrary
+    u64 A[][2]={
+        {3,pbase},{4,p_phent},{5,p_phnum},{6,4096},{7,lbias},{9,pentry},
+        {16,(u64)canary},{17,16},
+        {18,1400000},          // AT_OSRELDATE (14.0-ish)
+        {19,1},                // AT_NCPUS
+        {20,(u64)pagesizes},{21,1},
+        {25,0},{26,0},
+        {0,0}
+    };
     int naux=sizeof(A)/sizeof(A[0]);
     u64 tot=naux*2 + (1+na)+1+1+1; // auxv + argc+argv + null + envnull + argc
     u64*q=(u64*)(p - tot*8); u64*w=q;
