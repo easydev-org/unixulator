@@ -852,10 +852,20 @@ impl Trap for PtraceTrap {
                                                 let r_offset = u64::from_le_bytes([rb2[0],rb2[1],rb2[2],rb2[3],rb2[4],rb2[5],rb2[6],rb2[7]]);
                                                 let r_type = (u64::from_le_bytes([rb2[8],rb2[9],rb2[10],rb2[11],rb2[12],rb2[13],rb2[14],rb2[15]]) & 0xffff_ffff) as u32;
                                                 let addend = u64::from_le_bytes([rb2[16],rb2[17],rb2[18],rb2[19],rb2[20],rb2[21],rb2[22],rb2[23]]);
-                                                if r_type != 8 { continue; } // R_X86_64_RELATIVE
-                                                let target = base + r_offset;
-                                                let val = base.wrapping_add(addend);
-                                                self.write_mem(target, &val.to_le_bytes());
+                                                let target = base.wrapping_add(r_offset);
+                                                match r_type {
+                                                    // RELATIVE / (self-referencing) GLOB_DAT / JUMP_SLOT:
+                                                    // the addend is the symbol's st_value in this object.
+                                                    8 | 6 | 7 => {
+                                                        let val = base.wrapping_add(addend);
+                                                        self.write_mem(target, &val.to_le_bytes());
+                                                    }
+                                                    // DTPMOD64: TLS module id; this object is module 1.
+                                                    16 => {
+                                                        self.write_mem(target, &1u64.to_le_bytes());
+                                                    }
+                                                    _ => {}
+                                                }
                                             }
                                         }
                                     }
