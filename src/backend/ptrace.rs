@@ -836,6 +836,7 @@ impl Trap for PtraceTrap {
                                     let mut symtab_va = 0u64;
                                     let mut strtab_va = 0u64;
                                     let mut strsz = 0u64;
+                                    let mut hash_va = 0u64;
                                     let mut d = [0u8; 16];
                                     for i in 0..ndyn {
                                         if pread(dyn_off + (i as u64)*16, &mut d) < 16 { break; }
@@ -846,6 +847,7 @@ impl Trap for PtraceTrap {
                                         else if tag == 8 { rela_sz = val; }  // DT_RELASZ
                                         else if tag == 6 { symtab_va = val; } // DT_SYMTAB
                                         else if tag == 5 { strtab_va = val; } // DT_STRTAB
+                                        else if tag == 4 { hash_va = val; }   // DT_HASH
                                         else if tag == 10 { strsz = val; }    // DT_STRSZ
                                     }
                                     // vaddr -> file offset helper (identity via PT_LOAD).
@@ -895,6 +897,32 @@ impl Trap for PtraceTrap {
                                         }
                                     }
                                     let _ = symsz;
+                                    // Pass A0: register the object's FULL defined dynamic symbol
+                                    // set via DT_HASH (nchain = number of symbols), so exports that
+                                    // are not referenced by this object's own relocs (e.g. libc's
+                                    // `environ`) are available to resolve in other objects.
+                                    if hash_va != 0 {
+                                        if let Some(ho) = va2off(hash_va) {
+                                            let mut hd = [0u8; 8];
+                                            if pread(ho, &mut hd) == 8 {
+                                                let nchain = u32::from_le_bytes([hd[4],hd[5],hd[6],hd[7]]) as u64;
+                                                if nchain > 0 && nchain < 200000 {
+                                                    for si in 0..nchain {
+                                                        let mut se = [0u8; 24];
+                                                        if pread(symtab_off + si*24, &mut se) < 24 { break; }
+                                                        let shn = u16::from_le_bytes([se[6],se[7]]);
+                                                        if shn == 0 || shn == 0xfff1 { continue; }
+                                                        let st_value = u64::from_le_bytes([se[8],se[9],se[10],se[11],se[12],se[13],se[14],se[15]]);
+                                                        let st_name = u32::from_le_bytes([se[0],se[1],se[2],se[3]]) as u64;
+                                                        if strtab_off == 0 || st_name == 0 { continue; }
+                                                        let mut nm = Vec::new(); let mut b = [0u8;1]; let mut o = strtab_off + st_name;
+                                                        while pread(o, &mut b) == 1 && b[0] != 0 && nm.len() < 256 { nm.push(b[0]); o += 1; }
+                                                        if !nm.is_empty() { self.ill_symtab.entry(nm).or_insert(base.wrapping_add(st_value)); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     // Pass A: register defined syms (this object's exports).
                                     for &si in &referenced {
                                         let mut se = [0u8; 24];

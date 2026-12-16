@@ -47,6 +47,8 @@ pub enum Op {
     Mmapobj,
     /// illumos lwp_private(cmd, arg): cmd 0=SETPRIVATE(%fs=arg), 1=GETPRIVATE(return %fs).
     LwpPrivate,
+    /// illumos lwp_mutex/cond ops: single-threaded => success no-op.
+    LwpCondBroadcast,
     /// illumos memcntl(addr,len,cmd,arg,...): best-effort success (no-op).
     Memcntl,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).

@@ -25,6 +25,11 @@ mod n {
     pub const GETRANDOM: u64 = 126; pub const GETCWD: u64 = 229; pub const RESOLVEPATH: u64 = 209; pub const MMAPOBJ: u64 = 127; pub const LWP_PRIVATE: u64 = 166;
     pub const SIGPROCMASK: u64 = 95; pub const SIGACTION: u64 = 98; pub const UNAME: u64 = 135;
     pub const PWRITE: u64 = 174; pub const MPROTECT: u64 = 116;
+    pub const BRK: u64 = 17; pub const LWP_COND_BROADCAST: u64 = 172;
+    pub const LWP_COND_SIGNAL: u64 = 171; pub const LWP_MUTEX_UNLOCK: u64 = 168;
+    pub const LWP_MUTEX_LOCK: u64 = 169; pub const LWP_MUTEX_TRYLOCK: u64 = 170;
+    pub const LWP_SELF: u64 = 164; pub const LWP_SIGMASK: u64 = 165;
+    pub const LWP_COND_WAIT: u64 = 174; pub const SIGPROCMASK2: u64 = 95;
 }
 
 impl GuestAbi for Illumos {
@@ -65,6 +70,13 @@ impl GuestAbi for Illumos {
             x if x == n::GETGID => Op::Getgid,
             x if x == n::GETDENTS => Op::Getdents64,
             x if x == n::PWRITE => Op::Pwrite64,
+            x if x == n::BRK => Op::Brk,
+            x if x == n::LWP_COND_BROADCAST => Op::LwpCondBroadcast,
+            x if x == n::LWP_COND_SIGNAL => Op::LwpCondBroadcast,
+            x if x == n::LWP_MUTEX_UNLOCK => Op::LwpCondBroadcast,
+            x if x == n::LWP_MUTEX_LOCK => Op::LwpCondBroadcast,
+            x if x == n::LWP_MUTEX_TRYLOCK => Op::LwpCondBroadcast,
+            x if x == n::LWP_SELF => Op::Getpid,
             x if x == n::GETRANDOM => Op::Getrandom,
             x if x == n::GETCWD => Op::Getcwd,
             x if x == n::SIGPROCMASK => Op::Sigprocmask,
