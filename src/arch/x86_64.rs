@@ -41,6 +41,15 @@ pub fn extract(r: &URegs) -> Regs {
 }
 
 /// Rewrite the six arg registers (Action::Rewrite).
+pub fn set_args_n(r: &mut URegs, argc: usize, a: [u64; 6]) {
+    if argc > 0 { r.rdi = a[0]; }
+    if argc > 1 { r.rsi = a[1]; }
+    if argc > 2 { r.rdx = a[2]; }
+    if argc > 3 { r.r10 = a[3]; }
+    if argc > 4 { r.r8 = a[4]; }
+    if argc > 5 { r.r9 = a[5]; }
+}
+
 pub fn set_args(r: &mut URegs, a: [u64; 6]) {
     r.rdi = a[0];
     r.rsi = a[1];

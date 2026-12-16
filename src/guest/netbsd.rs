@@ -17,7 +17,8 @@ mod n {
     pub const IOCTL: u64 = 54; pub const FSYNC: u64 = 95; pub const FTRUNCATE: u64 = 201;
     pub const GETDENTS: u64 = 390; pub const FSTATAT: u64 = 466; pub const OPENAT: u64 = 468;
     pub const MMAP: u64 = 197; pub const MUNMAP: u64 = 73; pub const BREAK: u64 = 17;
-    pub const CLOCK_GETTIME: u64 = 418; pub const GETRANDOM: u64 = 399;
+    pub const CLOCK_GETTIME: u64 = 427; // __clock_gettime50 (Go runtime uses this)
+    pub const GETRANDOM: u64 = 399;
     pub const FCHMOD: u64 = 124; pub const FCHOWN: u64 = 123; pub const FCHDIR: u64 = 176;
 }
 

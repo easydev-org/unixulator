@@ -184,6 +184,12 @@ impl Trap for PtraceTrap {
                         let _ = tls;
                         self.wait_child_start.insert(new_tid as i32, (entry, arg, tls));
                     }
+                    // ThreadCreateRegs (NetBSD lwp_tramp style) is stored under the
+                    // PARENT tid when the clone is issued; re-key it to the new tid so
+                    // the child's SIGSTOP stop applies RIP/RSP/R8/R9/R12.
+                    if let Some(pr) = self.pending_regs.remove(&tid) {
+                        self.pending_regs.insert(new_tid as i32, pr);
+                    }
                     // This thread is NOT at a syscall boundary; keep its phase, resume.
                     handle_syscall = false;
                 } else if event == libc::PTRACE_EVENT_EXEC {
@@ -236,7 +242,11 @@ impl Trap for PtraceTrap {
                     // syscall-stop: handled below.
                 } else {
                     // A real signal (not a syscall stop): forward it.
-                    if std::env::var_os("LU_SIGTRACE").is_some() { eprintln!("[pt] tid={} deliver signal={}", tid, sig); }
+                    if std::env::var_os("LU_SIGTRACE").is_some() {
+                        let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+                        unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
+                        eprintln!("[pt] tid={} deliver signal={} rip={:#x} rsp={:#x} r8={:#x} r9={:#x}", tid, sig, q.rip, q.rsp, q.r8, q.r9);
+                    }
                     resume_sig = sig;
                     handle_syscall = false;
                 }
@@ -258,6 +268,12 @@ impl Trap for PtraceTrap {
                             self.setregs(tid, &r);
                             self.threads.entry(tid).or_default().in_syscall = false;
                         }
+                        Action::SyscallN(nr, argc, args) => {
+                            r.orig_rax = nr; r.rax = nr;
+                            crate::arch::cur::set_args_n(&mut r, argc, args);
+                            self.setregs(tid, &r);
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
                         Action::Syscall(nr, args) => {
                             // Change the syscall number + args; the guest's own kernel
                             // runs it (e.g. arch_prctl must run in the guest's context).
@@ -268,6 +284,7 @@ impl Trap for PtraceTrap {
                             self.threads.entry(tid).or_default().in_syscall = false;
                         }
                         Action::ThreadCreateRegs { entry, rsp, r8, r9, r12, tls } => {
+                            if std::env::var_os("UX_LWP").is_some() { eprintln!("[lwp] entry={:#x} rsp={:#x} r8(mp)={:#x} r9(g)={:#x} r12(fn)={:#x}", entry,rsp,r8,r9,r12); }
                             self.pending_regs.insert(tid, (entry, rsp, r8, r9, r12));
                             // If no explicit TLS, inherit the parent thread's %fs base so the
                             // child's lwp_tramp `mov g,%fs:-8` works (single-M startup).
@@ -345,6 +362,7 @@ impl Trap for PtraceTrap {
                 }
             }
 
+            if std::env::var_os("UX_RES").is_some() { eprintln!("[res] tid={} sig={} hs={}", tid, resume_sig, handle_syscall); }
             // Resume just this thread and loop to wait for the next event.
             unsafe {
                 libc::ptrace(

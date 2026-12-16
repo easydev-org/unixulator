@@ -44,6 +44,12 @@ pub enum Action {
     /// in the guest's context (e.g. FreeBSD sysarch(SET_FSBASE) -> arch_prctl(SET_FS),
     /// which only affects the calling task's %fs).
     Syscall(u64, [u64; 6]),
+    /// Like Syscall, but only the first `argc` argument registers are written; the
+    /// rest are left untouched. Needed when translating a syscall whose target (e.g.
+    /// arch_prctl) uses fewer args but the guest is still holding live values in the
+    /// higher arg registers (NetBSD lwp_tramp keeps mp in R8 and g in R9 across the
+    /// settls syscall).
+    SyscallN(u64, usize, [u64; 6]),
     /// Suppress the guest's syscall and make it return `ret` instead (the
     /// supervisor already performed the translated effect).
     Return(u64),

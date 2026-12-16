@@ -352,7 +352,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             crate::guest::Op::Settls => {
                 // netbsd _lwp_setprivate(ptr): %fs base = ptr. arch_prctl(SET_FS).
-                Action::Syscall(158, [0x1002, regs.a[0], 0, 0, 0, 0])
+                // Use SyscallN(argc=2) so R8/R9 (mp/g held across settls by lwp_tramp)
+                // are NOT clobbered.
+                Action::SyscallN(158, 2, [0x1002, regs.a[0], 0, 0, 0, 0])
             }
             crate::guest::Op::ThrNew => {
                 let mut p = [0u8; 64];

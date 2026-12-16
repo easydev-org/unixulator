@@ -42,7 +42,7 @@ check() {
     rc=$?
     if printf '%s' "$out" | grep -q "go-multi-ok"; then
         pass=$((pass+1)); echo "[gmo]   OK   $os ($mode) -> $(printf '%s' "$out"|head -1)"
-    elif [ "$os" = linux ] || [ "$os" = freebsd ]; then
+    elif [ "$os" = linux ] || [ "$os" = freebsd ] || [ "$os" = netbsd ]; then
         fail=$((fail+1)); failed="$failed\n  FAIL $os ($mode) rc=$rc out=[$(printf '%s' "$out"|head -1)]"
     else
         skip=$((skip+1)); echo "[gmo]   todo $os (translate/$mode: entry+ABI pending)"
