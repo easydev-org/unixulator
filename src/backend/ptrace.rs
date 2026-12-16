@@ -891,7 +891,7 @@ impl Trap for PtraceTrap {
                                             if pread(rela_off2 + (i as u64)*24, &mut rb3) < 24 { break; }
                                             let ri = u64::from_le_bytes([rb3[8],rb3[9],rb3[10],rb3[11],rb3[12],rb3[13],rb3[14],rb3[15]]);
                                             let t = (ri & 0xffff_ffff) as u32;
-                                            if t == 6 || t == 7 { referenced.push((ri >> 32) as u32); }
+                                            if t == 5 || t == 6 || t == 7 { referenced.push((ri >> 32) as u32); }
                                         }
                                     }
                                     let _ = symsz;
@@ -961,6 +961,24 @@ impl Trap for PtraceTrap {
                                                     }
                                                     // DTPMOD64: TLS module id; this object is module 1.
                                                     16 => { self.write_mem(target, &1u64.to_le_bytes()); }
+                                                    // R_X86_64_COPY (5): the symbol lives in another
+                                                    // object; copy its bytes from the definer's address
+                                                    // into this object's .bss at r_offset. (st_size from
+                                                    // the symbol entry.)
+                                                    5 => {
+                                                        let v = resolve_sym(self, r_sym);
+                                                        if v != 0 {
+                                                            let mut se = [0u8; 24];
+                                                            if pread(symtab_off + (r_sym as u64)*24, &mut se) == 24 {
+                                                                let mut sz = u64::from_le_bytes([se[16],se[17],se[18],se[19],se[20],se[21],se[22],se[23]]);
+                                                                if sz == 0 || sz > 4096 { sz = 8; }
+                                                                let mut cb = vec![0u8; sz as usize];
+                                                                self.read_mem(v, &mut cb);
+                                                                let tgt = base.wrapping_add(r_offset);
+                                                                self.write_mem(tgt, &cb);
+                                                            }
+                                                        }
+                                                    }
                                                     _ => {}
                                                 }
                                             }
