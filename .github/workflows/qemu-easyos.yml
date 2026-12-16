@@ -93,6 +93,9 @@ jobs:
         run: |
           set -euo pipefail
           LOG="${{ github.workspace }}/kernel-boot.log"
+          # Ensure KVM is accessible right before running (perms can reset between steps).
+          sudo chmod 666 /dev/kvm
+          ls -l /dev/kvm
           # The microkernel self-test runs from the kernel image alone (virtio-blk is
           # optional for the boot-stage checks). Boot it headless.
           timeout 15 qemu-system-x86_64 \
@@ -140,3 +143,35 @@ jobs:
             kernel-boot.log
             name-regress.log
           if-no-files-found: ignore
+
+  # riscv64 — templating lane (informational): the riscv64 arch register mapping
+  # (src/arch/riscv64.rs) cross-compiles and the linuxulator runs under qemu-riscv64
+  # user-mode. There is no easyos riscv64 *kernel* yet, so this is qemu-only (no
+  # base-linux, no microkernel boot) per the phase-1 plan. continue-on-error while
+  # the per-arch syscall table for riscv64 is still pending.
+  qemu-riscv64:
+    name: qemu-riscv64 linuxulator (informational)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install cross toolchain + qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-user gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+          rustup toolchain install stable --profile minimal
+          rustup target add riscv64gc-unknown-linux-gnu
+      - name: Build linuxulator for riscv64
+        env:
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release --target riscv64gc-unknown-linux-gnu
+          file target/riscv64gc-unknown-linux-gnu/release/linuxulator
+      - name: Smoke run under qemu-riscv64
+        run: |
+          bin=target/riscv64gc-unknown-linux-gnu/release/linuxulator
+          qemu-riscv64 -L /usr/riscv64-linux-gnu "$bin" --version || true

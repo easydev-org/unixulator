@@ -76,28 +76,11 @@ impl PtraceTrap {
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
-        // SAFETY: zeroed POD; PTRACE_GETREGS fills it for a stopped tracee.
-        let mut r: libc::user_regs_struct = unsafe { std::mem::zeroed() };
-        unsafe {
-            libc::ptrace(
-                libc::PTRACE_GETREGS,
-                tid,
-                0 as *mut libc::c_void,
-                &mut r as *mut _ as *mut libc::c_void,
-            );
-        }
-        r
+        crate::arch::cur::getregs(tid)
     }
 
     fn setregs(&self, tid: i32, r: &libc::user_regs_struct) {
-        unsafe {
-            libc::ptrace(
-                libc::PTRACE_SETREGS,
-                tid,
-                0 as *mut libc::c_void,
-                r as *const _ as *mut libc::c_void,
-            );
-        }
+        crate::arch::cur::setregs(tid, r);
     }
 }
 
@@ -172,11 +155,7 @@ impl Trap for PtraceTrap {
                 let mut r = self.getregs(tid);
                 let in_syscall = self.threads.entry(tid).or_default().in_syscall;
                 if in_syscall {
-                    let mut regs = Regs {
-                        nr: r.orig_rax,
-                        a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9],
-                        ret: 0,
-                    };
+                    let mut regs = crate::arch::cur::extract(&r);
                     match on_entry(self, &mut regs) {
                         Action::Pass => {
                             self.threads.entry(tid).or_default().in_syscall = false;
@@ -184,18 +163,12 @@ impl Trap for PtraceTrap {
                         Action::Rewrite(args) => {
                             // Write the new arg registers, then let the guest's own
                             // kernel run the syscall in the guest's address space.
-                            r.rdi = args[0];
-                            r.rsi = args[1];
-                            r.rdx = args[2];
-                            r.r10 = args[3];
-                            r.r8 = args[4];
-                            r.r9 = args[5];
+                            crate::arch::cur::set_args(&mut r, args);
                             self.setregs(tid, &r);
                             self.threads.entry(tid).or_default().in_syscall = false;
                         }
                         Action::Return(v) => {
-                            r.orig_rax = u64::MAX;
-                            r.rax = v;
+                            crate::arch::cur::suppress(&mut r, v);
                             self.setregs(tid, &r);
                             let st = self.threads.entry(tid).or_default();
                             st.suppress_ret = Some(v);
@@ -204,15 +177,15 @@ impl Trap for PtraceTrap {
                         Action::Exit(code) => {
                             // The guest called exit/exit_group. Do NOT kill here: a
                             // multithreaded guest issues exit_group on one thread and
-                            // the kernel tears the rest down; let them reach their
-                            // terminal stops so we reap them and return the real code.
+                            // the kernel tears the rest down; let all threads reach
+                            // their terminal stops and return the real code.
                             self.exit_code = Some(code);
                             self.threads.entry(tid).or_default().in_syscall = false;
                         }
                     }
                 } else {
                     if let Some(v) = self.threads.entry(tid).or_default().suppress_ret.take() {
-                        r.rax = v;
+                        crate::arch::cur::set_ret(&mut r, v);
                         self.setregs(tid, &r);
                     }
                     self.threads.entry(tid).or_default().in_syscall = true;

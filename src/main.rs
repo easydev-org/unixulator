@@ -14,6 +14,7 @@
 //!   * **translate** (easyos): full fd-table + ABI emulation, since easyos has no
 //!     Linux kernel underneath. Selected with `--translate` (or on the easyos backend).
 
+mod arch;
 mod backend;
 mod translate;
 mod trap;
@@ -34,6 +35,14 @@ fn main() {
     }
     // Optional leading mode flag.
     let mut translate_mode = false;
+    // `--version` / `--help` work with no guest.
+    if let Some(a) = argv.get(1) {
+        match a.as_str() {
+            "--version" => { println!("linuxulator (arch {})", arch::NAME); std::process::exit(0); }
+            "--help" | "-h" => usage(),
+            _ => {}
+        }
+    }
     while argv.len() > 2 && argv[1].starts_with("--") {
         match argv[1].as_str() {
             "--translate" => translate_mode = true,

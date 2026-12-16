@@ -16,7 +16,11 @@
 use crate::trap::{Action, Regs, Trap};
 use std::collections::HashMap;
 
-/// x86_64 Linux syscall numbers we translate (a subset of `asm/unistd_64.h`).
+/// Linux syscall numbers we translate. These are the **x86_64** numbers
+/// (`asm/unistd_64.h`) — the target of phase 1. aarch64/riscv64 use *different*
+/// numbers (e.g. aarch64 openat=56, read=63; riscv64 follows the generic table), so
+/// porting the translate backend to those targets means supplying a per-arch `nr`
+/// table here; the `arch` register mapping and the `Trap` seam are already in place.
 pub mod nr {
     pub const READ: u64 = 0;
     pub const WRITE: u64 = 1;
@@ -513,7 +517,12 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         let r = if regs.nr == nr::DUP3 {
                             unsafe { libc::syscall(libc::SYS_dup3, hold, gnew_c, flags) }
                         } else {
-                            unsafe { libc::syscall(libc::SYS_dup2, hold, gnew_c) }
+                            // aarch64 has no dup2; emulate it with dup3(flags=0).
+                            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                            let rr = unsafe { libc::syscall(libc::SYS_dup3, hold, gnew_c, 0) };
+                            #[cfg(target_arch = "x86_64")]
+                            let rr = unsafe { libc::syscall(libc::SYS_dup2, hold, gnew_c) };
+                            rr
                         };
                         if r < 0 { Action::Return((-(errno() as i64)) as u64) }
                         else { self.fds.insert(gnew, r as i32); Action::Return(gnew) }
@@ -591,7 +600,21 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     if regs.nr == nr::PPOLL {
                         libc::syscall(libc::SYS_ppoll, host_arr.as_mut_ptr(), n, regs.a[2], 0, 0)
                     } else {
-                        libc::syscall(libc::SYS_poll, host_arr.as_mut_ptr(), n, regs.a[2] as i32)
+                        // aarch64/riscv64 have no legacy poll; use ppoll(timeout in
+                        // timespec). Convert the ms timeout to a timespec.
+                        #[cfg(target_arch = "x86_64")]
+                        let rr = libc::syscall(libc::SYS_poll, host_arr.as_mut_ptr(), n, regs.a[2] as i32);
+                        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+                        let rr = {
+                            let ms = regs.a[2] as i64;
+                            let mut ts = libc::timespec {
+                                tv_sec: if ms < 0 { 0 } else { ms / 1000 },
+                                tv_nsec: if ms < 0 { 0 } else { (ms % 1000) * 1_000_000 },
+                            };
+                            let tsp: *mut libc::timespec = if ms < 0 { core::ptr::null_mut() } else { &mut ts };
+                            libc::syscall(libc::SYS_ppoll, host_arr.as_mut_ptr(), n, tsp, 0, 0)
+                        };
+                        rr
                     }
                 };
                 if r < 0 { return Action::Return((-(errno() as i64)) as u64); }
