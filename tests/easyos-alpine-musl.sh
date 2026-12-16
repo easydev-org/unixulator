@@ -83,8 +83,9 @@ LOG="$WORK/serial.log"
 timeout 25 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 256M \
     -nographic -no-reboot -kernel "$KERNEL" -initrd "$ELF" > "$LOG" 2>&1 || true
 tr -d '\000' < "$LOG" | grep -aiE 'ALPINE-MUSL|#PF|spawn FAILED' | head
-if tr -d '\000' < "$LOG" | grep -q 'ALPINE-MUSL-LIBC-ON-EASYOS'; then
-    echo "EASYOS_ALPINE_MUSL_PASS (real Alpine musl libc binary ran on the easyos backend)"
+EXPECT="${MUSL_EXPECT:-ALPINE-MUSL-LIBC-ON-EASYOS}"
+if tr -d '\000' < "$LOG" | grep -qF "$EXPECT"; then
+    echo "EASYOS_ALPINE_MUSL_PASS (real Alpine musl libc binary ran on the easyos backend; saw \"$EXPECT\")"
 else
     echo "EASYOS_ALPINE_MUSL_FAIL"; tail -20 "$LOG" | tr -d '\000'; exit 1
 fi
