@@ -496,3 +496,21 @@ NetBSD: builds struct ps_strings at %rbx, KERN_ARND=81; reaches deep libc (envir
 init. DragonFly/illumos: Go targets run; real static-PIE userland not yet brought up.
 
 All of this is base-linux only. easyos (kernel #6) and easyvm remain blocked/unverified.
+
+## OpenBSD TLS/TCB wall (2026-12, precise)
+
+OpenBSD /bin/cat now self-relocates (correct AT_BASE), reads argv, handles getlogin, and
+reaches libc/crt init — but still faults (SIGSEGV, `%fs=0`) inside `__libc_start1`'s
+init/ctor path. Key finding: OpenBSD installs its thread control block via syscall
+`__set_tcb` (nr 0x149) from a constructor, and libc touches `%fs:off` (errno/canary/TLS)
+*before* that runs, so with `%fs=0` those accesses fault. The Linux ptrace backend cannot
+pre-set the tracee's %fs reliably for this ordering (PTRACE_SETREGS fs_base did not stick
+pre-resume here). To finish OpenBSD the backend must provide an initial TCB + %fs at entry
+(PTRACE_SETREGS fs_base or a supervisor arch_prctl(ARCH_SET_FS) before first instruction)
+with a valid OpenBSD-compatible TCB layout, and translate `__set_tcb`(0x149)->arch_prctl.
+
+This is the same class as NetBSD (deep libc init) — a substantial, per-OS faithful
+process-environment emulation, not a one-line fix. FreeBSD and Linux are fully working
+because their initial process environment is already produced/consumed compatibly.
+
+easyos still blocked on kernel #6; easyvm unverified.
