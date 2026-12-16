@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+#[cfg(feature="std")]
 pub mod arch;
 pub mod guest;
 pub mod translate;

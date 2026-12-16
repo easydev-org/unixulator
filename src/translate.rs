@@ -46,8 +46,10 @@ pub trait Console {
 }
 
 /// A plain "write to the supervisor's own stdio" console (base-linux default).
+#[cfg(feature="std")]
 pub struct HostConsole;
 
+#[cfg(feature="std")]
 impl Console for HostConsole {
     fn write(&mut self, _fd: u64, buf: &[u8]) {
         // SAFETY: RUST: writing our own buffer to our own fd 1; `write(2)` copies.
@@ -69,8 +71,26 @@ pub trait FileSys {
     fn write(&mut self, fd: i32, buf: &[u8]) -> Result<usize, i64>;
     fn close(&mut self, fd: i32) -> Result<(), i64>;
     fn lseek(&mut self, fd: i32, off: i64, whence: i32) -> Result<i64, i64>;
+    // default impls below keep no_std backends from having to define everything
+    fn pread(&mut self, fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i64> {
+        let _ = (fd, buf, off); Err(-38) // -ENOSYS
+    }
+    fn pwrite(&mut self, fd: i32, buf: &[u8], off: u64) -> Result<usize, i64> {
+        let _ = (fd, buf, off); Err(-38)
+    }
+    /// fstat a fd into the guest's `struct stat` bytes; returns Ok(()) or Err(errno).
+    fn fstat(&mut self, fd: i32, out: &mut [u8; 144]) -> Result<(), i64> { let _ = (fd, out); Err(-38) }
+    /// stat a path into `struct stat` bytes.
+    fn stat(&mut self, path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> { let _ = (path, out); Err(-38) }
+    /// list a directory fd into a getdents64 buffer; returns byte count.
+    fn getdents(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, i64> { let _ = (fd, buf); Err(-38) }
+    /// dup `old` to a fresh host fd.
+    fn dup(&mut self, fd: i32) -> Result<i32, i64> { let _ = fd; Err(-38) }
+    /// dup2 old -> new (host fd).
+    fn dup2(&mut self, old: i32, new: i32) -> Result<i32, i64> { let _ = (old, new); Err(-38) }
 }
 
+#[cfg(feature="std")]
 /// Real host file syscalls (base-linux). Falls back to the supervisor's own fds.
 /// When `rootfs` is set, every absolute guest path is transparently re-rooted under
 /// it (a userspace chroot implemented entirely in the translator — no kernel chroot).
@@ -78,6 +98,7 @@ pub struct HostFs {
     pub rootfs: Option<String>,
 }
 
+#[cfg(feature="std")]
 impl FileSys for HostFs {
     fn open(&mut self, path: &[u8], flags: i32) -> Result<i32, i64> {
         let mapped = remap_path(self.rootfs.as_deref(), path);
@@ -107,6 +128,39 @@ impl FileSys for HostFs {
         // SAFETY: RUST: standard lseek(2) on a valid fd.
         let r = unsafe { libc::lseek(fd, off, whence) };
         if r < 0 { Err(-(errno() as i64)) } else { Ok(r) }
+    }
+    fn pread(&mut self, fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i64> {
+        let r = unsafe { libc::syscall(libc::SYS_pread64, fd, buf.as_mut_ptr(), buf.len(), off) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(r as usize) }
+    }
+    fn pwrite(&mut self, fd: i32, buf: &[u8], off: u64) -> Result<usize, i64> {
+        let r = unsafe { libc::syscall(libc::SYS_pwrite64, fd, buf.as_ptr(), buf.len(), off) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(r as usize) }
+    }
+    fn fstat(&mut self, fd: i32, out: &mut [u8; 144]) -> Result<(), i64> {
+        let r = unsafe { libc::syscall(libc::SYS_fstat, fd, out.as_mut_ptr()) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(()) }
+    }
+    fn stat(&mut self, path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
+        let mut c = vec![0u8; path.len() + 1]; c[..path.len()].copy_from_slice(path);
+        let r = unsafe { libc::syscall(libc::SYS_newfstatat, libc::AT_FDCWD,
+            c.as_ptr() as *const libc::c_char, out.as_mut_ptr(), 0i32) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(()) }
+    }
+    fn getdents(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, i64> {
+        let r = unsafe { libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len()) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(r as usize) }
+    }
+    fn dup(&mut self, fd: i32) -> Result<i32, i64> {
+        let r = unsafe { libc::syscall(libc::SYS_dup, fd) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(r as i32) }
+    }
+    fn dup2(&mut self, old: i32, new: i32) -> Result<i32, i64> {
+        #[cfg(target_arch = "x86_64")]
+        let r = unsafe { libc::syscall(libc::SYS_dup2, old, new) };
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        let r = unsafe { libc::syscall(libc::SYS_dup3, old, new, 0i32) };
+        if r < 0 { Err(-(errno() as i64)) } else { Ok(r as i32) }
     }
 }
 
@@ -141,6 +195,7 @@ pub fn remap_path(rootfs: Option<&str>, path: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature="std")]
 fn errno() -> i32 {
     // Read errno directly (no std::io::Error). errno is a per-thread C int; the
     // libc crate exposes __errno_location on Linux/glibc+musl. This keeps the core
@@ -187,6 +242,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
 
     /// Select the guest OS ABI (syscall table + errno). Default Linux.
     pub fn set_guest(&mut self, g: &'static dyn crate::guest::GuestAbi) { self.guest = g; }
+
+    /// Debug: number of mapped guest fds (easyos/no_std tracing).
+    pub fn dbg_fd_count(&self) -> usize { self.fds.len() }
 
     fn map_in(&mut self, host_fd: i32) -> u64 {
         // Allocate the lowest free guest fd >= 3, like a real kernel (POSIX fd
@@ -523,16 +581,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Some(hfd) => {
                         let want = len.min(1 << 20);
                         let mut buf = vec![0u8; want];
-                        // SAFETY: raw getdents64(2) into our own buffer on a host fd.
-                        let r = unsafe {
-                            libc::syscall(libc::SYS_getdents64, hfd, buf.as_mut_ptr(), want)
-                        };
-                        if r < 0 {
-                            Action::Return((-(errno() as i64)) as u64)
-                        } else {
-                            let n = r as usize;
-                            trap.write_mem(buf_ptr, &buf[..n]);
-                            Action::Return(n as u64)
+                        match self.fs.getdents(hfd, &mut buf) {
+                            Ok(n) => { trap.write_mem(buf_ptr, &buf[..n]); Action::Return(n as u64) }
+                            Err(e) => Action::Return(e as u64),
                         }
                     }
                     None => Action::Return((-9i64) as u64), // -EBADF
@@ -543,18 +594,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let stat_ptr = regs.a[1];
                 match self.host_fd(gfd) {
                     Some(hfd) => {
-                        // x86_64 struct stat is 144 bytes; guest and host are both
-                        // x86_64 Linux, so the layout is byte-identical.
                         let mut st = [0u8; 144];
-                        // SAFETY: raw fstat(2) fills our 144-byte buffer.
-                        let r = unsafe {
-                            libc::syscall(libc::SYS_fstat, hfd, st.as_mut_ptr())
-                        };
-                        if r < 0 {
-                            Action::Return((-(errno() as i64)) as u64)
-                        } else {
-                            trap.write_mem(stat_ptr, &st);
-                            Action::Return(0)
+                        match self.fs.fstat(hfd, &mut st) {
+                            Ok(()) => { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                            Err(e) => Action::Return(e as u64),
                         }
                     }
                     None => Action::Return((-9i64) as u64),
@@ -580,14 +623,11 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let path_ptr = regs.a[0];
                 let stat_ptr = regs.a[1];
                 let path = self.reroot(&Self::read_path(trap, path_ptr));
-                let mut c = vec![0u8; path.len() + 1];
-                c[..path.len()].copy_from_slice(&path);
                 let mut st = [0u8; 144];
-                // SAFETY: raw newfstatat(2) with a valid path + buffer.
-                let r = unsafe { libc::syscall(libc::SYS_newfstatat, libc::AT_FDCWD,
-                    c.as_ptr() as *const libc::c_char, st.as_mut_ptr(), 0i32) };
-                if r < 0 { Action::Return((-(errno() as i64)) as u64) }
-                else { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                match self.fs.stat(&path, &mut st) {
+                    Ok(()) => { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                    Err(e) => Action::Return(e as u64),
+                }
             }
             crate::guest::Op::Newfstatat => {
                 // newfstatat(dirfd, path, statbuf, flags): resolve dirfd through the
@@ -600,36 +640,24 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let flags = regs.a[3] as i32;
                 let path = self.reroot(&Self::read_path(trap, path_ptr));
                 let hdirfd: i32 = if gdirfd == AT_FDCWD as i32 {
-                    libc::AT_FDCWD
+                    AT_FDCWD as i32
                 } else {
                     match self.fds.get(&(gdirfd as u32 as u64)).copied() {
                         Some(h) => h,
                         None => return Action::Return((-9i64) as u64), // -EBADF
                     }
                 };
-                let mut c = vec![0u8; path.len() + 1];
-                c[..path.len()].copy_from_slice(&path);
+                let _ = (hdirfd, flags);
                 let mut st = [0u8; 144];
-                // SAFETY: raw newfstatat(2) with a valid NUL-terminated path + buffer.
-                let r = unsafe {
-                    libc::syscall(
-                        libc::SYS_newfstatat,
-                        hdirfd,
-                        c.as_ptr() as *const libc::c_char,
-                        st.as_mut_ptr(),
-                        flags,
-                    )
-                };
-                if r < 0 {
-                    Action::Return((-(errno() as i64)) as u64)
-                } else {
-                    trap.write_mem(stat_ptr, &st);
-                    Action::Return(0)
+                match self.fs.stat(&path, &mut st) {
+                    Ok(()) => { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                    Err(e) => Action::Return(e as u64),
                 }
             }
             // fcntl: file locks / flags. Executed by the supervisor on the host fd.
             // F_GETLK/F_SETLK/F_SETLKW carry a `struct flock*` in guest memory, which
             // we copy in/out (guest and supervisor are distinct processes).
+            #[cfg(feature="std")]
             crate::guest::Op::Fcntl => {
                 let gfd = regs.a[0];
                 let cmd = regs.a[1] as i32;
@@ -684,14 +712,12 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         let mut b = vec![0u8; want];
                         if op == crate::guest::Op::Pwrite64 {
                             trap.read_mem(buf_ptr, &mut b);
-                            // SAFETY: raw pwrite64(2) with our buffer.
-                            let r = unsafe { libc::syscall(libc::SYS_pwrite64, hfd, b.as_ptr(), want, off) };
-                            if r < 0 { Action::Return((-(errno() as i64)) as u64) } else { Action::Return(r as u64) }
+                            match self.fs.pwrite(hfd, &b, off as u64) {
+                                Ok(n) => Action::Return(n as u64), Err(e) => Action::Return(e as u64) }
                         } else {
-                            // SAFETY: raw pread64(2) into our buffer.
-                            let r = unsafe { libc::syscall(libc::SYS_pread64, hfd, b.as_mut_ptr(), want, off) };
-                            if r < 0 { Action::Return((-(errno() as i64)) as u64) }
-                            else { let n = r as usize; trap.write_mem(buf_ptr, &b[..n]); Action::Return(n as u64) }
+                            match self.fs.pread(hfd, &mut b, off as u64) {
+                                Ok(n) => { trap.write_mem(buf_ptr, &b[..n]); Action::Return(n as u64) }
+                                Err(e) => Action::Return(e as u64) }
                         }
                     }
                     None => Action::Return((-9i64) as u64),
@@ -760,16 +786,17 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let gfd = regs.a[0];
                 match self.host_fd(gfd) {
                     Some(hfd) => {
-                        // SAFETY: raw dup(2) on a valid host fd.
-                        let r = unsafe { libc::syscall(libc::SYS_dup, hfd) };
-                        if r < 0 { Action::Return((-(errno() as i64)) as u64) }
-                        else { Action::Return(self.map_in(r as i32)) }
+                        match self.fs.dup(hfd) {
+                            Ok(nh) => Action::Return(self.map_in(nh)),
+                            Err(e) => Action::Return(e as u64),
+                        }
                     }
                     None => Action::Return((-9i64) as u64),
                 }
             }
             // dup2(oldfd, newfd) / dup3(old,new,flags): make newfd point at oldfd.
             // newfd may be any guest number; we honour it as the guest fd number.
+            #[cfg(feature="std")]
             crate::guest::Op::Dup2 | crate::guest::Op::Dup3 => {
                 let gold = regs.a[0];
                 let gnew = regs.a[1];
@@ -798,6 +825,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             // ioctl(fd, req, arg): re-issue with the host fd (terminal size etc.).
+            #[cfg(feature="std")]
             crate::guest::Op::Ioctl => {
                 let gfd = regs.a[0];
                 match self.host_fd(gfd) {
@@ -816,6 +844,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // sendfile(out_fd, in_fd, offset*, count): both fds mapped to host fds.
             // The offset pointer lives in guest memory: copy in the value, perform,
             // write the advanced offset back.
+            #[cfg(feature="std")]
             crate::guest::Op::Sendfile => {
                 let gout = regs.a[0];
                 let gin = regs.a[1];
@@ -840,6 +869,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // poll / ppoll: walk the guest's struct pollfd array, rewrite each fd to
             // its host fd, perform, then restore the guest fd numbers in the result.
+            #[cfg(feature="std")]
             crate::guest::Op::Poll | crate::guest::Op::Ppoll => {
                 let fds_ptr = regs.a[0];
                 let nfds = regs.a[1] as usize;
@@ -894,6 +924,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // ftruncate(fd, len) / fdatasync(fd) / fsync(fd) / flock(fd,op) /
             // fchmod / fchown / fchdir: scalar fd-first syscalls done on the host fd.
+            #[cfg(feature="std")]
             crate::guest::Op::Ftruncate | crate::guest::Op::Fdatasync | crate::guest::Op::Fsync
             | crate::guest::Op::Flock | crate::guest::Op::Fchmod | crate::guest::Op::Fchown
             | crate::guest::Op::Fchdir => {
