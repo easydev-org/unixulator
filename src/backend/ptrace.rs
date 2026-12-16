@@ -97,9 +97,18 @@ impl PtraceTrap {
                     //    so the callee only gets the ABI-correct 8 (mod 16) if entry
                     //    %rsp is 8 (mod 16). Linux hands us %rsp == 0 (mod 16).
                     // Fix: keep %rdi pointing at argc, but drop %rsp by 8.
+                    // Foreign entry convention: %rdi = argc pointer (FreeBSD/NetBSD/
+                    // DragonFly Go read argc from 0(%rdi)); %rsp = argc_ptr so guests
+                    // that read 0(%rsp) (netbsd shared _rt0_amd64) also see argc.
                     let argc_ptr = r.rsp;
                     r.rdi = argc_ptr;
-                    r.rsp = argc_ptr; // argc at (%rsp) for Go _rt0_amd64; crt uses %rdi
+                    if std::env::var_os("UX_ALIGN").is_some() {
+                        let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, main_tid, argc_ptr as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                        r.rsp = argc_ptr - 8;
+                        unsafe { libc::ptrace(libc::PTRACE_POKEDATA, main_tid, (argc_ptr-8) as *mut libc::c_void, w as *mut libc::c_void); }
+                    } else {
+                        r.rsp = argc_ptr;
+                    }
                     libc::ptrace(
                         libc::PTRACE_SETREGS,
                         main_tid,
