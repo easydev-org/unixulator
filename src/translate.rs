@@ -22,9 +22,25 @@ pub mod nr {
     pub const WRITE: u64 = 1;
     pub const CLOSE: u64 = 3;
     pub const LSEEK: u64 = 8;
-    pub const OPENAT: u64 = 257;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+    pub const OPENAT: u64 = 257;
+    pub const MMAP: u64 = 9;
+    pub const MUNMAP: u64 = 11;
+    pub const BRK: u64 = 12;
+    pub const CLOCK_GETTIME: u64 = 228;
+    pub const GETRANDOM: u64 = 318;
+}
+
+/// Syscalls we deliberately let run **unchanged** on the host kernel.
+///
+/// In the base-linux backend the guest *is* a native process, so its address space
+/// (`brk`/`mmap`/`munmap`) and clock/entropy are the same ones the kernel provides —
+/// translating them would mean hand-rolling a VM and a clock for no gain. They are
+/// listed explicitly so the intent is auditable, and so the easyos backend (where
+/// these DO differ and must be implemented) has a precise checklist.
+pub fn is_passthrough_by_design(n: u64) -> bool {
+    matches!(n, nr::BRK | nr::MMAP | nr::MUNMAP | nr::CLOCK_GETTIME | nr::GETRANDOM)
 }
 
 /// AT_FDCWD — "path relative to the current working directory".
@@ -224,6 +240,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             nr::EXIT | nr::EXIT_GROUP => Action::Exit(regs.a[0] as i32),
+            // Explicitly-passed-through: the guest's own address space / clock /
+            // entropy are the kernel's, identical to the host. See the doc on
+            // `is_passthrough_by_design`.
+            n if is_passthrough_by_design(n) => Action::Pass,
             _ => Action::Pass,
         }
     }

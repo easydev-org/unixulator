@@ -28,7 +28,9 @@ fn main() {
         usage();
     }
     let prog = argv.remove(1);
-    let args = argv;
+    // `argv` still has our own argv[0] at index 0; the guest's argv[0] is the program
+    // path (Command sets it), so pass only the arguments after it.
+    let args = if argv.is_empty() { Vec::new() } else { argv[1..].to_vec() };
 
     let mut trap = match PtraceTrap::spawn(&prog, &args) {
         Ok(t) => t,

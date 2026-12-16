@@ -48,7 +48,14 @@ Working (base-linux / ptrace backend), verified against unmodified static ELFs:
 | `lseek` (0x8) | forwarded to the mapped host fd |
 | `close` (0x3) | drops the fd map entry, closes the host fd |
 | `exit` / `exit_group` (0x3c / 0xe7) | guest terminated, exit code propagated |
+| `brk`(0xc) / `mmap`(0x9) / `munmap`(0xb) | **passthrough by design** — the guest is a native process; its address space is the kernel's |
+| `clock_gettime` (0xe4) / `getrandom` (0x13e) | **passthrough by design** — same clock/entropy as the host |
 | everything else | transparent passthrough (guest call runs unchanged on the host kernel) |
+
+`is_passthrough_by_design()` lists the memory/clock/entropy syscalls we deliberately
+do **not** translate on base-linux (the guest's own address space and kernel clock
+are already correct there). That list is the precise checklist of what the easyos
+backend *must* implement instead, since on easyos those are not the host's.
 
 File descriptors are translated, not passed through: the linuxulator keeps its own
 guest-fd → host-fd map and hands guests small fd numbers. This is the seam the

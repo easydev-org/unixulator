@@ -35,6 +35,7 @@ check() {
 
 check hello "$HERE/hello.c"
 check fio "$HERE/fio.c"
+check memtime "$HERE/memtime.c"
 
 # The fio guest wrote /tmp/lu_foobar.txt through the translated path; confirm it
 # landed with the right bytes (proves open-at/write went through the supervisor).
