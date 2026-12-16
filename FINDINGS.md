@@ -538,3 +538,32 @@ DragonFly/illumos: only Go targets run; their real userland needs those OS rootf
 (not fetched) — self_relocate_pie is in place for their static-PIE once available.
 
 easyos: kernel #6 still OPEN. easyvm: unverified.
+
+## FIVE non-solaris distros now run on base-linux (2026-12)
+
+Running real distribution binaries (not just Go) on the base-linux ptrace backend:
+
+| distro | real binary | test |
+|---|---|---|
+| Linux/Alpine | busybox sh, apk-style tar | DISTRO_LINUX_PASS 10/10 |
+| FreeBSD | static libc + dynamic /bin/sh (real ld.so) | FB-LIBC-OK, DISTRO_FREEBSD_DYNAMIC_PASS |
+| OpenBSD | /bin/cat + ksh (static-PIE, self-relocating) | DISTRO_OPENBSD_PASS 5/5 |
+| NetBSD | /rescue multicall (echo/cat/expr/sh) | DISTRO_NETBSD_PASS 5/5 |
+| DragonFly | static bash (dports) | DISTRO_DRAGONFLY_PASS 6/6 |
+
+Key enablers this round:
+- DragonFly BSD `syscall(nr,...)` INDIRECT gate (syscall 198 = __syscall): re-dispatch
+  a[0] as the real nr with args shifted (a1..a5 -> a0..a4). Without it bash's malloc got
+  -ENOSYS and crashed. -> Op::IndirectSyscall.
+- NetBSD: the synthetic struct ps_strings must live far enough below argc_ptr
+  (argc_ptr-0x4000) — NetBSD crt's stack frame grows >0x100 below entry and clobbered it
+  (ps_argvstr became 0xffffffffffffffc0). -> main ran.
+- OpenBSD: correct OpenBSD syscall numbers + struct stat (mode@0) + AT_BASE=PIE base +
+  getlogin(0x31) TLS-mmap stub.
+
+Remaining: illumos real userland needs DYNAMIC linking (SmartOS bash is Solaris ELF with
+NEEDED libc.so.1/libumem/libintl/...); no static illumos binary exists, and its ZFS images
+can't be mounted here. self_relocate_pie is ready for static illumos PIE once a binary is
+obtainable. DragonFly/illumos Go targets run via the loader already.
+
+easyos: kernel #6 still OPEN (openat/read blocked). easyvm: unverified.
