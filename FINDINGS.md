@@ -734,3 +734,23 @@ that needs the exact libc entry contract. Until then, illumos binaries load+relo
 their whole closure and run ~43–64 syscalls of libc code, but cannot initialize stdio/malloc.
 
 5 distros still fully pass; easyos real-musl + FreeBSD-ABI pass; easyvm needs easyemu_vmm source.
+
+## illumos malloc bootstrap: exact mechanism decoded (2026-12)
+
+illumos libc's malloc@0x9fe20 returns NULL (errno ENOMEM 0x30) iff the flag at
+*(GOT 0x18d2d0)=*(base+0x19cdd8) is 0. That flag is set to 1 ONLY by libc function at
+0x1160f0 (which also does `%fs:0` ulwp setup first). That function has NO direct callers —
+it is reached via the libc<->rtld CI capability handshake; libc's RTLDINFO (vaddr 0x1984e0)
+is a {u64 tag, u64 val} descriptor of small VERSION numbers (1->0x6, 2->0, 7->0, 8->0), NOT
+function pointers, so the rtld cannot invoke it from RTLDINFO alone. libc's `_init`/`.init_array`
+are empty, so libc never self-initializes; on real illumos the malloc-ready + stdio bootstrap
+is established by libc calling `_ld_libc` and the rtld invoking libc's registered init callback
+(the CI_* interface) with argc/argv/auxv present on the stack.
+
+Poking the flag directly is insufficient (0x1160f0 does more: TLS/ulwp + arena base). So the
+last illumos wall is faithfully invoking libc's runtime-init callback (0x1160f0) with a valid
+%fs ulwp_t and the initial stack — the exact `_ld_libc`/CI contract. Everything before it
+(library load, relocations incl RELATIVE/GLOB_DAT/JUMP_SLOT/DTPMOD/COPY, cross-object symbols
+via DT_HASH, stdio `_iob` COPY, MAP_ALIGN arenas, brk) is now implemented and working.
+
+5 distros fully pass; easyos real-musl + FreeBSD-ABI pass; easyvm needs easyemu_vmm source.
