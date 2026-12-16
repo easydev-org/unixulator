@@ -79,6 +79,13 @@ have their stable ABI at the syscall boundary (the "B" class; Windows/macOS do n
 | `redox` | placeholder | numbers not transcribed; ~no binary ecosystem |
 | `haiku` | placeholder | BeOS kits live above the syscall boundary |
 
+Runtime proof: `tests/multi-os.sh` boots a freestanding binary for each guest and
+translates its `write`/`exit` (Linux write=1/exit=60; 4.4BSD+SVR4 write=4/exit=1):
+**MULTI_OS_PASS 7/7** across linux, freebsd, netbsd, openbsd, dragonfly, solaris,
+illumos. `tests/go-apps.sh` runs real Go apps: **GO_APPS_PASS 4/4**. See FINDINGS.md
+for why foreign-OS *Go* binaries need a matching host / easyos self-loader (a
+runtime-startup ABI issue, not a syscall one).
+
 `--list-guests` prints this live (with each guest's `verified` flag). Windows/macOS are
 **not** guests here: their stable ABI is Win32 / libSystem+Mach, so they need
 API-level reimplementation (Wine/Darling style), not syscall translation.
