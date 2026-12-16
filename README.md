@@ -1,0 +1,82 @@
+# easy-os-linuxulator
+
+Run **unmodified Linux ELF binaries** on easyos by trapping and translating their
+syscalls — the FreeBSD `linuxulator` idea, but as a user-space supervisor over the
+easyos runtime, with two interchangeable backends.
+
+```
+guest Linux ELF ──(exec)──▶ trapped at every syscall
+                              │
+                    ┌─────────▼──────────┐
+                    │  translate (core)  │  linux_sysent[]-style table:
+                    │  nr → handler      │  args read from guest mem,
+                    │  errno/ABI fixups  │  effect performed, ret written back
+                    └─────────┬──────────┘
+                              │
+              ┌───────────────┴────────────────┐
+   base-linux backend                  easyos backend (future)
+   ptrace: PTRACE_SYSCALL              fault supervisor:
+   over a native Linux guest           SET_SUPERVISOR / FAULT_INFO / TASK_RESUME
+```
+
+The translation table is written **once** and reused by both backends. Only the
+*trap mechanism* differs per environment.
+
+## Why two backends
+
+- **base-linux** (`backend::ptrace`): on a Linux dev/CI host, the guest is a native
+  process; a `PTRACE_SYSCALL` supervisor stops it at every syscall, reads its
+  registers/memory, and translates. This is where the layer is developed first.
+- **easyos** (planned, `backend::easyos`): on the easyos microkernel the layer is the
+  guest task's fault supervisor; a trapped `int 0x80` arrives as a fault
+  (`FAULT_INFO`) the supervisor inspects, then `TASK_RESUME`s after translating.
+  Same core, different trap.
+
+Note: the easyos microkernel implements `SET_SUPERVISOR`/`FAULT_INFO`/`TASK_RESUME`;
+the base-linux easyrt backend currently stubs them, which is exactly why the
+base-linux path uses **ptrace** directly instead of those calls.
+
+## Status
+
+Working (base-linux / ptrace backend), verified against unmodified static ELFs:
+
+| guest syscall | translation |
+|---|---|
+| `write` (0x1) | args read from guest memory; written via the supervisor's console; guest's call suppressed and return value faked to `len` |
+| `exit` / `exit_group` (0x3c / 0xe7) | guest terminated, exit code propagated |
+| everything else | transparent passthrough (guest call runs unchanged on the host kernel) |
+
+Example (unmodified `hello`):
+
+```
+$ gcc -static -o hello hello.c        # ordinary Linux static ELF
+$ linuxulator ./hello
+hello from unmodified ELF
+$ echo $?
+0
+```
+
+## Build & run
+
+```
+cargo build --release
+./target/release/linuxulator <guest-elf> [args...]
+```
+
+Requires ptrace permission (`/proc/sys/kernel/yama/ptrace_scope` ≤ 1, or CAP_SYS_PTRACE).
+
+## Layout
+
+- `src/trap.rs` — the `Trap` trait (backend seam) + `Regs`/`Action`.
+- `src/translate.rs` — the syscall table (`translate`) + `Console` sink. Backend-agnostic.
+- `src/backend/ptrace.rs` — base-linux ptrace backend implementing `Trap`.
+- `src/main.rs` — wiring: spawn guest under ptrace, drive the translation loop.
+
+## Roadmap
+
+- More syscalls: `read`, `openat`/`close`, `brk`/`mmap`/`munmap`, `clock_gettime`,
+  `getrandom`, `rt_sigaction`, `futex`, `poll`/`epoll`.
+- ABI fixups where Linux struct layouts differ from easyos (errno table, `stat`,
+  `iovec`, `sockaddr`).
+- `backend::easyos`: the same `translate` core driven by the microkernel's fault
+  supervisor, so one source runs under both base-linux and kvm+easyos.

@@ -1,0 +1,17 @@
+[package]
+name = "easy-os-linuxulator"
+version = "0.1.0"
+edition = "2021"
+description = "easyos binary-compat layer: run unmodified Linux ELF binaries by trapping and translating their syscalls (FreeBSD-linuxulator style), dual-backend."
+license = "Apache-2.0"
+repository = "https://github.com/easydev-org/easy-os-linuxulator"
+
+[[bin]]
+name = "linuxulator"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 2

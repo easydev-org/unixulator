@@ -1,0 +1,70 @@
+//! Backend-agnostic syscall-trap abstraction.
+//!
+//! The linuxulator has two ways to intercept a guest program's syscalls, but they
+//! expose the same thing to the translation core:
+//!
+//! * **base-linux** (`backend::ptrace`): the guest is a native Linux process; a
+//!   `PTRACE_SYSCALL` supervisor stops it at every syscall entry/exit, reads/writes
+//!   its registers and memory, and either lets the syscall run or suppresses it.
+//! * **easyos** (`backend::easyos`, future): the guest is an easyos task; the layer
+//!   is its fault supervisor (`SET_SUPERVISOR` + `FAULT_INFO` + `TASK_RESUME`), and
+//!   a trapped `int 0x80` is delivered as a fault the supervisor inspects.
+//!
+//! Everything above this trait — the syscall table, ABI translation, errno mapping —
+//! is written once and reused by both backends.
+
+#[allow(dead_code)] // `ret` is populated by future exit-side handlers.
+/// The guest register subset a syscall trap needs (x86_64 Linux ABI).
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Regs {
+    /// Syscall number (rax at entry; the kernel's `orig_rax` slot).
+    pub nr: u64,
+    /// Args a0..a5 = rdi, rsi, rdx, r10, r8, r9.
+    pub a: [u64; 6],
+    /// Return value register (rax).
+    pub ret: u64,
+}
+
+/// What the supervisor decides to do at a syscall boundary.
+#[derive(Clone, Copy, Debug)]
+pub enum Action {
+    /// Let the guest's syscall execute unchanged (transparent passthrough).
+    Pass,
+    /// Suppress the guest's syscall and make it return `ret` instead (the
+    /// supervisor already performed the translated effect).
+    Return(u64),
+    /// Terminate the guest: the program called a translated exit.
+    Exit(i32),
+}
+
+/// A backend that can trap a guest's syscalls and run its loop.
+pub trait Trap {
+    /// Run until the guest exits; return its exit code. The backend calls `on_entry`
+    /// and `on_exit` for every syscall and honours the returned [`Action`].
+    fn run<F>(&mut self, on_entry: &mut F) -> i32
+    where
+        F: FnMut(&mut Self, &mut Regs) -> Action;
+
+    /// Read `buf.len()` bytes of guest memory at `addr` (for translating pointer args
+    /// like `write(fd, buf, len)`). Returns the number of bytes actually read.
+    fn read_mem(&mut self, addr: u64, buf: &mut [u8]) -> usize;
+
+    /// Write `buf` into guest memory at `addr`.
+    #[allow(dead_code)] // used once handlers that mutate guest memory land (stat, timespec).
+    fn write_mem(&mut self, addr: u64, buf: &[u8]) -> usize;
+}
+
+/// The translation loop shared by every backend.
+///
+/// The backend traps a syscall *entry*, hands us [`Regs`], and applies our
+/// [`Action`]; it then traps the matching *exit* (skipped when we suppressed the
+/// call). This function is the single place that decides `Pass` vs `Return` vs
+/// `Exit`, so both backends behave identically.
+#[allow(dead_code)] // backend convenience; main calls trap.run() directly.
+pub fn drive<T, F>(trap: &mut T, mut on_entry: F) -> i32
+where
+    T: Trap,
+    F: FnMut(&mut T, &mut Regs) -> Action,
+{
+    trap.run(&mut on_entry)
+}
