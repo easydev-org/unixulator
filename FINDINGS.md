@@ -373,3 +373,31 @@ easy-os-kernel#6):
 So running a distribution on easyos needs a correct resume-handshake fix by the kernel
 owner. The unixulator side is ready: the backend + translate core compile no_std and
 will run the open→read→write case unchanged once #6's handshake lands.
+
+## BSD distros on base-linux: the FreeBSD libc-environment barrier (2026-12)
+
+Trying to run real FreeBSD binaries (both the dynamic /bin/sh via the real ld.so and
+the STATIC /rescue tools) surfaces the same wall: **FreeBSD's own libc startup reads a
+FreeBSD-kernel environment that unixulator does not emulate.**
+
+- Dynamic path (tools/gdyn.c maps /bin/sh + real ld.so + R_X86_64_RELATIVE relocs,
+  jumps into ld.so): ld.so reaches its TLS/atfork init but executes
+  `idiv %esi` with `%esi == 0` (SIGFPE, rip ld.so+0x13ee7). `%esi` is a value ld.so
+  computed from the auxiliary vector / sysctl (ncpu/pagesize/stack-guard), which is 0
+  because the loader's auxv isn't the full FreeBSD set. Fixing AT_PHNUM/AT_PHENT (was
+  AT_PHNUM=0) was necessary but not sufficient.
+- Static path (FreeBSD /rescue, no ld.so, no PT_INTERP): runs into libc early init
+  doing `mov (%rsi),%rdx` with `%rsi == 0xbfebfbff` — the **CPUID feature bits** used
+  as a pointer, i.e. FreeBSD libc's `__cpu_features`/`init_cpu_features` reads CPU
+  capability data from an environment (auxv AT_HWCAP / a sysctl page) that is absent,
+  so it dereferences garbage. (Also needs libthr's getrlimit, which we map.)
+
+Root cause for BOTH: FreeBSD libc/ld.so assume a FreeBSD kernel's process environment —
+the full auxv set (AT_HWCAP etc.), a `sysctl`/`kern.*`/`hw.*` page, and CPU-feature
+detection. Providing these is a real subsystem: a FreeBSD-environment shim (auxv +
+sysctl table + cpu_features) that unixulator's FreeBSD guest provides before exec'ing
+real FreeBSD binaries. This is bounded but substantial; it is the prerequisite for any
+real FreeBSD distribution binary on base-linux (and, later, easyos).
+
+NetBSD/OpenBSD/DragonFly/illumos will each need the analogous per-OS environment shim
+(their libc/ld.so read their own sysctl/auxv conventions).

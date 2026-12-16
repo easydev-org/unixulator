@@ -48,7 +48,7 @@ typedef struct { u64 r_offset, r_info; i64 r_addend; } Rela;
 
 // Readelf of a lazily-opened file, spanning head+phdrs (we pread on demand).
 static long gfd;
-static u64 map_elf(const char*path, u64 bias, u64*entry, u64*base_out){
+static u64 map_elf(const char*path, u64 bias, u64*entry, u64*base_out, u64*phnum_out, u64*phent_out){
     gfd = sc(G_OPEN,(long)path,0,0,0,0,0);
     if(gfd<0){ put2("gdyn: open fail: "); put2(path); put2("\n"); return 0; }
     Ehdr eh; if(sc(G_PREAD,gfd,(long)&eh,sizeof eh,0,0,0)!=(i64)sizeof eh) die("gdyn: eh\n");
@@ -74,6 +74,8 @@ static u64 map_elf(const char*path, u64 bias, u64*entry, u64*base_out){
         } }
     }
     *entry=bias+eh.e_entry;
+    if(phnum_out)*phnum_out=eh.e_phnum;
+    if(phent_out)*phent_out=eh.e_phentsize;
     return eh.e_phoff+bias;
 }
 
@@ -94,15 +96,15 @@ int main_proto(long argc, char**argv){
     const char* ldso = argc>=4 ? argv[3] : "/libexec/ld-elf.so.1";
     set_root(root);
     // main PIE at a modest bias.
-    u64 pbias=0x10000000ull; u64 pentry,pbase;
+    u64 pbias=0x10000000ull; u64 pentry,pbase,p_phnum=0,p_phent=56;
     put2("gdyn: mapping prog...\n");
-    map_elf(prog, pbias, &pentry, &pbase);
+    map_elf(prog, pbias, &pentry, &pbase, &p_phnum, &p_phent);
     put2("gdyn: prog mapped\n");
     // ld.so (DYN) at its own bias.
     char ldpath[260]; join(ldpath, ldso);
-    u64 lbias=0x40000000ull; u64 lentry,lbase;
+    u64 lbias=0x40000000ull; u64 lentry,lbase,ld_pn=0,ld_pe=0;
     put2("gdyn: mapping ldso...\n");
-    map_elf(ldpath, lbias, &lentry, &lbase);
+    map_elf(ldpath, lbias, &lentry, &lbase, &ld_pn, &ld_pe);
     put2("gdyn: ldso mapped\n");
     put2("gdyn: mapped prog+ldso, jumping to ld.so\n");
     // Minimal stack: argv = [prog, args...], auxv with FreeBSD AT_* incl AT_PHDR (prog).
@@ -114,7 +116,7 @@ int main_proto(long argc, char**argv){
     u64 p=cur&~15ull;
     // FreeBSD auxv: AT_PHDR=3 AT_PHENT=4 AT_PHNUM=5 AT_PAGESZ=6 AT_BASE=7 AT_ENTRY=9 AT_HWCAP=25
     // AT_PHDR must point at the PROGRAM's phdr (we stored it in pbase), AT_BASE = ld.so base.
-    u64 A[][2]={{3,pbase},{4,56},{5,0},{6,4096},{7,lbias},{9,pentry},{25,0},{0,0}};
+    u64 A[][2]={{3,pbase},{4,p_phent},{5,p_phnum},{6,4096},{7,lbias},{9,pentry},{25,0},{0,0}};
     int naux=sizeof(A)/sizeof(A[0]);
     u64 tot=naux*2 + (1+na)+1+1+1; // auxv + argc+argv + null + envnull + argc
     u64*q=(u64*)(p - tot*8); u64*w=q;
