@@ -620,3 +620,21 @@ This is the full dynamic-linker symbol+TLS-arena work — the same magnitude the
 rtld effort was. DISTRO_ILLUMOS_PENDING.
 
 State: 5 distros fully pass; illumos ksh loads+relocates its libraries and enters libc init.
+
+## illumos precise final blocker: %fs=0 -> libc `mov %fs:0,%rax` NULL-deref (2026-12)
+
+With mmapobj+relocs the rtld loads libs, processes libc's RTLDINFO (TLS gate cleared), and
+runs libc's early init. The exact fault: libc executes `64 48 8b 04 25 00 00 00 00`
+(mov %fs:0x0,%rax — reads the TCB self-pointer) with %fs=0, so it dereferences address 0
+(SEGV, si_addr=0). illumos's ld.so/libc are supposed to establish %fs via lwp_private(166),
+but in our environment that never happens before this access.
+
+Setting %fs ourselves works only with the EXACT illumos amd64 TCB layout (tcb_self@0 plus
+the canary and other fields libc reads); a zeroed TCB or self-only TCB leads to a bad
+indirect call (SIGILL jumping to 0). So the remaining requirement is to construct a faithful
+illumos TCB (matching libc's `struct _tcb`) at exec and install it in %fs — the kernel-
+equivalent initial TCB that real illumos's bootpath provides. That is the last piece for
+illumos ksh to produce output on base-linux. DISTRO_ILLUMOS_PENDING.
+
+State: 5 distros full pass; illumos loads+relocates libs and enters libc init (faults on
+%fs:0 because no TCB is installed).
