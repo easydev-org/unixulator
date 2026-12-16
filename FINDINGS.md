@@ -514,3 +514,27 @@ process-environment emulation, not a one-line fix. FreeBSD and Linux are fully w
 because their initial process environment is already produced/consumed compatibly.
 
 easyos still blocked on kernel #6; easyvm unverified.
+
+## OpenBSD works; NetBSD deep-crt wall (2026-12)
+
+OpenBSD is now fully working on base-linux: real /bin/cat and ksh run (DISTRO_OPENBSD_PASS
+5/5 — cat file, echo, $((arith)), for-loop, ${#str}). Root causes fixed:
+- OpenBSD-numbered syscall table (old one used FreeBSD numbers: fstat 53 not 551, openat
+  321 not 574, fstatat 42 not 571) + full getpid/uid/mprotect/getcwd/issetugid/__set_tcb.
+- struct stat OpenBSD layout (mode at offset 0, 128 bytes).
+- entry %rsp=argc_ptr, self-relocate off (crt self-relocates), auxv AT_BASE = PIE base.
+- getlogin(0x31) is ALSO the libc stub that mmaps the TLS block (fd=-1) — detect and mmap.
+
+NetBSD still crashes (rc=139) in deep crt init: the static /rescue binary (ET_EXEC, no
+dynamic relocs) walks into `mov (%rsi),%rbx` with rsi=-64 (0xffffffffffffffc0) — a bad
+pointer from a userspace crt local (rbp-relative), not a syscall return (all syscalls
+return sane values). `.ctors` are skipped correctly (rbx>=end). The remaining fault is in
+NetBSD's `__libc_start1`-equivalent computing a pointer (likely __ps_strings/envp
+related) that drifts to -64. Syscall table extended (getpid/uid/mprotect/getcwd/
+issetugid) but a deeper NetBSD-crt-specific init detail remains — same class as OpenBSD's
+was, needs binary-specific reverse-engineering.
+
+DragonFly/illumos: only Go targets run; their real userland needs those OS rootfs images
+(not fetched) — self_relocate_pie is in place for their static-PIE once available.
+
+easyos: kernel #6 still OPEN. easyvm: unverified.
