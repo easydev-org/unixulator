@@ -712,3 +712,25 @@ illumos 64-bit ksh's rtld loads libumem + libc + libshell and clears the TLS/no-
 Remaining fault: a NULL deref inside libshell's init (mov (%rax),rcx with rax=0) — a
 cross-object dynamic symbol (libshell->ksh/libc) that full ld.so resolution must provide.
 That is the last mile: a complete cross-object symbol binder + init-array invocation.
+
+## illumos final wall: libc runtime bootstrap (no _init; _iob/stdio zero) (2026-12)
+
+With cross-object symbols + COPY + brk/lwp in place, illumos ksh/sort run deep libc code
+but fault in fflush/malloc because libc's RUNTIME is not initialized:
+- libc.so.1 (and libast.so.1) have EMPTY `_init` stubs and no `.init_array`; on illumos the
+  libc runtime (stdio `_iob`, malloc arena, environ) is set up by the `_ld_libc` CI capability
+  handshake (CI_TLS_STATMOD/CI_ATEXIT/CI_LCMESSAGES via DT_RTLDINFO) and libc's own bootstrap,
+  not a normal ELF constructor.
+- I implemented supervisor-side re-application of the main executable's COPY/GLOB_DAT relocs
+  against the cross-object symbol table (illumos ld.so binds the main object's COPY before the
+  definer library is mapped). This correctly copies (verified got_any=true, __iob resolves),
+  but the SOURCE (libc's `_iob` in .data) is all ZERO at runtime because libc never ran its
+  stdio/malloc bootstrap → sort's `__iob` COPY is zeros → fflush walks a NULL FILE list.
+
+So the remaining task for illumos is the **rtld↔libc bootstrap handshake**: the illumos ld.so
+must invoke libc's initialization (the `_ld_libc` CI interface / libc's `_libc_init`) with the
+proper argc/argv/auxv before user code runs. That is a specific, bounded ABI mechanism but one
+that needs the exact libc entry contract. Until then, illumos binaries load+relocate+resolve
+their whole closure and run ~43–64 syscalls of libc code, but cannot initialize stdio/malloc.
+
+5 distros still fully pass; easyos real-musl + FreeBSD-ABI pass; easyvm needs easyemu_vmm source.
