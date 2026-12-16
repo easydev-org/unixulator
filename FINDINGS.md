@@ -439,3 +439,30 @@ Improvements landed this pass (kept, tested):
 Honest bottom line: the objective (6 distros on easyos, then easyvm) is NOT met. Two
 blocking dependencies remain: (a) kernel easy-os-kernel#6 for easyos syscall returns;
 (b) a per-OS BSD/illumos process-environment shim for real distribution binaries.
+
+## FreeBSD static libc RUNS; dynamic ld.so precise wall (2026-12)
+
+Breakthrough this pass: a real FreeBSD binary (linked against FreeBSD's OWN crt1.o +
+libc.a from base.txz) now runs on base-linux and prints, with a clean exit:
+  DISTRO_FREEBSD_STATIC_PASS: FB-LIBC-OK (rc=0)
+The fix was the process-environment shim: FreeBSD numbers argv/auxv differently from
+Linux — notably FreeBSD AT_CANARY=16 collides with Linux AT_HWCAP=16 (FreeBSD libc
+read Linux's HWCAP as the SSP canary → stack corruption), and FreeBSD AT_HWCAP=25. The
+backend now rewrites the initial-stack auxv to FreeBSD numbering at entry, and sysctl
+KERN_ARND returns real random bytes (arc4random). Also: per-guest entry convention —
+NetBSD crt uses %rbx as the stack pointer (rsi=rbx), Go reads argc at 0(%rsp), C crt
+needs %rsp==8 mod 16. Foreign exit now uses Action::Exit (clean rc) instead of
+re-issuing exit_group.
+
+Dynamic FreeBSD /bin/sh (real ld.so via tools/gdyn.c) still SIGFPEs: ld.so+0x13ee7
+`idiv %esi` with esi=0. Precise cause: at 0x13df0 ld.so reads a cache at 0x20bb0 (.bss,
+0); if 0 it reads a pointer at 0x202c0 (.bss, 0) and caches *(0x202c0) into esi. That
+pointer is filled by rtld's own bootstrap (pagesizes/sysctl) which hasn't run under a
+Linux-built stack, so esi=0 → divide-by-zero. i.e. **ld.so needs a working FreeBSD
+rtld bootstrap environment to bootstrap itself** — a deep, self-referential init that
+needs the full FreeBSD rtld env (AT_PHDR/AT_BASE handshake, pagesizes table, sysctl),
+beyond the static-crt auxv shim that already works.
+
+So: FreeBSD *static* distribution binaries run (FB-LIBC-OK). NetBSD/OpenBSD/DragonFly/
+illumos and all dynamic ld.so distro binaries remain blocked on per-OS rtld
+bootstrap-environment emulation. easyos still blocked on kernel #6.
