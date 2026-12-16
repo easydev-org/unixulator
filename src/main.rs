@@ -37,6 +37,7 @@ fn main() {
     let mut translate_mode = false;
     let mut guest_name: Option<String> = None;
     let mut rootfs: Option<String> = None;
+    let mut fd_passthrough = false;
     // `--version` / `--help` / `--list-guests` work with no guest.
     if let Some(a) = argv.get(1) {
         match a.as_str() {
@@ -65,6 +66,7 @@ fn main() {
                 rootfs = Some(argv[2].clone());
                 argv.remove(2);
             }
+            "--fd-passthrough" => { fd_passthrough = true; }
             _ => { eprintln!("unknown flag: {}", argv[1]); usage(); }
         }
         argv.remove(1);
@@ -107,6 +109,7 @@ fn main() {
     };
     lu.set_guest(guest_abi);
     lu.rootfs = rootfs.clone();
+    lu.fd_passthrough = fd_passthrough;
 
     let code = trap.run(&mut |t, regs| lu.translate(t, regs));
     std::process::exit(code);

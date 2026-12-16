@@ -27,6 +27,8 @@ pub struct Regs {
     pub arg4_alt: u64,
     /// Return value register (rax).
     pub ret: u64,
+    /// Guest stack pointer (for scratch path writes when re-rooting in passthrough).
+    pub sp: u64,
 }
 
 /// What the supervisor decides to do at a syscall boundary.

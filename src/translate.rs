@@ -161,17 +161,21 @@ pub struct Linuxulator<C: Console, F: FileSys> {
     guest: &'static dyn crate::guest::GuestAbi,
     /// Optional userspace rootfs prefix (absolute guest paths are re-rooted here).
     pub rootfs: Option<String>,
+    /// When true the host kernel owns all fds (base-linux): open/dup/pipe/fork all
+    /// Pass through so the tracee's fd table stays consistent across fork/exec. Only
+    /// absolute-path re-rooting is done here. Needed to run distro shells (`sh -c 'a|b'`).
+    pub fd_passthrough: bool,
 }
 
 impl<C: Console, F: FileSys> Linuxulator<C, F> {
     pub fn new(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: BTreeMap::new(), native: false, guest: &crate::guest::linux::Linux, rootfs: None }
+        Linuxulator { console, fs, fds: BTreeMap::new(), native: false, guest: &crate::guest::linux::Linux, rootfs: None, fd_passthrough: false }
     }
 
     /// Base-linux mode: the guest runs natively; only `exit` is intercepted. Use this
     /// when the guest is a real Linux process (ptrace backend on a Linux host).
     pub fn new_native(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: BTreeMap::new(), native: true, guest: &crate::guest::linux::Linux, rootfs: None }
+        Linuxulator { console, fs, fds: BTreeMap::new(), native: true, guest: &crate::guest::linux::Linux, rootfs: None, fd_passthrough: false }
     }
 
     /// Resolve a guest fd to a host fd. The standard fds 0/1/2 pass straight
@@ -235,10 +239,39 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         //    there is NO Linux kernel underneath and every syscall must be served by
         //    the supervisor (open/read/mmap/dup/... all synthesised).
         if self.native {
-            // Native: the guest is a real Linux process. Everything — including its
-            // exit_group — runs on the host kernel unchanged, so run() returns the
-            // guest's real exit status without us intervening.
             let _ = regs;
+            return Action::Pass;
+        }
+        // fd-passthrough (base-linux translate): the kernel owns every fd so fork/
+        // exec/pipe stay consistent. We only re-root absolute paths for open/openat
+        // (writing the re-rooted path into guest stack scratch and rewriting the arg).
+        if self.fd_passthrough {
+            let op = self.guest.op(regs.nr);
+            let reroot_arg = |trap: &mut T, regs: &mut Regs, argi: usize| {
+                let ptr = regs.a[argi];
+                let p = Self::read_path(trap, ptr);
+                if p.first() == Some(&b'/') {
+                    let m = self.reroot(&p);
+                    // scratch below guest sp (guest stack has room), page-safe margin
+                    let scratch = regs.sp.wrapping_sub(0x800) & !0xf;
+                    let mut z = m.clone(); z.push(0);
+                    if trap.write_mem(scratch, &z) == z.len() {
+                        regs.a[argi] = scratch;
+                    }
+                }
+            };
+            use crate::guest::Op;
+            let (changed, argi) = match op {
+                Some(Op::Open) => (true, 0),
+                Some(Op::OpenAt) => (true, 1),
+                Some(Op::Stat) => (true, 0),        // stat(path,buf)/lstat(path,buf)
+                Some(Op::Newfstatat) => (true, 1),  // newfstatat(dirfd,path,buf,flags)
+                _ => (false, 0),
+            };
+            if changed {
+                reroot_arg(trap, regs, argi);
+                return Action::Rewrite(regs.a);
+            }
             return Action::Pass;
         }
         // Map the guest's syscall number to a semantic Op via its ABI table; unknown
