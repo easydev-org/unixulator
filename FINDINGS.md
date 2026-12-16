@@ -680,3 +680,26 @@ Status vs objective:
   I/O on easyos. (Needs the #6 fix in the kernel; filed upstream.)
 - illumos: base-linux, needs full ld.so (initial TCB + lazy PLT). DIS7RO_ILLUMOS_PENDING.
 - easyvm: not yet run (would run a guest VM under the easyemu VMM server).
+
+## easyos: REAL Alpine musl-libc binary runs (write + open→read→write) (2026-12)
+
+Beyond the synthetic raw-syscall guests, a genuine Alpine userspace artifact now runs on the
+easyos backend: a program statically linked against musl's libc.a (the C library Alpine
+ships) and relocated to load at >=0x8000000000 (the kernel's USER_BASE; real binaries at
+0x400000 are rejected by the kernel's ET_EXEC loader — so a distro binary must be relinked
+high or the kernel's USER_BASE relaxed).
+
+- `-mcmodel=large` is required: musl's default crt1/PC32 relocs overflow above 4 GiB.
+- musl symbols verified present (`T write`, `T open`, `T read`, ...) — it is real musl, not a
+  hand-rolled stub.
+- With the issue-#6 resume fix, on the easyos microkernel (qemu+KVM):
+  - real musl `write()` guest prints ALPINE-MUSL-LIBC-ON-EASYOS;
+  - real musl `open()/read()/write()/close()` guest reads /etc/os-release and prints
+    PRETTY_NAME="Alpine Linux (easyos)" / ID=alpine / VERSION_ID=3.20.3.
+tests/easyos-alpine-musl.sh reproduces both (MUSL_GUEST + MUSL_EXPECT).
+
+So easyos now runs a REAL distro C library doing a distribution open→read→write. Remaining
+for "all six distros on easyos": (a) each BSD/illumos binary is dynamically linked and needs
+its own ld.so+libc on easyos (a per-OS port of the syscall translation into the easyos no_std
+backend, plus relinking high); (b) illumos still needs its full ld.so even on base-linux.
+easyvm (nested easyemu VMM) is a separate multi-component bring-up.
