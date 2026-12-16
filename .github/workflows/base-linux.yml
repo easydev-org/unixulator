@@ -1,0 +1,77 @@
+name: base-linux
+
+# base-linux correctness net for the linuxulator: run unmodified Linux binaries
+# NATIVELY under the ptrace supervisor — no KVM, no QEMU, no VM. Runs on any
+# ubuntu-latest runner.
+#
+# Suites (all compare "direct vs under the linuxulator", byte-identical stdout +
+# exit code):
+#   tests/run.sh      driver: hello / fio / memtime + busybox + heavy + dynamic
+#   tests/busybox.sh  22 applets of a REAL static busybox
+#   tests/heavy.sh    C static sqlite, Go (CGO=0) programs, Go modernc sqlite
+#   tests/dynamic.sh  python3 / bash / perl / git / coreutils (dynamic-linked)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  base-linux:
+    name: base-linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runs_on: ubuntu-latest
+          - arch: aarch64
+            runs_on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain + test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc libsqlite3-dev python3 busybox git perl coreutils
+          rustup toolchain install stable --profile minimal
+          rustc --version; cargo --version; go version || true
+
+      - name: Install Go (for the heavy Go binaries)
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Build linuxulator
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release
+          ./target/release/linuxulator --help 2>&1 | head -1 || true
+
+      - name: Build heavy static guests (C sqlite, Go programs)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash tests/build-heavy.sh
+
+      - name: Run the base-linux regression
+        run: |
+          set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          # A static busybox is required by tests/busybox.sh; the deb `busybox`
+          # is static on Ubuntu. Fall back to /bin/busybox which it installs.
+          export BUSYBOX="$(command -v busybox || echo /bin/busybox)"
+          file "$BUSYBOX" || true
+          bash tests/run.sh 2>&1 | tee "${{ github.workspace }}/base-linux.log"
+
+      - name: Upload log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: base-linux-log-${{ matrix.arch }}
+          path: base-linux.log
+          if-no-files-found: ignore

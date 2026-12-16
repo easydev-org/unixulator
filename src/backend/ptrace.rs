@@ -162,6 +162,7 @@ impl Trap for PtraceTrap {
                     // syscall-stop: handled below.
                 } else {
                     // A real signal (not a syscall stop): forward it.
+                    if std::env::var_os("LU_SIGTRACE").is_some() { eprintln!("[pt] tid={} deliver signal={}", tid, sig); }
                     resume_sig = sig;
                     handle_syscall = false;
                 }
