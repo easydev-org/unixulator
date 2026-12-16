@@ -254,7 +254,7 @@ impl Trap for PtraceTrap {
                     if std::env::var_os("LU_SIGTRACE").is_some() {
                         let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                         unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                        eprintln!("[pt] tid={} deliver signal={} rip={:#x} rsp={:#x} rbp={:#x} rsi={:#x} rdi={:#x}", tid, sig, q.rip, q.rsp, q.rbp, q.rsi, q.rdi);
+                        eprintln!("[pt] tid={} deliver signal={} rip={:#x} rsp={:#x} rbp={:#x} rax={:#x} rsi={:#x} rdi={:#x}", tid, sig, q.rip, q.rsp, q.rbp, q.rax, q.rsi, q.rdi);
                     }
                     resume_sig = sig;
                     handle_syscall = false;

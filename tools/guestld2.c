@@ -81,8 +81,8 @@ static void sh__exit(int c){ sh_exit(c); }
 static int  sh_getpid(void){ return 0; }
 static int  sh_getthrid(void){ return 0; }
 static void*sh_mmap(void*a,unsigned long l,int p,int f,int fd,long o){ return (void*)sc(G_MMAP,(long)a,l,p,f,fd,o); }
-static int  sh_munmap(void*a,unsigned long l){ return 0; }
-static int  sh_madvise(void*a,unsigned long l,int adv){ return 0; }
+static int  sh_munmap(void*a,unsigned long l){ return (int)sc(117,(long)a,l,0,0,0,0); }
+static int  sh_madvise(void*a,unsigned long l,int adv){ return (int)sc(230,(long)a,l,adv,0,0,0); }
 static int  sh_sched_yield(void){ return 0; }
 static int  sh_clock_gettime(int id,void*tp){ return (int)sc(G_CLOCK,(long)id,(long)tp,0,0,0,0); }
 static int* sh_errno(void){ return &g_errno; }
@@ -126,23 +126,34 @@ static int  sh___thrwakeup(const void*i,int n){ return 0; }
 static void sh_usleep(unsigned u){ (void)u; }
 // pthread_create: clone the current address space onto a fresh stack. The child
 // starts at fn(arg). This is enough for the Go runtime's first extra M.
+#ifdef G_PTHREAD4
+// illumos/solaris: pthread_create(thread*, attr*, fn, arg) — 4 args.
+static int sh_pthread_create(void*thread, void*attr, void*(*fn)(void*), void*arg){
+    (void)thread; (void)attr;
+    u64 entry=(u64)fn, mp=(u64)arg;
+    long stk=sc(G_MMAP,0,0x100000,3,G_MAP_ANON,-1,0);
+    if(stk<0) return 11;
+    long stktop=stk+0x100000-64;
+    long tls=sc(G_MMAP,0,0x10000,3,G_MAP_ANON,-1,0);
+    long fsb=tls<0?0:(tls+0x8000);
+    sc(0x1001,(long)entry,(long)mp,stktop,fsb,0,0);
+    return 0;
+}
+#else
+// openbsd: pthread_create(attr, fn, arg); real entry/arg via rdx/rcx quirks.
 static int sh_pthread_create(void*attr, void*(*fn)(void*), void*arg){
     (void)attr;
-    // Go's openbsd pthread_create trampoline calls libc pthread_create with
-    // (attr, start_routine, arg, ...) but the wrapper packs them so that the
-    // register slots arrive as: rsi=attr-ish, rdx=start_routine(mstart_stub),
-    // rcx=mp. Capture rcx as the real arg (mp) and use rdx as the entry.
-    u64 entry=(u64)arg;         // rdx = mstart_stub (0x47c000)
-    u64 mp=0; __asm__ volatile("mov %%rcx,%0":"=r"(mp));  // rcx = mp
+    u64 entry=(u64)arg; u64 mp=0; __asm__ volatile("mov %%rcx,%0":"=r"(mp));
     if(!(entry>=0x400000&&entry<0x500000)){ u64 t=entry; entry=(u64)fn; fn=(void*)t; (void)fn; }
     long stk=sc(G_MMAP,0,0x100000,3,G_MAP_ANON,-1,0);
     if(stk<0) return 11;
     long stktop=stk+0x100000-64;
     long tls=sc(G_MMAP,0,0x10000,3,G_MAP_ANON,-1,0);
-    long fsb = tls<0 ? 0 : (tls+0x8000);
+    long fsb=tls<0?0:(tls+0x8000);
     sc(0x1001,(long)entry,(long)mp,stktop,fsb,0,0);
     return 0;
 }
+#endif
 
 
 // illumos extra libc symbols the Go runtime references (event ports, semaphores,
