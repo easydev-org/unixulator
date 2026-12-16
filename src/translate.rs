@@ -589,9 +589,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // Foreign exit: re-issue as Linux exit_group so the kernel tears down all
             // threads after finishing (no abrupt SIGKILL race). Native Linux never
             // reaches here (it Passes).
-            crate::guest::Op::Exit | crate::guest::Op::ExitGroup
-                if !self.guest.name().eq_ignore_ascii_case("linux") =>
-                Action::Syscall(231, [regs.a[0], 0, 0, 0, 0, 0]),
+            // Exit: terminate the guest and return its code. For foreign guests the
+            // backend SIGKILLs the tracee (no Linux exit_group nr to rely on).
             crate::guest::Op::Exit | crate::guest::Op::ExitGroup => Action::Exit(regs.a[0] as i32),
             // --- fd-consuming path syscalls: perform with the mapped host fd ---
             crate::guest::Op::Getdents64 => {
