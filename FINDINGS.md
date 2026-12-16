@@ -284,3 +284,34 @@ openbsd's thread start is correct.
 
 Go status: 4/7 fully run (linux/freebsd/netbsd/dragonfly). openbsd/solaris/illumos Go
 *start their runtime and spawn threads* (past nanotime), faulting only on per-thread g.
+
+## Final Go status (2026-12 eighth pass): 5/7 run
+
+| GOOS | runs? | how |
+|---|---|---|
+| linux | ✅ | native |
+| freebsd | ✅ | translate (static Go runtime) |
+| netbsd | ✅ | translate (static Go runtime) |
+| dragonfly | ✅ | translate (static Go runtime) |
+| **openbsd** | ✅ | **translate + loader stub** (dynamic libc Go) |
+| solaris | todo | loader; runtime reaches scheduler, faults at wirep (null pp) |
+| illumos | todo | loader; runtime reaches scheduler, faults at wirep (null pp) |
+
+`tests/go-multi-os.sh` → pass=5 (linux/freebsd/netbsd/openbsd/dragonfly), todo=2.
+`tests/dynamic-go.sh` → openbsd OK; solaris/illumos todo.
+
+### openbsd Go (new)
+Dynamically linked; runs via `tools/guestld2.c` (built by tools/build-guestld.sh):
+maps PT_LOADs at fixed vaddr, binds JUMP_SLOTs to a built-in syscall-only shim, sets
+%fs, jumps to the Go entry. Real threads via unixulator's clone (private syscall
+0x1001). Output: `go-multi-ok` / `args [x y]` / rc=0.
+
+### solaris/illumos (remaining)
+Loader gets them through heap setup and into the scheduler (thread creation, clock,
+mmap all work now). They fault at `runtime.wirep` with `rax=0` (null pp) — `new(p)` in
+`procresize` yields a null P, and Go prints `runtime:stoplockedm: lockedg ...`. This is
+Go scheduler-internal state on the dynamic-libc path (the `m`/`g`/`p` triple isn't
+wired the way the runtime expects), the analogue of what openbsd needed but deeper.
+openbsd needed the exact pthread_create arg positions (3-arg) and it worked; illumos
+uses 4-arg pthread_create (handled) but the scheduler still mis-wires — likely the new
+M's `g0`/`m` fields or `allp[0]` allocation.
