@@ -38,6 +38,8 @@ pub enum Op {
     Settls,
     /// NetBSD _lwp_create(309): ucontext* -> clone.
     LwpCreate,
+    /// DragonFly lwp_create(495): lwpparams{start_func,arg,stack,...} -> clone.
+    LwpCreateDf,
     /// DragonFly set_tls_area(which=0, tls_info* in a1): [info]=TLS base.
     SettlsInfo,
     /// Umtx sleep/wakeup (FreeBSD/DragonFly futex-like): a0=ptr a1=val.

@@ -337,6 +337,15 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 trap.write_mem(oldlenp, &sz.to_ne_bytes());
                 Action::Return(0)
             }
+            crate::guest::Op::LwpCreateDf => {
+                // DragonFly lwp_create(495): lwpparams{start_func@0, arg@8, stack@16}.
+                // lwp_start reads m from RDI and calls settls itself, so this is the
+                // same shape as FreeBSD thr_new; stack is already the top.
+                let mut p = [0u8; 48];
+                trap.read_mem(regs.a[0], &mut p);
+                let rd = |o: usize| u64::from_ne_bytes([p[o],p[o+1],p[o+2],p[o+3],p[o+4],p[o+5],p[o+6],p[o+7]]);
+                Action::ThreadCreate { entry: rd(0), arg: rd(8), stack_top: rd(16), tls: 0 }
+            }
             crate::guest::Op::LwpCreate => {
                 // NetBSD _lwp_create(309): read the ucontext mcontext __gregs.
                 // Empirically (dumped): rip@+0xe0 (=lwp_tramp), fn R12@+0x78,
