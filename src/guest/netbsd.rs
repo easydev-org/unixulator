@@ -20,6 +20,10 @@ mod n {
     pub const CLOCK_GETTIME: u64 = 427; // __clock_gettime50 (Go runtime uses this)
     pub const GETRANDOM: u64 = 399;
     pub const FCHMOD: u64 = 124; pub const FCHOWN: u64 = 123; pub const FCHDIR: u64 = 176;
+    pub const GETPID: u64 = 20; pub const GETPPID: u64 = 39;
+    pub const GETUID: u64 = 24; pub const GETEUID: u64 = 25;
+    pub const GETGID: u64 = 47; pub const GETEGID: u64 = 43;
+    pub const MPROTECT: u64 = 74; pub const GETCWD: u64 = 296; pub const ISSETUGID: u64 = 305;
 }
 
 impl GuestAbi for NetBsd {
@@ -56,6 +60,15 @@ impl GuestAbi for NetBsd {
             x if x == n::FCHMOD => Op::Fchmod,
             x if x == n::FCHOWN => Op::Fchown,
             x if x == n::FCHDIR => Op::Fchdir,
+            x if x == n::GETPID => Op::Getpid,
+            x if x == n::GETPPID => Op::Getppid,
+            x if x == n::GETUID => Op::Getuid,
+            x if x == n::GETEUID => Op::Geteuid,
+            x if x == n::GETGID => Op::Getgid,
+            x if x == n::GETEGID => Op::Getegid,
+            x if x == n::MPROTECT => Op::Mprotect,
+            x if x == n::GETCWD => Op::Getcwd,
+            x if x == n::ISSETUGID => Op::Getpid,
             _ => return None,
         })
     }
