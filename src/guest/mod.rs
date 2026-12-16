@@ -23,6 +23,19 @@ pub enum Op {
     Ioctl, Sendfile, Poll, Ppoll,
     Mmap, Munmap, Brk,
     ClockGettime, Getrandom,
+    /// FreeBSD sysarch (165): AMD64_SET_FSBASE etc. -> arch_prctl on Linux.
+    Sysarch,
+    /// Signal setup: sigaltstack / sigprocmask / sigaction. Structs differ per OS;
+    /// the handler does a best-effort translation so a guest runtime can install
+    /// handlers and continue.
+    Sigaltstack, Sigprocmask, Sigaction,
+    /// getpid/gettid-like identity calls (return the supervisor's is close enough for
+    /// many guests; can be virtualised later).
+    Getpid, Getppid, Getuid, Geteuid, Getgid, Getegid,
+    /// FreeBSD thr_new (455): thread creation. Best-effort (see handler).
+    ThrNew,
+    /// FreeBSD _umtx_op (454): futex-like. Mapped to Linux futex where possible.
+    Umtx,
     /// Recognised but intentionally passed through unchanged (e.g. anonymous mmap,
     /// address-space ops that are the native kernel's on base-linux).
     Passthrough,

@@ -60,7 +60,7 @@ pub fn extract(r: &URegs) -> Regs {
             r.regs[ARG_REGS[0]], r.regs[ARG_REGS[1]], r.regs[ARG_REGS[2]],
             r.regs[ARG_REGS[3]], r.regs[ARG_REGS[4]], r.regs[ARG_REGS[5]],
         ],
-        ret: 0,
+        arg4_alt: 0, ret: 0,
     }
 }
 

@@ -60,3 +60,46 @@ runtime (multi-os 7/7), and real Go/C applications run (go-apps 4/4, heavy 7/7, 
 remaining "foreign-OS Go binary" case is a **runtime-startup ABI** problem, fixable by a
 matching host, the easyos self-loader + startup shim, or rebuilding the app — not by the
 syscall layer.
+
+## Progress on foreign-OS *Go* binaries (2026-12 second pass)
+
+With four fixes the FreeBSD Go binary now executes its **entire runtime startup** (it
+previously SIGSEGV'd on instruction 2, before any syscall). Verified chain of fixes:
+
+1. **Entry convention** — FreeBSD's Go `_rt0` reads `argc` via `%rdi` = initial stack
+   pointer; Linux leaves `%rdi` undefined (0). The ptrace backend now sets `%rdi = %rsp`
+   at the exec stop for external guests (`--translate --guest <non-linux>`).
+2. **sysarch(165) SET_FSBASE -> arch_prctl(SET_FS)** — Go's `settls` uses FreeBSD
+   sysarch; mapped to Linux `arch_prctl` via the new `Action::Syscall(nr,args)` that
+   re-issues the guest's own syscall under a different number.
+3. **CF-sensitive syscall result** — FreeBSD's Go stub does `syscall; jae ok` (carry
+   flag). Our suppressed-return path used an invalid syscall number which made Linux
+   set CF; now we use a valid no-op (`getpid`) and clear CF at the exit stop, so the
+   stub sees success.
+4. **mmap ABI** — FreeBSD MAP_ANON=0x1000 (Linux 0x20), fd=-1; re-issued as Linux
+   mmap(9) with converted flags. Plus identity/time syscalls (getpid/uid/gid,
+   clock_gettime, getrandom) mapped to their Linux equivalents.
+
+Result — the FreeBSD Go binary now prints a **real Go runtime diagnostic** instead of
+SIGSEGV:
+```
+runtime: failed to create new OS thread (have 2 already; errno=11)
+fatal error: newosproc
+  runtime.newosproc /usr/lib/go-1.26/src/runtime/os_freebsd.go:228
+```
+i.e. it got through `runtime.args` -> `osinit` -> `schedinit` -> signal setup ->
+`checkfds` (fd 0/1/2 all verified) -> `runtime.main` running as goroutine 1, and stops at
+**`thr_new` (thread creation)**.
+
+### The remaining blocker: thr_new -> clone
+Go's `newosproc` calls FreeBSD `thr_new`(455) with a `thrparam{start_func,arg,stack_*,
+tls_*,child_tid,parent_tid}` to start another M. Mapping this to Linux `clone` requires
+CLONE_VM|THREAD|SETTLS|... plus a trampoline that calls `start_func(arg)` from the new
+stack — and TLS setup. It is the one substantial syscall left for FreeBSD Go; faking it
+(return 0 / EAGAIN) either deadlocks (no real thread to wake the runtime) or aborts
+cleanly. This is why the honest current endpoint is the `newosproc` fatal above.
+
+Everything up to thread creation works; a correct `thr_new` (or running with a
+single-threaded Go build) is the next step. The same entry/ABI machinery applies to
+netbsd/openbsd/dragonfly/solaris/illumos, whose Go runtimes use their own entry
+conventions and must be handled analogously (FreeBSD was done first as the reference).

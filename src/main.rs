@@ -85,7 +85,8 @@ fn main() {
         },
     };
 
-    let mut trap = match PtraceTrap::spawn(&prog, &args) {
+    let foreign = !guest_abi.name().eq_ignore_ascii_case("linux");
+    let mut trap = match PtraceTrap::spawn_guest(&prog, &args, foreign) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("unixulator: spawn {prog}: {e}");

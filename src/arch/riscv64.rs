@@ -44,7 +44,7 @@ pub fn setregs(tid: i32, r: &URegs) {
 }
 
 pub fn extract(r: &URegs) -> Regs {
-    Regs { nr: r.a7, a: [r.a0, r.a1, r.a2, r.a3, r.a4, r.a5], ret: 0 }
+    Regs { nr: r.a7, a: [r.a0, r.a1, r.a2, r.a3, r.a4, r.a5], arg4_alt: 0, ret: 0 }
 }
 
 pub fn set_args(r: &mut URegs, a: [u64; 6]) {

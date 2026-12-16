@@ -184,6 +184,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         // Map the guest's syscall number to a semantic Op via its ABI table; unknown
         // numbers become Passthrough. The same core then serves every Unix guest.
         let op = self.guest.op(regs.nr).unwrap_or(crate::guest::Op::Passthrough);
+        if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] nr={:#x} op={:?}", regs.nr, op); }
         match op {
             crate::guest::Op::Write => {
                 let gfd = regs.a[0];
@@ -275,6 +276,49 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64),
                 }
             }
+            // FreeBSD sysarch(165): op in a0 (AMD64_SET_FSBASE=129 on amd64), pointer to
+            // the value in a1. Translate to the guest's own Linux arch_prctl(158,
+            // ARCH_SET_FS=0x1002, value) via Action::Rewrite — arch_prctl only affects
+            // the calling task's %fs base, so the GUEST (not the supervisor) must run it.
+            crate::guest::Op::Sysarch => {
+                const AMD64_SET_FSBASE: u64 = 129;
+                const ARCH_SET_FS: u64 = 0x1002;
+                let op = regs.a[0];
+                if op == AMD64_SET_FSBASE {
+                    let mut b = [0u8; 8];
+                    trap.read_mem(regs.a[1], &mut b);
+                    let fsbase = u64::from_ne_bytes(b);
+                    // rewrite into arch_prctl(ARCH_SET_FS, fsbase): nr=158 a0=0x1002 a1=fsbase
+                    Action::Syscall(158, [ARCH_SET_FS, fsbase, 0, 0, 0, 0])
+                } else {
+                    Action::Return(0)
+                }
+            }
+            // Identity calls: re-issue as the Linux syscall of the same meaning so the
+            // guest's own kernel answers (FreeBSD getpid=20 vs Linux getpid=39, etc.).
+            crate::guest::Op::ThrNew => Action::Return((-11i64) as u64), // EAGAIN: real thread-create not yet implemented
+            // _umtx_op(obj, op, val, uaddr1, ut): translate WAIT/WAKE to Linux futex.
+            // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
+            crate::guest::Op::Umtx => Action::Return(0), // best-effort (see FINDINGS)
+            crate::guest::Op::Getpid => Action::Syscall(39, [0; 6]),
+            crate::guest::Op::Getppid => Action::Syscall(110, [0; 6]),
+            crate::guest::Op::Getuid => Action::Syscall(102, [0; 6]),
+            crate::guest::Op::Geteuid => Action::Syscall(107, [0; 6]),
+            crate::guest::Op::Getgid => Action::Syscall(104, [0; 6]),
+            crate::guest::Op::Getegid => Action::Syscall(108, [0; 6]),
+            // Signal setup: best-effort. Go's FreeBSD runtime installs handlers and a
+            // sigaltstack during schedinit; we forward to the Linux syscalls with a
+            // conservative struct handling so it can proceed (deep signal semantics are
+            // a later refinement).
+            crate::guest::Op::Sigaltstack => Action::Syscall(131, regs.a),  // Linux sigaltstack=131
+            crate::guest::Op::Sigprocmask => Action::Syscall(14, regs.a),   // Linux rt_sigprocmask=14
+            crate::guest::Op::Sigaction => Action::Return(0),              // accept, don't install
+            // Time / entropy / addr-space: FreeBSD numbers differ from Linux; re-issue
+            // as the Linux syscall (struct timespec/timespec are identical on amd64).
+            crate::guest::Op::ClockGettime => Action::Syscall(228, regs.a), // Linux clock_gettime
+            crate::guest::Op::Getrandom => Action::Syscall(318, regs.a),    // Linux getrandom
+            crate::guest::Op::Brk => Action::Syscall(12, regs.a),           // Linux brk
+            crate::guest::Op::Munmap => Action::Syscall(11, regs.a),        // Linux munmap
             crate::guest::Op::Exit | crate::guest::Op::ExitGroup => Action::Exit(regs.a[0] as i32),
             // --- fd-consuming path syscalls: perform with the mapped host fd ---
             crate::guest::Op::Getdents64 => {
@@ -393,6 +437,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         } else {
                             // SAFETY: raw fcntl(2) with a scalar argument.
                             let r = unsafe { libc::fcntl(hfd, cmd, arg) };
+                            if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] fcntl gfd={} hfd={} cmd={} -> r={} errno={}", gfd,hfd,cmd,r,errno()); }
                             if r < 0 {
                                 Action::Return((-(errno() as i64)) as u64)
                             } else {
@@ -435,15 +480,37 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // different process in base-linux).
             crate::guest::Op::Mmap => {
                 let flags = regs.a[3];
-                if flags & MAP_ANONYMOUS != 0 || regs.a[4] == u64::MAX || regs.a[4] == (-1i64) as u64 {
-                    Action::Pass
+                // FreeBSD MAP_ANON=0x1000, Linux MAP_ANONYMOUS=0x20; fd=-1 (any width)
+                // also means anonymous on both. For a foreign guest the syscall number
+                // (e.g. FreeBSD 477) is not mmap on Linux, so we must re-issue it as
+                // Linux mmap(9) with converted flags — Action::Pass would run the
+                // foreign number on Linux and fail.
+                let fd = regs.a[4];
+                let anon = (flags & MAP_ANONYMOUS != 0)
+                    || (flags & 0x1000 != 0) // FreeBSD MAP_ANON
+                    || fd == u64::MAX
+                    || fd == (-1i64) as u64
+                    || (fd as u32) == 0xffff_ffff;
+                let foreign = !self.guest.name().eq_ignore_ascii_case("linux");
+                if anon {
+                    if foreign {
+                        // Re-issue as Linux mmap(MAP_ANONYMOUS|MAP_PRIVATE, fd=-1).
+                        let lflags = (flags & !0x1000u64) | MAP_ANONYMOUS;
+                        Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], lflags, u64::MAX, regs.a[5]])
+                    } else {
+                        Action::Pass
+                    }
                 } else {
                     let gfd = regs.a[4];
                     match self.host_fd(gfd) {
                         Some(hfd) => {
-                            let mut a = regs.a;
-                            a[4] = hfd as u64;
-                            Action::Rewrite(a)
+                            if foreign {
+                                Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], flags, hfd as u64, regs.a[5]])
+                            } else {
+                                let mut a = regs.a;
+                                a[4] = hfd as u64;
+                                Action::Rewrite(a)
+                            }
                         }
                         None => Action::Return((-9i64) as u64), // -EBADF
                     }

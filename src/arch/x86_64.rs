@@ -37,7 +37,7 @@ pub fn setregs(tid: i32, r: &URegs) {
 
 /// Extract the syscall nr + args at an entry stop.
 pub fn extract(r: &URegs) -> Regs {
-    Regs { nr: r.orig_rax, a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9], ret: 0 }
+    Regs { nr: r.orig_rax, a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9], arg4_alt: r.rcx, ret: 0 }
 }
 
 /// Rewrite the six arg registers (Action::Rewrite).
@@ -53,11 +53,20 @@ pub fn set_args(r: &mut URegs, a: [u64; 6]) {
 /// Make the kernel skip this syscall (Action::Return) and set the return value.
 /// We poison orig_rax so no handler runs; the caller sets rax.
 pub fn suppress(r: &mut URegs, ret: u64) {
-    r.orig_rax = u64::MAX; // no such syscall -> kernel performs nothing
+    // Use a harmless, always-valid Linux syscall (getpid=39) instead of an invalid
+    // number. An invalid `orig_rax` makes the kernel return -ENOSYS and SET THE CARRY
+    // FLAG; a CF-sensitive guest syscall stub (e.g. FreeBSD's Go runtime does
+    // `syscall; jae ok`) then treats it as an error even though we overwrite rax at
+    // the exit stop. A valid syscall leaves CF clear, so the stub sees success.
+    r.orig_rax = 39; // getpid — side-effect free
     r.rax = ret;
 }
 
-/// Write the return value register (used at the exit stop).
+/// Write the return value register and CLEAR the carry flag (used at the exit
+/// stop). A CF-sensitive guest syscall stub (FreeBSD's Go runtime does
+/// `syscall; jae ok`) reads CF to tell success from error; the host kernel leaves CF
+/// in an arbitrary state, so we force CF=0 (success) and set the return value.
 pub fn set_ret(r: &mut URegs, v: u64) {
     r.rax = v;
+    r.eflags &= !1; // clear CF
 }

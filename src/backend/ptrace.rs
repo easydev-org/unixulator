@@ -36,6 +36,15 @@ pub struct PtraceTrap {
 impl PtraceTrap {
     /// Spawn `prog args...` under a ptrace supervisor stopped at exec.
     pub fn spawn(prog: &str, args: &[String]) -> std::io::Result<Self> {
+        Self::spawn_guest(prog, args, false)
+    }
+
+    /// Spawn with an explicit "foreign guest" flag. A non-Linux guest expects its
+    /// entry register conventions from its own kernel; e.g. FreeBSD's Go `_rt0`
+    /// reads `argc` via `%rdi` = initial stack pointer, whereas Linux enters with
+    /// `%rdi` undefined. When `foreign` is set, we set `%rdi = %rsp` at the exec stop
+    /// so the guest's startup can read argc/argv/auxv the way its runtime expects.
+    pub fn spawn_guest(prog: &str, args: &[String], foreign: bool) -> std::io::Result<Self> {
         let mut cmd = Command::new(prog);
         cmd.args(args);
         // SAFETY: `pre_exec` runs in the forked child before exec; PTRACE_TRACEME is
@@ -57,9 +66,31 @@ impl PtraceTrap {
         let child = cmd.spawn()?;
         let main_tid = child.id() as i32;
         let mut status = 0i32;
-        // SAFETY: valid tid, valid status pointer. First stop is the exec trap.
+        // SAFETY: valid tid, valid status pointer. First stop is the exec trap, at the
+        // ELF entry point before the first instruction.
         unsafe {
             libc::waitpid(main_tid, &mut status, 0);
+            if foreign {
+                // Set the guest's entry convention register: %rdi = initial stack (%rsp),
+                // which points at argc. Linux leaves %rdi undefined; FreeBSD/other guests
+                // expect it here.
+                let mut r: libc::user_regs_struct = std::mem::zeroed();
+                if libc::ptrace(
+                    libc::PTRACE_GETREGS,
+                    main_tid,
+                    0 as *mut libc::c_void,
+                    &mut r as *mut _ as *mut libc::c_void,
+                ) >= 0
+                {
+                    r.rdi = r.rsp;
+                    libc::ptrace(
+                        libc::PTRACE_SETREGS,
+                        main_tid,
+                        0 as *mut libc::c_void,
+                        &r as *const _ as *mut libc::c_void,
+                    );
+                }
+            }
             libc::ptrace(
                 libc::PTRACE_SETOPTIONS,
                 main_tid,
@@ -190,6 +221,15 @@ impl Trap for PtraceTrap {
                             self.setregs(tid, &r);
                             self.threads.entry(tid).or_default().in_syscall = false;
                         }
+                        Action::Syscall(nr, args) => {
+                            // Change the syscall number + args; the guest's own kernel
+                            // runs it (e.g. arch_prctl must run in the guest's context).
+                            r.orig_rax = nr;
+                            r.rax = nr;
+                            crate::arch::cur::set_args(&mut r, args);
+                            self.setregs(tid, &r);
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
                         Action::Return(v) => {
                             crate::arch::cur::suppress(&mut r, v);
                             self.setregs(tid, &r);
@@ -211,6 +251,7 @@ impl Trap for PtraceTrap {
                     if let Some(v) = self.threads.entry(tid).or_default().suppress_ret.take() {
                         crate::arch::cur::set_ret(&mut r, v);
                         self.setregs(tid, &r);
+                        if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] suppress exit: set rax={:#x}", v); }
                     }
                     self.threads.entry(tid).or_default().in_syscall = true;
                 }

@@ -19,8 +19,12 @@
 pub struct Regs {
     /// Syscall number (rax at entry; the kernel's `orig_rax` slot).
     pub nr: u64,
-    /// Args a0..a5 = rdi, rsi, rdx, r10, r8, r9.
+    /// Args a0..a5. On Linux: rdi, rsi, rdx, r10, r8, r9. The 4th (index 3) differs
+    /// per ABI (FreeBSD uses rcx, Linux uses r10) — see `arg4_alt`.
     pub a: [u64; 6],
+    /// The 4th-arg candidate register that is *not* used by the host Linux ABI
+    /// (x86_64: rcx = FreeBSD/other's arg3). Guests that pass arg4 in rcx read this.
+    pub arg4_alt: u64,
     /// Return value register (rax).
     pub ret: u64,
 }
@@ -35,6 +39,11 @@ pub enum Action {
     /// (e.g. a guest fd -> host fd) but the effect must happen in the guest's own
     /// address space (mmap of a file, which the supervisor cannot map for the guest).
     Rewrite([u64; 6]),
+    /// Change the syscall *number* (and args) and let the guest's own kernel run it.
+    /// Used to map a foreign syscall onto a different Linux syscall that must execute
+    /// in the guest's context (e.g. FreeBSD sysarch(SET_FSBASE) -> arch_prctl(SET_FS),
+    /// which only affects the calling task's %fs).
+    Syscall(u64, [u64; 6]),
     /// Suppress the guest's syscall and make it return `ret` instead (the
     /// supervisor already performed the translated effect).
     Return(u64),
