@@ -27,10 +27,11 @@ case "$guest" in
       -o "$out" "$src" 2>/dev/null
     ;;
   illumos|solaris)
-    # illumos/solaris: write=4 read=3 open=5 close=6 mmap=115 pread=68 exit=1
-    # clock_gettime=243 (SVR4). MAP_ANON=0x100 MAP_PRIVATE=2 MAP_FIXED=0x10
+    # illumos/solaris canonical numbers (sys/syscall.h): write=4 read=3 open=5
+    # close=6 mmap=115 pread=173 exit=1 clock_gettime=191 fstat=28 openat=68.
+    # MAP_ANON=0x100 MAP_PRIVATE=2 MAP_FIXED=0x10
     gcc $base -DG_WRITE=4 -DG_READ=3 -DG_OPEN=5 -DG_CLOSE=6 -DG_MMAP=115 \
-      -DG_PREAD=68 -DG_EXIT=1 -DG_CLOCK=243 -DG_FSTAT=62 \
+      -DG_PREAD=173 -DG_EXIT=1 -DG_CLOCK=191 -DG_FSTAT=28 \
       -DG_MAP_ANON=0x102 -DG_MAP_PRIV=0x2 -DG_MAP_FIXED=0x10 -DG_PTHREAD4 \
       -o "$out" "$src" 2>/dev/null
     ;;
