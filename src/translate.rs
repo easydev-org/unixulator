@@ -306,6 +306,30 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             //   tls_size(40) child_tid(48) parent_tid(56)
             // Map to Linux clone with the child started at start_func(arg), stack top =
             // stack_base+stack_size, and %fs = tls_base (Go's TLS).
+            // NetBSD __sysctl(202):(name*, namelen, old, oldlenp*, new, newlen).
+            // The runtime queries CTL_HW{HW_NCPUONLINE, HW_NCPU, HW_PAGESIZE}; answer
+            // with sane values (1 CPU, 4096 page) and write back the size.
+            crate::guest::Op::Sysctl => {
+                let name_ptr = regs.a[0]; let namelen = regs.a[1];
+                let old = regs.a[2]; let oldlenp = regs.a[3];
+                let mut mib = [0u32; 2];
+                let mut raw = [0u8; 8];
+                trap.read_mem(name_ptr, &mut raw[..(namelen as usize * 4).min(8)]);
+                for i in 0..2 { mib[i] = u32::from_ne_bytes([raw[i*4],raw[i*4+1],raw[i*4+2],raw[i*4+3]]); }
+                // CTL_HW=6; HW_NCPU=3, HW_NCPUONLINE=16, HW_PAGESIZE=7
+                let val: u32 = if mib[0] == 6 {
+                    match mib[1] { 3 | 16 => 1, 7 => 4096, _ => 1 }
+                } else { 0 };
+                // write value to *old (int), size to *oldlenp
+                trap.write_mem(old, &val.to_ne_bytes());
+                let sz = 4u64;
+                trap.write_mem(oldlenp, &sz.to_ne_bytes());
+                Action::Return(0)
+            }
+            crate::guest::Op::Settls => {
+                // netbsd _lwp_setprivate(ptr): %fs base = ptr. arch_prctl(SET_FS).
+                Action::Syscall(158, [0x1002, regs.a[0], 0, 0, 0, 0])
+            }
             crate::guest::Op::ThrNew => {
                 let mut p = [0u8; 64];
                 trap.read_mem(regs.a[0], &mut p);

@@ -103,3 +103,25 @@ Everything up to thread creation works; a correct `thr_new` (or running with a
 single-threaded Go build) is the next step. The same entry/ABI machinery applies to
 netbsd/openbsd/dragonfly/solaris/illumos, whose Go runtimes use their own entry
 conventions and must be handled analogously (FreeBSD was done first as the reference).
+
+## Per-OS Go status (2026-12 third pass)
+
+| GOOS | how far it gets | remaining work |
+|---|---|---|
+| linux  | **runs** (native) | — |
+| freebsd | **runs end-to-end** (`hello from Go` / args / rc=0, 15/15) | — |
+| netbsd | runs runtime init up to `runtime.newosproc` | `_lwp_create(309)` (ucontext{mcontext}) -> clone |
+| openbsd | crashes at entry (0 syscalls) | OpenBSD entry/auxv convention |
+| dragonfly | reaches `set_tls_area(472)` then stops | map set_tls_area -> arch_prctl(SET_FS) |
+| solaris/illumos | crashes at entry (0 syscalls) | SVR4 entry/auxv convention |
+
+Mechanism proven on FreeBSD now generalizes: NetBSD needed only `_lwp_setprivate(317)
+-> arch_prctl(SET_FS)` and `__sysctl(202)` (return ncpu=1/pagesize=4096) to reach the
+exact same thread-creation barrier FreeBSD had. DragonFly needs the analogous
+`set_tls_area -> arch_prctl`. OpenBSD/Solaris/illumos pass entry args differently and
+must be handled like FreeBSD's `%rdi=%rsp` fix but for their own conventions.
+
+The remaining work per OS is a bounded set of syscall-number + struct-layout mappings
+(the exact kind already done for FreeBSD: entry convention, TLS-set syscall, identity/
+time mapper, and thread-create -> clone). No architectural blocker remains; FreeBSD is
+the complete reference implementation.

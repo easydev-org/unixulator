@@ -34,6 +34,10 @@ pub enum Op {
     Getpid, Getppid, Getuid, Geteuid, Getgid, Getegid,
     /// FreeBSD thr_new (455): thread creation. Best-effort (see handler).
     ThrNew,
+    /// NetBSD _lwp_setprivate(317): a0 = TLS pointer -> arch_prctl(SET_FS, a0).
+    Settls,
+    /// NetBSD __sysctl (202): used by the runtime for ncpu/pagesize. Handled specially.
+    Sysctl,
     /// FreeBSD _umtx_op (454): futex-like. Mapped to Linux futex where possible.
     Umtx,
     /// Recognised but intentionally passed through unchanged (e.g. anonymous mmap,
