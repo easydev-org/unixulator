@@ -54,7 +54,7 @@ def find(ino,name):
     return None
 # /lib/amd64 libs
 libamd=find(2,'lib'); libamd=find(libamd,'amd64') if libamd else None
-want=['libc.so.1','ld.so.1','libumem.so.1','libcmdutils.so.1']
+want=['libc.so.1','ld.so.1','libumem.so.1','libcmdutils.so.1','libshell.so.1','libast.so.1','libcmd.so.1','libdll.so.1','libsocket.so.1','libm.so.2','libcustr.so.1','libnvpair.so.1']
 got=[]
 if libamd:
     for n,i in ls(libamd):

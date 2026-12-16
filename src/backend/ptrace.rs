@@ -50,6 +50,11 @@ pub struct PtraceTrap {
     pending_regs: HashMap<i32, (u64, u64, u64, u64, u64)>,
     /// True for illumos guests: enables int $0xd2 fast-syscall trap handling.
     guest_is_illumos: bool,
+    /// illumos cross-object dynamic symbol resolution: global symbol name -> absolute
+    /// address, accumulated from each mmapobj'd object's dynamic symbol table (defined
+    /// symbols). Undefined symbols in later objects are bound against this map (libc
+    /// loads before libshell, so libshell's __stack_chk_guard etc. resolve here).
+    ill_symtab: HashMap<Vec<u8>, u64>,
 }
 
 
@@ -407,7 +412,7 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos") })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new() })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -829,6 +834,8 @@ impl Trap for PtraceTrap {
                                     let ndyn = (dyn_sz / 16) as usize;
                                     let mut rela_va = 0u64; let mut rela_sz = 0u64;
                                     let mut symtab_va = 0u64;
+                                    let mut strtab_va = 0u64;
+                                    let mut strsz = 0u64;
                                     let mut d = [0u8; 16];
                                     for i in 0..ndyn {
                                         if pread(dyn_off + (i as u64)*16, &mut d) < 16 { break; }
@@ -838,6 +845,8 @@ impl Trap for PtraceTrap {
                                         if tag == 7 { rela_va = val; }       // DT_RELA
                                         else if tag == 8 { rela_sz = val; }  // DT_RELASZ
                                         else if tag == 6 { symtab_va = val; } // DT_SYMTAB
+                                        else if tag == 5 { strtab_va = val; } // DT_STRTAB
+                                        else if tag == 10 { strsz = val; }    // DT_STRSZ
                                     }
                                     // vaddr -> file offset helper (identity via PT_LOAD).
                                     let va2off = |va: u64| -> Option<u64> {
@@ -853,19 +862,62 @@ impl Trap for PtraceTrap {
                                         None
                                     };
                                     let symtab_off = if symtab_va != 0 { va2off(symtab_va).unwrap_or(0) } else { 0 };
-                                    // Resolve a symbol's value: base+st_value for defined
-                                    // symbols; 0 (leave lazy for external, e.g. dlopen/_ld_libc
-                                    // which live in ld.so). Elf64_Sym is 24 bytes; st_value at +8.
-                                    let resolve_sym = |symidx: u32| -> u64 {
-                                        if symtab_off == 0 { return 0; }
+                                    let strtab_off = if strtab_va != 0 { va2off(strtab_va).unwrap_or(0) } else { 0 };
+                                    let symsz = if strsz > 0 { (strsz / 24).max(1) } else { 0 };
+                                    // Symbol name by index (Elf64_Sym: st_name@0, st_info@4,
+                                    // st_other@5, st_shndx@6, st_value@8).
+                                    let sym_name = |symidx: u32| -> Vec<u8> {
+                                        let mut se = [0u8; 24];
+                                        if pread(symtab_off + (symidx as u64)*24, &mut se) < 24 { return Vec::new(); }
+                                        let st_name = u32::from_le_bytes([se[0],se[1],se[2],se[3]]) as u64;
+                                        if strtab_off == 0 { return Vec::new(); }
+                                        let mut nm = Vec::new();
+                                        let mut b = [0u8; 1];
+                                        let mut o = strtab_off + st_name;
+                                        while pread(o, &mut b) == 1 && b[0] != 0 && nm.len() < 256 { nm.push(b[0]); o += 1; }
+                                        nm
+                                    };
+                                    // Register this object's DEFINED dynamic symbols into the
+                                    // global map (so later objects resolve against it). Walk the
+                                    // full dynsym via DT_HASH/DT_GNU_HASH is complex; instead scan
+                                    // symbols referenced by this object's own relocs (enough: the
+                                    // ones we will ever look up are referenced by some reloc).
+                                    let rela_off2 = if rela_va != 0 { va2off(rela_va).unwrap_or(0) } else { 0 };
+                                    let mut referenced: Vec<u32> = Vec::new();
+                                    if rela_off2 != 0 {
+                                        let nrel = (rela_sz / 24) as usize;
+                                        let mut rb3 = [0u8; 24];
+                                        for i in 0..nrel {
+                                            if pread(rela_off2 + (i as u64)*24, &mut rb3) < 24 { break; }
+                                            let ri = u64::from_le_bytes([rb3[8],rb3[9],rb3[10],rb3[11],rb3[12],rb3[13],rb3[14],rb3[15]]);
+                                            let t = (ri & 0xffff_ffff) as u32;
+                                            if t == 6 || t == 7 { referenced.push((ri >> 32) as u32); }
+                                        }
+                                    }
+                                    let _ = symsz;
+                                    // Pass A: register defined syms (this object's exports).
+                                    for &si in &referenced {
+                                        let mut se = [0u8; 24];
+                                        if pread(symtab_off + (si as u64)*24, &mut se) < 24 { continue; }
+                                        let st_value = u64::from_le_bytes([se[8],se[9],se[10],se[11],se[12],se[13],se[14],se[15]]);
+                                        let shn = u16::from_le_bytes([se[6],se[7]]);
+                                        if shn != 0 && shn != 0xfff1 {
+                                            let nm = sym_name(si);
+                                            if !nm.is_empty() { self.ill_symtab.insert(nm, base.wrapping_add(st_value)); }
+                                        }
+                                    }
+                                    // resolve a symbol: defined here -> base+st_value; else look up
+                                    // the global map (cross-object); else 0 (rtld/lazy).
+                                    let resolve_sym = |this: &PtraceTrap, symidx: u32| -> u64 {
                                         let mut se = [0u8; 24];
                                         if pread(symtab_off + (symidx as u64)*24, &mut se) < 24 { return 0; }
                                         let st_value = u64::from_le_bytes([se[8],se[9],se[10],se[11],se[12],se[13],se[14],se[15]]);
-                                        let st_shndx = u16::from_le_bytes([se[6],se[7]]);
-                                        // Undefined (0) or SHN_ABS (0xfff1, e.g. dlopen/dlsym/
-                                        // _ld_libc which the rtld provides) are external -> 0,
-                                        // bound lazily to ld.so exports.
-                                        if st_shndx == 0 || st_shndx == 0xfff1 { 0 } else { base.wrapping_add(st_value) }
+                                        let shn = u16::from_le_bytes([se[6],se[7]]);
+                                        if shn != 0 && shn != 0xfff1 { return base.wrapping_add(st_value); }
+                                        // undefined: cross-object lookup
+                                        let nm = sym_name(symidx);
+                                        if !nm.is_empty() { if let Some(&a) = this.ill_symtab.get(&nm) { return a; } }
+                                        0
                                     };
                                     if rela_va != 0 && rela_sz != 0 {
                                         let rela_off = va2off(rela_va).unwrap_or(0);
@@ -889,8 +941,8 @@ impl Trap for PtraceTrap {
                                                     // address (defined -> base+st_value; external
                                                     // -> 0, lazily bound by the rtld).
                                                     6 => {
-                                                        let v = resolve_sym(r_sym);
-                                                        self.write_mem(target, &v.to_le_bytes());
+                                                        let v = resolve_sym(self, r_sym);
+                                                        if v != 0 { self.write_mem(target, &v.to_le_bytes()); }
                                                     }
                                                     // JUMP_SLOT (7): if the symbol is defined in
                                                     // this object, bind base+st_value. If external
@@ -898,7 +950,7 @@ impl Trap for PtraceTrap {
                                                     // .got.plt slot already holds a .plt-stub vaddr; make
                                                     // it absolute (base + that value) so lazy PLT works.
                                                     7 => {
-                                                        let v = resolve_sym(r_sym);
+                                                        let v = resolve_sym(self, r_sym);
                                                         if v != 0 { self.write_mem(target, &v.to_le_bytes()); }
                                                         else {
                                                             let mut cur = [0u8; 8];
