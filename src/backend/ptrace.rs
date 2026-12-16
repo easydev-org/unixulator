@@ -254,8 +254,10 @@ impl PtraceTrap {
                         r.rbx = ps;
                         r.rdx = 0;
                         r.rsp = argc_ptr;
-                    } else if is_go {
-                        // Go runtime reads argc from 0(%rsp).
+                    } else if is_go || guest.eq_ignore_ascii_case("openbsd") {
+                        // Go runtime, and OpenBSD crt (which does `mov %rsp,%r12` and
+                        // reads argc from (%r12)), need %rsp == argc_ptr; OpenBSD
+                        // realigns its own stack after capturing r12.
                         r.rsp = argc_ptr;
                     } else {
                         // C crt: entry %rsp must be 8 (mod 16) so its
@@ -283,7 +285,13 @@ impl PtraceTrap {
                     // the Linux kernel doesn't apply R_X86_64_RELATIVE for an interp-less
                     // ET_DYN, so apply them ourselves before the first instruction.
                     if !is_go {
-                        self_relocate_pie(main_tid, prog, r.rip);
+                        // NOTE: OpenBSD static-PIE binaries self-relocate in their own
+                        // crt (_start runs a relocator over dynsym/RELA using the stack
+                        // auxv), so pre-relocating them here would double-apply and
+                        // corrupt. They only need %rsp==argc_ptr + a sane auxv.
+                        if !guest.eq_ignore_ascii_case("openbsd") {
+                            self_relocate_pie(main_tid, prog, r.rip);
+                        }
                     }
                 }
             }
