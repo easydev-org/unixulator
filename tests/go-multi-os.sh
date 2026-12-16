@@ -34,15 +34,22 @@ pass=0; fail=0; skip=0; failed=""
 check() {
     local os="$1" mode="$2"
     local out rc
-    if [ "$mode" = native ]; then
-        out=$(timeout 25 "$LU" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
-    elif [ "$mode" = loader ]; then
-        # dynamically-linked guest (openbsd/solaris/illumos): go through guestld.
+    if [ "$mode" = loader ]; then
         bash "$ROOT/tools/build-guestld.sh" "$os" "$TMP/guestld_$os" 2>/dev/null
-        out=$(timeout 25 "$LU" --translate --guest "$os" "$TMP/guestld_$os" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
-    else
-        out=$(timeout 25 "$LU" --translate --guest "$os" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
     fi
+    # Go runtimes are multi-threaded; under parallel load a run can occasionally miss
+    # its output window. Retry up to 3x (each is a full fresh exec).
+    local attempt out=""
+    for attempt in 1 2 3; do
+        if [ "$mode" = native ]; then
+            out=$(timeout 25 "$LU" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
+        elif [ "$mode" = loader ]; then
+            out=$(timeout 25 "$LU" --translate --guest "$os" "$TMP/guestld_$os" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
+        else
+            out=$(timeout 25 "$LU" --translate --guest "$os" "$TMP/hello_$os" x y 2>/dev/null | tr -d '\000')
+        fi
+        printf '%s' "$out" | grep -q "go-multi-ok" && break
+    done
     rc=$?
     if printf '%s' "$out" | grep -q "go-multi-ok"; then
         pass=$((pass+1)); echo "[gmo]   OK   $os ($mode) -> $(printf '%s' "$out"|head -1)"

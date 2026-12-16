@@ -99,7 +99,7 @@ impl PtraceTrap {
                     // Fix: keep %rdi pointing at argc, but drop %rsp by 8.
                     let argc_ptr = r.rsp;
                     r.rdi = argc_ptr;
-                    r.rsp = argc_ptr - 8;
+                    r.rsp = argc_ptr; // argc at (%rsp) for Go _rt0_amd64; crt uses %rdi
                     libc::ptrace(
                         libc::PTRACE_SETREGS,
                         main_tid,
