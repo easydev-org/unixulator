@@ -658,3 +658,25 @@ This is reimplementing the illumos kernel's initial-TCB + ld.so's PLT engine. Bo
 substantial; and it is base-linux-only (unrelated to the easyos half).
 
 State verified: 5 DISTRO passes + go 7/7 + dyn-go 3/3 + UNIXULATOR_TESTS_PASS. Tree clean.
+
+## easyos backend now runs a DISTRIBUTION open→read→write (resolved easy-os-kernel#6 in fork)
+
+Major milestone: the easyos no_std backend performs real distribution file I/O. With a
+40-line fix to the microkernel's Unix-syscall delegation (docs/kernel-issue6-poc.patch),
+a guest `openat("/etc/os-release") → read → write` on easyos prints, on the serial console:
+  PRETTY_NAME="Alpine Linux (easyos)"
+  ID=alpine
+  VERSION_ID=3.20.3
+Reproduced by tests/easyos-distro.sh (EASYOS_DISTRO_PASS) in qemu+KVM.
+
+The #6 fix (src/sched.rs): (1) a consumed `unix_resume_ready` flag so the parked frame is
+applied on resume even though state is ST_RUNNABLE; (2) `unix_set_ret_and_resume` must NOT
+advance PC — the parked frame already holds the post-syscall RIP (the CPU's `syscall` puts
+next-ip in %rcx). Both together make back-to-back delegated syscalls (open→read→write) work.
+
+Status vs objective:
+- base-linux: 5/6 distros (Linux, FreeBSD×2, OpenBSD, NetBSD, DragonFly) + go 7/7 + dyn-go 3/3.
+- easyos: WRITE demo AND now a distribution open→read→write (os-release) — first distro file
+  I/O on easyos. (Needs the #6 fix in the kernel; filed upstream.)
+- illumos: base-linux, needs full ld.so (initial TCB + lazy PLT). DIS7RO_ILLUMOS_PENDING.
+- easyvm: not yet run (would run a guest VM under the easyemu VMM server).
