@@ -169,10 +169,15 @@ static int sh_port_associate(int a,int b,void*c,int d){ return -1; }
 static int sh_port_dissociate(int a,int b){ return -1; }
 static int sh_port_alert(int a,void*b,int c){ return 1; }
 static int sh_port_getn(int a,void*b,int c,void*d,unsigned*e){ return -1; }
-static int sh_sem_init(void*a,int b,unsigned c){ return 0; }
-static int sh_sem_post(void*a){ return 0; }
-static int sh_sem_wait(void*a){ return 0; }
-static int sh_sem_reltimedwait_np(void*a,void*b){ return 0; }
+// Real counting semaphore over Linux futex (illumos Go parks Ms with sem_wait/
+// sem_post via libc). The sem_t's first int is the counter.
+static int sh_sem_init(void*a,int b,unsigned c){ (void)b;(void)c; if(a)*(volatile int*)a=0; return 0; }
+static int sh_sem_post(void*a){ if(!a)return -1; __sync_fetch_and_add((volatile int*)a,1);
+    sc(202,(long)a,0x81L,1L,0,0,0); return 0; }
+static int sh_sem_wait(void*a){ if(!a)return -1;
+    for(;;){ int v=*(volatile int*)a; if(v>0){ if(__sync_bool_compare_and_swap((volatile int*)a,v,v-1)) return 0; continue; }
+      sc(202,(long)a,0x80L,0L,0,0,0); } }
+static int sh_sem_reltimedwait_np(void*a,void*b){ (void)b; return sh_sem_wait(a); }
 static long sh_sysconf(int n){ if(n==11) return 4096; /*illumos _SC_PAGESIZE=0xb*/ return 1; }
 static int sh_uname(void*b){ return 0; }
 static int sh_accept4(int a,void*b,void*c,int d){ return -1; }

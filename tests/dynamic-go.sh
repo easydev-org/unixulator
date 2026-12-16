@@ -34,10 +34,8 @@ for os in openbsd illumos solaris; do
     rc=$?
     if printf '%s' "$out" | grep -q "go-multi-ok"; then
         pass=$((pass+1)); echo "[dgo]   OK   $os -> $(printf '%s' "$out"|tr '\n' ' ')"
-    elif [ "$os" = openbsd ]; then
-        fail=$((fail+1)); failed="$failed\n  FAIL $os rc=$rc"
     else
-        todo=$((todo+1)); echo "[dgo]   todo $os (runtime starts+threads, scheduler TLS pending)"
+        fail=$((fail+1)); failed="$failed\n  FAIL $os rc=$rc out=$(printf '%s' "$out"|head -1)"
     fi
 done
 

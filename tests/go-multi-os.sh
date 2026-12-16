@@ -46,7 +46,7 @@ check() {
     rc=$?
     if printf '%s' "$out" | grep -q "go-multi-ok"; then
         pass=$((pass+1)); echo "[gmo]   OK   $os ($mode) -> $(printf '%s' "$out"|head -1)"
-    elif [ "$os" = linux ] || [ "$os" = freebsd ] || [ "$os" = netbsd ] || [ "$os" = dragonfly ] || [ "$os" = openbsd ]; then
+    elif [ "$os" = linux ] || [ "$os" = freebsd ] || [ "$os" = netbsd ] || [ "$os" = dragonfly ] || [ "$os" = openbsd ] || [ "$os" = solaris ] || [ "$os" = illumos ]; then
         fail=$((fail+1)); failed="$failed\n  FAIL $os ($mode) rc=$rc out=[$(printf '%s' "$out"|head -1)]"
     else
         skip=$((skip+1)); echo "[gmo]   todo $os (translate/$mode: entry+ABI pending)"
@@ -58,8 +58,8 @@ check freebsd    translate
 check netbsd     translate
 check openbsd    loader
 check dragonfly  translate
-check solaris    translate
-check illumos    translate
+check solaris    loader
+check illumos    loader
 
 echo "[gmo] pass=$pass fail=$fail todo=$skip"
 if [ "$fail" -ne 0 ]; then printf "%b\n" "$failed"; echo "GO_MULTI_OS_FAIL"; exit 1; fi
