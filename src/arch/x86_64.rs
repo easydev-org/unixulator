@@ -11,7 +11,7 @@ pub type URegs = libc::user_regs_struct;
 /// Read the tracee's registers (x86_64: PTRACE_GETREGS, a single struct copy).
 pub fn getregs(tid: i32) -> URegs {
     // SAFETY: zeroed POD; PTRACE_GETREGS fills it for a stopped tracee.
-    let mut r: URegs = unsafe { std::mem::zeroed() };
+    let mut r: URegs = unsafe { core::mem::zeroed() };
     unsafe {
         libc::ptrace(
             libc::PTRACE_GETREGS,

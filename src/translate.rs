@@ -14,7 +14,17 @@
 //! (real host fds here; easyrt `FsSession` on easyos).
 
 use crate::trap::{Action, Regs, Trap};
-use std::collections::HashMap;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use alloc::string::String;
+use alloc::vec;
+
+/// Debug tracing — only under the `std` feature (base-linux). In no_std builds the
+/// whole guard compiles away. Usage: `trace_msg!(...)` prints if $trace_env is set.
+#[cfg(feature = "std")]
+macro_rules! trace_on { ($n:expr) => { std::env::var_os($n).is_some() }; }
+#[cfg(not(feature = "std"))]
+macro_rules! trace_on { ($n:expr) => { false }; }
 
 /// Linux syscall numbers we translate. These are the **x86_64** numbers
 /// (`asm/unistd_64.h`) — the target of phase 1. aarch64/riscv64 use *different*
@@ -132,7 +142,10 @@ pub fn remap_path(rootfs: Option<&str>, path: &[u8]) -> Vec<u8> {
 }
 
 fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(-1).abs()
+    // Read errno directly (no std::io::Error). errno is a per-thread C int; the
+    // libc crate exposes __errno_location on Linux/glibc+musl. This keeps the core
+    // free of std for the easyos (no_std) backend port.
+    unsafe { *libc::__errno_location() }.abs()
 }
 
 /// The translation state: guest-fd table + console + fs backend.
@@ -140,7 +153,7 @@ pub struct Linuxulator<C: Console, F: FileSys> {
     pub console: C,
     pub fs: F,
     /// guest fd number -> host fd. Guest fds are allocated from `first_guest_fd`.
-    fds: HashMap<u64, i32>,
+    fds: BTreeMap<u64, i32>,
     /// native mode (base-linux): guest is a real Linux process, pass syscalls through
     /// and only intercept exit. false = full fd/ABI translation (easyos backend).
     native: bool,
@@ -152,13 +165,13 @@ pub struct Linuxulator<C: Console, F: FileSys> {
 
 impl<C: Console, F: FileSys> Linuxulator<C, F> {
     pub fn new(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), native: false, guest: &crate::guest::linux::Linux, rootfs: None }
+        Linuxulator { console, fs, fds: BTreeMap::new(), native: false, guest: &crate::guest::linux::Linux, rootfs: None }
     }
 
     /// Base-linux mode: the guest runs natively; only `exit` is intercepted. Use this
     /// when the guest is a real Linux process (ptrace backend on a Linux host).
     pub fn new_native(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), native: true, guest: &crate::guest::linux::Linux, rootfs: None }
+        Linuxulator { console, fs, fds: BTreeMap::new(), native: true, guest: &crate::guest::linux::Linux, rootfs: None }
     }
 
     /// Resolve a guest fd to a host fd. The standard fds 0/1/2 pass straight
@@ -231,7 +244,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         // Map the guest's syscall number to a semantic Op via its ABI table; unknown
         // numbers become Passthrough. The same core then serves every Unix guest.
         let op = self.guest.op(regs.nr).unwrap_or(crate::guest::Op::Passthrough);
-        if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] nr={:#x} op={:?}", regs.nr, op); }
+        if trace_on!("LU_TRACE") { #[cfg(feature="std")] eprintln!("[ux] nr={:#x} op={:?}", regs.nr, op); }
         match op {
             crate::guest::Op::Write => {
                 let gfd = regs.a[0];
@@ -239,7 +252,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let len = regs.a[2] as usize;
                 let mut cap = vec![0u8; len.min(64 * 1024)];
                 let got = trap.read_mem(ptr, &mut cap);
-                if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] WRITE fd={} ptr={:#x} len={} got={} first={:?}", gfd, ptr, len, got, &cap[..got.min(16)]); }
+                if trace_on!("LU_TRACE") { #[cfg(feature="std")] eprintln!("[ux] WRITE fd={} ptr={:#x} len={} got={}", gfd, ptr, len, got); }
                 // fd 1/2 -> console; any file fd -> the mapped host fd.
                 if gfd == 1 || gfd == 2 {
                     self.console.write(gfd, &cap[..got]);
@@ -419,7 +432,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let start = rd(0); let arg = rd(8);
                 let stack_base = rd(16); let stack_size = rd(24);
                 let tls = rd(32);
-                if std::env::var_os("UX_FAKE_THREAD").is_some() { Action::Return(0) } else { Action::ThreadCreate { entry: start, arg, stack_top: stack_base + stack_size, tls } }
+                Action::ThreadCreate { entry: start, arg, stack_top: stack_base + stack_size, tls }
             }
             // _umtx_op(obj, op, val, uaddr1, ut): translate WAIT/WAKE to Linux futex.
             // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
@@ -614,7 +627,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         } else {
                             // SAFETY: raw fcntl(2) with a scalar argument.
                             let r = unsafe { libc::fcntl(hfd, cmd, arg) };
-                            if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] fcntl gfd={} hfd={} cmd={} -> r={} errno={}", gfd,hfd,cmd,r,errno()); }
+                            if trace_on!("LU_TRACE") { #[cfg(feature="std")] eprintln!("[ux] fcntl gfd={} hfd={} cmd={} -> r={}", gfd,hfd,cmd,r); }
                             if r < 0 {
                                 Action::Return((-(errno() as i64)) as u64)
                             } else {

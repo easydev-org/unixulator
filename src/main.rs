@@ -14,11 +14,10 @@
 //!   * **translate** (easyos): full fd-table + ABI emulation, since easyos has no
 //!     Linux kernel underneath. Selected with `--translate` (or on the easyos backend).
 
-mod arch;
-mod guest;
+extern crate alloc;
+// Core modules come from the library crate (shared with the easyos backend).
+use unixulator::{arch, guest, translate, trap};
 mod backend;
-mod translate;
-mod trap;
 
 use backend::ptrace::PtraceTrap;
 use translate::{HostConsole, HostFs, Linuxulator};

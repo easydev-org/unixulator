@@ -6,9 +6,20 @@ description = "easyos binary-compat layer: run unmodified Linux ELF binaries by 
 license = "Apache-2.0"
 repository = "https://github.com/easydev-org/unixulator"
 
+[lib]
+name = "unixulator"
+path = "src/lib.rs"
+
 [[bin]]
 name = "unixulator"
 path = "src/main.rs"
+
+[features]
+# `std` (default): the translate core is linked with std, used by the ptrace
+# (base-linux) binary. Build with `--no-default-features` for the no_std core
+# that the easyos backend links (uses alloc only; env/eprintln tracing compile out).
+default = ["std"]
+std = []
 
 [dependencies]
 libc = "0.2"
