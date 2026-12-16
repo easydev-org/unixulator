@@ -159,7 +159,9 @@ impl Trap for EasyosTrap {
             let act = on_entry(self, &mut r);
             match act {
                 Action::Exit(code) => {
-                    let _ = e::sup_set_ret(self.tid, 0);
+                    // Do NOT resume the guest: it asked to exit, so leave it parked
+                    // (the kernel tears it down when the supervisor returns). Resuming
+                    // would run it past exit() into garbage.
                     return code;
                 }
                 Action::Return(v) => {

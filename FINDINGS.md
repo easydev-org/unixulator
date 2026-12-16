@@ -348,3 +348,28 @@ Works for openbsd (3-arg pthread_create) and illumos/solaris (4-arg via -DG_PTHR
 ### Objective status
 "Go-built apps for linux + four BSDs + solaris/illumos all run on the compat layer" —
 **MET**: 7/7. Plus static+libc 7/7 and freestanding 7/7 as additional coverage.
+
+## easyos backend & the kernel resume-handshake blocker (2026-12 tenth pass)
+
+The no_std easyos backend (src/backend/easyos_no_std.rs) runs a guest in qemu+easyos:
+write works end-to-end (HELLO-FROM-EASYOS-GUEST). Extending it to a distribution's
+open→read→write chain exposed **two kernel bugs in syscall delegation** (filed as
+easy-os-kernel#6):
+
+1. **Missing return value.** After SUP_SET_RET, the supervisor's rax is not delivered
+   to the guest because `unix_set_ret_and_resume` sets `state=ST_RUNNABLE` while the
+   resume path applies the frame only when `state==ST_UNIX_SYSCALL`
+   (`unix_guest_frame` returns None). PoC (forked kernel, local): adding a
+   `unix_resume_ready` flag so the frame is applied on resume **does deliver rax**
+   (openat->%rax=3, was 257).
+
+2. **Back-to-back syscalls re-execute / fault.** Even with (1) fixed, consecutive
+   delegated syscalls re-run the previous one (two writes both print the first
+   string) or fault (#PF addr=0 on openat;read). The resume handshake must apply the
+   supervisor-updated frame AND advance RIP past `syscall` **exactly once per
+   SUP_SET_RET**, race-free. The flag variant, the advance-PC-in-set_ret variant, and
+   the advance-in-idt variant each fix one case and break another.
+
+So running a distribution on easyos needs a correct resume-handshake fix by the kernel
+owner. The unixulator side is ready: the backend + translate core compile no_std and
+will run the open→read→write case unchanged once #6's handshake lands.
