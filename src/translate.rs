@@ -175,11 +175,11 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         //    there is NO Linux kernel underneath and every syscall must be served by
         //    the supervisor (open/read/mmap/dup/... all synthesised).
         if self.native {
-            // Native: guest is a real Linux process; only intercept exit by guest ABI.
-            return match self.guest.op(regs.nr) {
-                Some(crate::guest::Op::Exit) | Some(crate::guest::Op::ExitGroup) => Action::Exit(regs.a[0] as i32),
-                _ => Action::Pass,
-            };
+            // Native: the guest is a real Linux process. Everything — including its
+            // exit_group — runs on the host kernel unchanged, so run() returns the
+            // guest's real exit status without us intervening.
+            let _ = regs;
+            return Action::Pass;
         }
         // Map the guest's syscall number to a semantic Op via its ABI table; unknown
         // numbers become Passthrough. The same core then serves every Unix guest.

@@ -77,5 +77,7 @@ pub fn all() -> &'static [&'static dyn GuestAbi] {
 
 /// Look up a guest by name (case-insensitive), defaulting to Linux.
 pub fn by_name(name: &str) -> Option<&'static dyn GuestAbi> {
+    // "solaris" and "illumos" are the same SVR4 ABI family — accept both.
+    if name.eq_ignore_ascii_case("solaris") { return Some(&illumos::Illumos); }
     all().iter().copied().find(|g| g.name().eq_ignore_ascii_case(name))
 }

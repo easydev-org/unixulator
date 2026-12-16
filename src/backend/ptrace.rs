@@ -198,12 +198,13 @@ impl Trap for PtraceTrap {
                             st.in_syscall = false;
                         }
                         Action::Exit(code) => {
-                            // The guest called exit/exit_group. Do NOT kill here: a
-                            // multithreaded guest issues exit_group on one thread and
-                            // the kernel tears the rest down; let all threads reach
-                            // their terminal stops and return the real code.
+                            // The translate path suppresses the guest's own exit syscall,
+                            // so tear the tracee down here and return the recorded code.
                             self.exit_code = Some(code);
                             self.threads.entry(tid).or_default().in_syscall = false;
+                            // SAFETY: we own the traced child; SIGKILL ends it now.
+                            unsafe { libc::kill(self.child.id() as i32, libc::SIGKILL); }
+                            return code;
                         }
                     }
                 } else {
