@@ -45,6 +45,71 @@ pub struct PtraceTrap {
 }
 
 
+/// Self-relocate a foreign static-PIE in the guest at exec time. A PIE exec'd with no
+/// PT_INTERP is not relocated by the Linux kernel, so its R_X86_64_RELATIVE relocs are
+/// unapplied and PLT/GOT jumps go to wrong addresses. Compute the load bias from
+/// (guest entry - e_entry) and add it to every RELATIVE reloc target.
+unsafe fn self_relocate_pie(tid: i32, path: &str, guest_entry: u64) {
+    use std::os::unix::fs::FileExt;
+    let f = match std::fs::File::open(path) { Ok(f) => f, Err(_) => return };
+    let mut eh = [0u8; 64];
+    if f.read_at(&mut eh, 0).unwrap_or(0) < 64 || &eh[0..4] != b"\x7fELF" || eh[4] != 2 { return; }
+    if u16::from_le_bytes([eh[16], eh[17]]) != 3 { return; } // ET_DYN only
+    let rd16 = |o: usize| u16::from_le_bytes([eh[o], eh[o+1]]) as u64;
+    let rd64 = |o: usize| u64::from_le_bytes([eh[o],eh[o+1],eh[o+2],eh[o+3],eh[o+4],eh[o+5],eh[o+6],eh[o+7]]);
+    let e_entry = rd64(24);
+    let e_phoff = rd64(32);
+    let e_phentsize = rd16(54);
+    let e_phnum = rd16(56);
+    let bias = guest_entry.wrapping_sub(e_entry);
+    let load_of = |va: u64| -> u64 {
+        for i in 0..e_phnum {
+            let mut ph = [0u8; 56];
+            if f.read_at(&mut ph, e_phoff + i * e_phentsize).unwrap_or(0) < 56 { break; }
+            if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) != 1 { continue; }
+            let p_off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+            let p_va  = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
+            let p_sz  = u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]);
+            if va >= p_va && va < p_va + p_sz { return p_off + (va - p_va); }
+        }
+        0
+    };
+    let mut dyn_va = 0u64; let mut dyn_sz = 0u64;
+    for i in 0..e_phnum {
+        let mut ph = [0u8; 56];
+        if f.read_at(&mut ph, e_phoff + i * e_phentsize).unwrap_or(0) < 56 { break; }
+        if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) == 2 {
+            dyn_va = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
+            dyn_sz = u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]);
+        }
+    }
+    if dyn_va == 0 { return; }
+    let dyn_off = load_of(dyn_va);
+    if dyn_off == 0 { return; }
+    let mut rela_va = 0u64; let mut rela_sz = 0u64;
+    for i in 0..(dyn_sz/16) as usize {
+        let mut d = [0u8; 16];
+        if f.read_at(&mut d, dyn_off + (i as u64)*16).unwrap_or(0) < 16 { break; }
+        let tag = u64::from_le_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]]);
+        let val = u64::from_le_bytes([d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]]);
+        if tag == 0 { break; }
+        if tag == 7 { rela_va = val; } else if tag == 8 { rela_sz = val; }
+    }
+    if rela_va == 0 || rela_sz == 0 { return; }
+    let rela_off = load_of(rela_va);
+    if rela_off == 0 { return; }
+    let poke = |a: u64, v: u64| { libc::ptrace(libc::PTRACE_POKEDATA, tid, a as *mut libc::c_void, v as *mut libc::c_void); };
+    for i in 0..(rela_sz/24) as usize {
+        let mut r = [0u8; 24];
+        if f.read_at(&mut r, rela_off + (i as u64)*24).unwrap_or(0) < 24 { break; }
+        let r_offset = u64::from_le_bytes([r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7]]);
+        let r_type = u64::from_le_bytes([r[8],r[9],r[10],r[11],r[12],r[13],r[14],r[15]]) as u32;
+        let addend = u64::from_le_bytes([r[16],r[17],r[18],r[19],r[20],r[21],r[22],r[23]]);
+        if r_type != 8 { continue; } // R_X86_64_RELATIVE
+        poke(bias.wrapping_add(r_offset), bias.wrapping_add(addend));
+    }
+}
+
 /// Rewrite the Linux initial-stack auxiliary vector to FreeBSD numbering in place,
 /// so a real FreeBSD libc/crt reads sane values (issue: BSD env shim). Walks
 /// argc/argv/envp then the auxv [type,val] pairs at `sp`. Linux AT_HWCAP(16) becomes
@@ -213,6 +278,12 @@ impl PtraceTrap {
                     // AT_* (AT_HWCAP, AT_PAGESZ, ...). Go binaries don't need it.
                     if !is_go && guest.eq_ignore_ascii_case("freebsd") {
                         fixup_freebsd_auxv(main_tid, argc_ptr);
+                    }
+                    // Foreign static-PIE (OpenBSD/DragonFly/illumos commonly ship these):
+                    // the Linux kernel doesn't apply R_X86_64_RELATIVE for an interp-less
+                    // ET_DYN, so apply them ourselves before the first instruction.
+                    if !is_go {
+                        self_relocate_pie(main_tid, prog, r.rip);
                     }
                 }
             }
