@@ -331,7 +331,7 @@ impl PtraceTrap {
                         r.rbx = ps;
                         r.rdx = 0;
                         r.rsp = argc_ptr;
-                    } else if is_go || guest.eq_ignore_ascii_case("openbsd") {
+                    } else if is_go || guest.eq_ignore_ascii_case("openbsd") || guest.eq_ignore_ascii_case("illumos") {
                         // Go runtime, and OpenBSD crt (which does `mov %rsp,%r12` and
                         // reads argc from (%r12)), need %rsp == argc_ptr; OpenBSD
                         // realigns its own stack after capturing r12.
