@@ -46,6 +46,11 @@ pub enum Action {
     /// in the guest's context (e.g. FreeBSD sysarch(SET_FSBASE) -> arch_prctl(SET_FS),
     /// which only affects the calling task's %fs).
     Syscall(u64, [u64; 6]),
+    /// Issue `nr`/`args` in the guest, then after it returns fill the mapped region
+    /// with `len` bytes read from the supervisor's host fd `hfd` at offset `off`.
+    /// This is how a file-backed mmap works when the guest has no fd for the file
+    /// (translate mode): map anonymous in the guest, then poke the file bytes in.
+    SyscallFill(u64, [u64; 6], i32, u64, u64),
     /// Like Syscall, but only the first `argc` argument registers are written; the
     /// rest are left untouched. Needed when translating a syscall whose target (e.g.
     /// arch_prctl) uses fewer args but the guest is still holding live values in the

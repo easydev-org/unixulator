@@ -195,8 +195,6 @@ pub fn remap_path(rootfs: Option<&str>, path: &[u8]) -> Vec<u8> {
     out
 }
 
-#[cfg(feature="std")]
-
 /// Convert a Linux amd64 `struct stat` (144 bytes) into a FreeBSD amd64 `struct stat`
 /// layout (216 bytes). ld.so/libc read st_size at FreeBSD offset 0x70, not Linux 0x30,
 /// so a raw Linux stat makes ld.so compute wrong mmap sizes. Linux offsets: dev0 ino8
@@ -224,6 +222,30 @@ pub fn linux_stat_to_freebsd(lin: &[u8; 144]) -> [u8; 216] {
     put64(&mut o, 120, r64(64)); // st_blocks
     put32(&mut o, 128, r32(56) as u32); // st_blksize
     o
+}
+
+/// Translate FreeBSD open(2) flags to Linux flags. The access mode (low 2 bits),
+/// O_CREAT(0x200), O_TRUNC(0x400), O_APPEND(0x8) coincide. The dangerous one is
+/// FreeBSD O_VERIFY(0x200000), which collides with Linux O_PATH(0x200000) and would
+/// make the fd unreadable (pread -> EBADF); strip FreeBSD-only bits and keep the
+/// Linux-known ones. (0x100000 O_CLOEXEC / 0x80000 O_DIRECTORY also match.)
+pub fn freebsd_open_flags_to_linux(flags: i32) -> i32 {
+    // FreeBSD O_*  -> Linux O_* (different bit values):
+    //   ACCMODE 0x3 keep; NONBLOCK 0x4->0x800; APPEND 0x8->0x400;
+    //   NOFOLLOW 0x100->0x20000; CREAT 0x200->0x40; TRUNC 0x400->0x200;
+    //   EXCL 0x800->0x80; DIRECTORY 0x20000->0x10000; CLOEXEC 0x100000->0x80000.
+    // FreeBSD O_VERIFY(0x200000) collides with Linux O_PATH(0x200000) and would make
+    // the fd unreadable, so it is dropped. SHLOCK/EXLOCK/EXEC are dropped too.
+    let mut l = flags & 0x3;
+    if flags & 0x4   != 0 { l |= 0x800; }
+    if flags & 0x8   != 0 { l |= 0x400; }
+    if flags & 0x100 != 0 { l |= 0x20000; }
+    if flags & 0x200 != 0 { l |= 0x40; }
+    if flags & 0x400 != 0 { l |= 0x200; }
+    if flags & 0x800 != 0 { l |= 0x80; }
+    if flags & 0x20000 != 0 { l |= 0x10000; }
+    if flags & 0x100000 != 0 { l |= 0x80000; }
+    l
 }
 
 #[cfg(feature="std")]
@@ -410,7 +432,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::Open => {
                 // open(path, flags, mode) == openat(AT_FDCWD, path, flags, mode).
                 let path_ptr = regs.a[0];
-                let flags = regs.a[1] as i32;
+                let mut flags = regs.a[1] as i32;
+                if self.guest.name().eq_ignore_ascii_case("freebsd") { flags = freebsd_open_flags_to_linux(flags); }
                 let path = Self::read_path(trap, path_ptr);
                 match self.fs.open(&path, flags) {
                     Ok(hfd) => Action::Return(self.map_in(hfd)),
@@ -420,7 +443,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::OpenAt => {
                 let dirfd = regs.a[0] as i64;
                 let path_ptr = regs.a[1];
-                let flags = regs.a[2] as i32;
+                let mut flags = regs.a[2] as i32;
+                if self.guest.name().eq_ignore_ascii_case("freebsd") { flags = freebsd_open_flags_to_linux(flags); }
                 let path0 = Self::read_path(trap, path_ptr);
                 let path = self.reroot(&path0);
                 // Only absolute paths + AT_FDCWD are handled for now; relative dirfd
@@ -818,7 +842,16 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                             f | MAP_ANONYMOUS
                         } else {
                             // FreeBSD/NetBSD/DragonFly/openbsd: ANON=0x1000 -> Linux 0x20.
-                            (flags & !0x1000u64) | MAP_ANONYMOUS
+                            // Also drop FreeBSD-only bits that Linux misreads:
+                            // MAP_GUARD(0x2000)->Linux MAP_LOCKED (EINVAL), NOCORE(0x40000),
+                            // NOSYNC(0x80000), STACK(0x400) is fine.
+                            {
+                                let mut f = (flags & !0x1000u64 & !0x2000u64 & !0x40000u64 & !0x80000u64) | MAP_ANONYMOUS;
+                                // An anonymous/guard reservation always needs PRIVATE or
+                                // SHARED on Linux (MAP_ANONYMOUS alone -> EINVAL).
+                                if f & (0x1 | 0x2) == 0 { f |= 0x2; }
+                                f
+                            }
                         };
                         Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], lflags, u64::MAX, regs.a[5]])
                     } else {
@@ -829,10 +862,13 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     match self.host_fd(gfd) {
                         Some(hfd) => {
                             if foreign {
-                                // Strip FreeBSD-only mmap flags that Linux rejects:
-                                // NOCORE(0x40000), NOSYNC(0x80000). Keep PRIVATE(2)/FIXED(0x10)/SHARED(1).
-                                let lf = flags & !0x40000u64 & !0x80000u64 & !0x1000u64;
-                                Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], lf, hfd as u64, regs.a[5]])
+                                // The guest has no fd for the file (translate mode owns it),
+                                // so a real file-backed mmap in the guest would fail
+                                // (-EBADF). Instead map anonymous PRIVATE in the guest, then
+                                // have the backend fill it from our fd at syscall-exit.
+                                let lf = 0x20u64 /*MAP_ANONYMOUS*/ | 0x2u64 /*MAP_PRIVATE*/ | (flags & 0x10); // keep FIXED
+                                let a = [regs.a[0], regs.a[1], regs.a[2], lf, u64::MAX, 0u64];
+                                Action::SyscallFill(9, a, hfd, regs.a[5], regs.a[1])
                             } else {
                                 let mut a = regs.a;
                                 a[4] = hfd as u64;

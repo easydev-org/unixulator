@@ -17,6 +17,9 @@ use std::process::{Child, Command};
 struct Thread {
     in_syscall: bool,
     suppress_ret: Option<u64>,
+    /// After the guest's next syscall returns, fill `len` bytes at the returned
+    /// address (rax) from supervisor host fd `hfd` at offset `off` (file-mmap emulation).
+    pending_fill: Option<(i32, u64, u64)>,
 }
 
 pub struct PtraceTrap {
@@ -206,7 +209,7 @@ impl PtraceTrap {
             );
         }
         let mut threads = HashMap::new();
-        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None });
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None });
         Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new() })
     }
 
@@ -268,7 +271,7 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None });
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None });
                     // If this clone came from an Action::ThreadCreate, point the new
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
@@ -437,6 +440,15 @@ impl Trap for PtraceTrap {
                             st.suppress_ret = Some(v);
                             st.in_syscall = false;
                         }
+                        Action::SyscallFill(nr, args, hfd, off, len) => {
+                            r.orig_rax = nr;
+                            r.rax = nr;
+                            crate::arch::cur::set_args(&mut r, args);
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.in_syscall = false;
+                            st.pending_fill = Some((hfd, off, len));
+                        }
                         Action::SetFs(base) => {
                             // x86_64 libc user_regs_struct carries fs_base; setting it
                             // and PTRACE_SETREGS installs the FS base for the tracee.
@@ -455,6 +467,29 @@ impl Trap for PtraceTrap {
                         }
                     }
                 } else {
+                    // Syscall-exit stop: if a file-mmap fill is pending, the guest's
+                    // anonymous mmap has now returned its address in rax; read the file
+                    // bytes via the supervisor's own fd and poke them into the guest.
+                    if let Some((hfd, off, len)) = self.threads.entry(tid).or_default().pending_fill.take() {
+                        let addr = r.rax;
+                        if (addr as i64) > 0 {
+                            let mut remaining = len as usize;
+                            let mut cur = off;
+                            let mut dst = addr;
+                            let mut buf = vec![0u8; 64 * 1024];
+                            while remaining > 0 {
+                                let want = remaining.min(buf.len());
+                                // SAFETY: pread from our host fd into a local buffer.
+                                let got = unsafe { libc::syscall(libc::SYS_pread64, hfd, buf.as_mut_ptr(), want, cur) };
+                                if got <= 0 { break; }
+                                let gotn = got as usize;
+                                self.write_mem(dst, &buf[..gotn]);
+                                dst += gotn as u64;
+                                cur += gotn as u64;
+                                remaining -= gotn;
+                            }
+                        }
+                    }
                     if let Some(v) = self.threads.entry(tid).or_default().suppress_ret.take() {
                         crate::arch::cur::set_ret(&mut r, v);
                         self.setregs(tid, &r);
