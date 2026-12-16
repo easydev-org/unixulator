@@ -488,7 +488,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let mut flags = regs.a[1] as i32;
                 if self.guest.name().eq_ignore_ascii_case("freebsd") { flags = freebsd_open_flags_to_linux(flags); }
                 let path = Self::read_path(trap, path_ptr);
-                match self.fs.open(&path, flags) {
+                let r = self.fs.open(&path, flags);
+                match r {
                     Ok(hfd) => Action::Return(self.map_in(hfd)),
                     Err(e) => Action::Return(e as u64),
                 }
@@ -674,19 +675,17 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // architecture/ISA queries the rtld wants; 0 for other cmds.
                 let cmd = regs.a[0]; let buf = regs.a[1]; let len = regs.a[2] as usize;
                 let s: &[u8] = match cmd {
-                    5 | 6 => b"amd64\0",          // SI_MACHINE / SI_ARCHITECTURE
-                    7 => b"amd64\0",               // SI_ISALIST
-                    1 => b"SunOS\0",               // SI_SYSNAME
-                    8 => b"i86pc\0",               // SI_PLATFORM
-                    3 => b"5.11\0",                // SI_RELEASE
-                    _ => b"\0",
+                    5 | 6 | 7 => b"amd64\x00".as_slice(),
+                    1 => b"SunOS\x00".as_slice(),
+                    8 => b"i86pc\x00".as_slice(),
+                    3 => b"5.11\x00".as_slice(),
+                    _ => b"\x00".as_slice(),
                 };
                 let n = s.len().min(len);
                 if buf != 0 && n > 0 { trap.write_mem(buf, &s[..n]); }
                 Action::Return(n as u64)
             }
             crate::guest::Op::Mprotect => {
-                if trace_on!("UX_MU"){#[cfg(feature="std")]eprintln!("[mprot] addr={:#x} len={:#x} prot={:#x}", regs.a[0], regs.a[1], regs.a[2]);}
                 let mut prot = regs.a[2];
                 // illumos/libc may mprotect(PROT_EXEC) expecting exec implies read; Linux
                 // PROT_EXEC alone is not readable (x86 needs read for exec anyway). Add READ.
@@ -761,7 +760,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             crate::guest::Op::Getrandom => Action::Syscall(318, regs.a),    // Linux getrandom
             crate::guest::Op::Brk => Action::Syscall(12, regs.a),           // Linux brk
-            crate::guest::Op::Munmap => { if trace_on!("UX_MU"){#[cfg(feature="std")]eprintln!("[munmap] addr={:#x} len={:#x}", regs.a[0], regs.a[1]);} Action::Syscall(11, regs.a) }        // Linux munmap
+            crate::guest::Op::Munmap => Action::Syscall(11, regs.a),        // Linux munmap
             // Foreign exit: re-issue as Linux exit_group so the kernel tears down all
             // threads after finishing (no abrupt SIGKILL race). Native Linux never
             // reaches here (it Passes).

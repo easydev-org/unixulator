@@ -567,3 +567,22 @@ can't be mounted here. self_relocate_pie is ready for static illumos PIE once a 
 obtainable. DragonFly/illumos Go targets run via the loader already.
 
 easyos: kernel #6 still OPEN (openat/read blocked). easyvm: unverified.
+
+## illumos rtld: mmapobj(127) is the library-loading wall (2026-12)
+
+illumos's rtld does NOT load shared libraries with mmap(115); it uses mmapobj(127)
+(mmobj(fd, flags, mmapobj_result_t *results, uint_t *nresults, void*)):
+  typedef struct { caddr_t mr_addr; size_t mr_msize; size_t mr_fsize;
+                   size_t mr_offset; uint_t mr_prot; uint_t mr_flags; } mmapobj_result_t;
+It maps the ELF object's PT_LOADs from the fd and fills the descriptor array.
+
+With the canonical syscall table + stat conversion + resolvepath + mprotect(PROT_EXEC adds
+READ), the extracted illumos 64-bit ksh now reaches real rtld operation: it opens
+/var/ld/64/ld.config, searches libumem.so.1 in /lib/64 etc., fstat's it, and then fails
+with "ld.so.1: ksh: fatal: .../libumem.so.1: unknown file type" — because mmapobj(127) is
+unimplemented (passes to the Linux kernel at nr 127 → garbage). Implementing mmapobj
+(multi-segment supervisor-side ELF mapping returning mmapobj_result_t[]) is the remaining
+piece to get illumos ksh producing output on base-linux. It is a bounded, well-specified
+supervisor operation (analogous to the FRB SyscallFill file-mmap work).
+
+5 distros still fully pass; UNIXULATOR_TESTS_PASS.
