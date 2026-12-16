@@ -276,7 +276,7 @@ impl PtraceTrap {
                         let envp_ptr = argv_ptr + (argc + 1) * 8;
                         let mut envc = 0u64;
                         while envc < 4096 && peek(envp_ptr + envc * 8) != 0 { envc += 1; }
-                        let ps = (argc_ptr - 0x100) & !0xf;
+                        let ps = (argc_ptr - 0x4000) & !0xf;
                         poke(ps, argv_ptr);       // ps_argvstr
                         poke(ps + 8, argc);       // ps_nargvstr
                         poke(ps + 16, envp_ptr);  // ps_envstr
@@ -479,7 +479,6 @@ impl Trap for PtraceTrap {
                     if std::env::var_os("LU_SIGTRACE").is_some() {
                         let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                         unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                        eprintln!("[pt] tid={} sig={} rip={:#x}", tid, sig, q.rip);
                     }
                     resume_sig = sig;
                     handle_syscall = false;
