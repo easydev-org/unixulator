@@ -51,6 +51,10 @@ pub enum Action {
     /// This is how a file-backed mmap works when the guest has no fd for the file
     /// (translate mode): map anonymous in the guest, then poke the file bytes in.
     SyscallFill(u64, [u64; 6], i32, u64, u64),
+    /// illumos mmapobj: map the ELF object in host fd `hfd` into the guest (one anonymous
+    /// region spanning its vaddr range, filled from the file), write mmapobj_result_t[] at
+    /// `res_ptr` and the entry count at `n_ptr`. Handled by the backend at syscall-exit.
+    Mmapobj(i32, u64, u64),
     /// Like Syscall, but only the first `argc` argument registers are written; the
     /// rest are left untouched. Needed when translating a syscall whose target (e.g.
     /// arch_prctl) uses fewer args but the guest is still holding live values in the

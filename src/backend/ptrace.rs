@@ -20,6 +20,10 @@ struct Thread {
     /// After the guest's next syscall returns, fill `len` bytes at the returned
     /// address (rax) from supervisor host fd `hfd` at offset `off` (file-mmap emulation).
     pending_fill: Option<(i32, u64, u64)>,
+    /// Pending illumos mmapobj: (host_fd, res_ptr, n_ptr, base_vaddr, span). At the
+    /// syscall-exit of the anon mmap that maps the whole span, the backend fills each
+    /// PT_LOAD from the file and writes mmapobj_result_t[].
+    pending_mmapobj: Option<(i32, u64, u64, u64, u64)>,
 }
 
 static STORE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -395,7 +399,7 @@ impl PtraceTrap {
             );
         }
         let mut threads = HashMap::new();
-        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None });
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None });
         Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos") })
     }
 
@@ -457,7 +461,7 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None });
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None });
                     // If this clone came from an Action::ThreadCreate, point the new
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
@@ -677,6 +681,45 @@ impl Trap for PtraceTrap {
                             st.in_syscall = false;
                             st.pending_fill = Some((hfd, off, len));
                         }
+                        Action::Mmapobj(hfd, res_ptr, n_ptr) => {
+                            // Parse the ELF header via pread on our host fd, find the
+                            // vaddr span of the PT_LOADs, then map one anonymous region
+                            // spanning it in the guest; fill happens at syscall-exit.
+                            let pread = |off: u64, buf: &mut [u8]| -> usize {
+                                let r = unsafe { libc::syscall(libc::SYS_pread64, hfd, buf.as_mut_ptr(), buf.len(), off) };
+                                if r <= 0 { 0 } else { r as usize }
+                            };
+                            let mut eh = [0u8; 64];
+                            if pread(0, &mut eh) >= 64 && eh[0]==0x7f && eh[1]==b'E' && eh[2]==b'L' && eh[3]==b'F' && eh[4] == 2 {
+                                let e_phoff = u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+                                let e_phentsize = u16::from_le_bytes([eh[54],eh[55]]) as u64;
+                                let e_phnum = u16::from_le_bytes([eh[56],eh[57]]) as u64;
+                                let mut lo = u64::MAX; let mut hi = 0u64;
+                                for i in 0..e_phnum {
+                                    let mut ph = [0u8; 56];
+                                    if pread(e_phoff + i*e_phentsize, &mut ph) < 56 { break; }
+                                    if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) != 1 { continue; }
+                                    let va = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
+                                    let msz = u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]);
+                                    if msz == 0 { continue; }
+                                    lo = lo.min(va & !0xfffu64); hi = hi.max((va + msz + 0xfff) & !0xfffu64);
+                                }
+                                if lo == u64::MAX { lo = 0; }
+                                let span = hi.saturating_sub(lo);
+                                // Anonymous PRIVATE mmap of [lo, hi) at a kernel-chosen base.
+                                r.orig_rax = 9; r.rax = 9;
+                                crate::arch::cur::set_args(&mut r, [0, span, 0x7, 0x22, u64::MAX, 0]);
+                                self.setregs(tid, &r);
+                                let st = self.threads.entry(tid).or_default();
+                                st.in_syscall = false;
+                                st.pending_mmapobj = Some((hfd, res_ptr, n_ptr, lo, span));
+                            } else {
+                                crate::arch::cur::suppress(&mut r, (-8i64) as u64);
+                                self.setregs(tid, &r);
+                                let st = self.threads.entry(tid).or_default();
+                                st.suppress_ret = Some((-8i64) as u64); st.in_syscall = false;
+                            }
+                        }
                         Action::SetFs(base) => {
                             // x86_64 libc user_regs_struct carries fs_base; setting it
                             // and PTRACE_SETREGS installs the FS base for the tracee.
@@ -717,6 +760,64 @@ impl Trap for PtraceTrap {
                                 remaining -= gotn;
                             }
                         }
+                    }
+                    if let Some((hfd, res_ptr, n_ptr, lo, span)) = self.threads.entry(tid).or_default().pending_mmapobj.take() {
+                        let base = r.rax; // guest addr of the anonymous region
+                        if (base as i64) > 0 {
+                            let pread = |off: u64, buf: &mut [u8]| -> usize {
+                                let rr = unsafe { libc::syscall(libc::SYS_pread64, hfd, buf.as_mut_ptr(), buf.len(), off) };
+                                if rr <= 0 { 0 } else { rr as usize }
+                            };
+                            let mut eh = [0u8; 64]; pread(0, &mut eh);
+                            let e_phoff = u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+                            let e_phentsize = u16::from_le_bytes([eh[54],eh[55]]) as u64;
+                            let e_phnum = u16::from_le_bytes([eh[56],eh[57]]) as u64;
+                            let mut results: Vec<[u64; 5]> = Vec::new(); // addr,msize,fsize,offset,prot|flags
+                            let mut buf = vec![0u8; 64 * 1024];
+                            for i in 0..e_phnum {
+                                let mut ph = [0u8; 56];
+                                if pread(e_phoff + i*e_phentsize, &mut ph) < 56 { break; }
+                                if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) != 1 { continue; }
+                                let p_off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+                                let p_va  = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
+                                let p_fsz = u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]);
+                                let p_msz = u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]);
+                                let p_flags = u32::from_le_bytes([ph[4],ph[5],ph[6],ph[7]]);
+                                if p_msz == 0 { continue; }
+                                let dst = base + (p_va - lo);
+                                // fill file-backed part
+                                let mut done = 0u64;
+                                while done < p_fsz {
+                                    let want = ((p_fsz - done) as usize).min(buf.len());
+                                    let got = pread(p_off + done, &mut buf[..want]);
+                                    if got == 0 { break; }
+                                    self.write_mem(dst + done, &buf[..got]);
+                                    done += got as u64;
+                                }
+                                // prot: PF_R=4 PF_W=2 PF_X=1 -> illumos PROT_READ=1 WRITE=2 EXEC=4
+                                let mut prot = 0u64;
+                                if p_flags & 4 != 0 { prot |= 1; }
+                                if p_flags & 2 != 0 { prot |= 2; }
+                                if p_flags & 1 != 0 { prot |= 4; }
+                                results.push([dst, p_msz, p_fsz, p_off, prot]);
+                            }
+                            // write mmapobj_result_t[]: mr_addr,msize,fsize,offset,prot(u32),flags(u32)
+                            for (k, rres) in results.iter().enumerate() {
+                                let mut rb = [0u8; 40];
+                                rb[0..8].copy_from_slice(&rres[0].to_le_bytes());
+                                rb[8..16].copy_from_slice(&rres[1].to_le_bytes());
+                                rb[16..24].copy_from_slice(&rres[2].to_le_bytes());
+                                rb[24..32].copy_from_slice(&rres[3].to_le_bytes());
+                                rb[32..36].copy_from_slice(&(rres[4] as u32).to_le_bytes());
+                                let fl = if k == 0 { 0x2u32 } else { 0u32 }; // MR_HDR_ELF on first
+                                rb[36..40].copy_from_slice(&fl.to_le_bytes());
+                                self.write_mem(res_ptr + (k as u64) * 40, &rb);
+                            }
+                            self.write_mem(n_ptr, &(results.len() as u32).to_le_bytes());
+                            let _ = span;
+                        }
+                        crate::arch::cur::set_ret(&mut r, 0);
+                        self.setregs(tid, &r);
                     }
                     if let Some(v) = self.threads.entry(tid).or_default().suppress_ret.take() {
                         crate::arch::cur::set_ret(&mut r, v);

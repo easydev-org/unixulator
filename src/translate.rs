@@ -692,6 +692,20 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if self.guest.name().eq_ignore_ascii_case("illumos") && prot & 0x4 != 0 { prot |= 0x1; }
                 Action::Syscall(10, [regs.a[0], regs.a[1], prot, regs.a[3], regs.a[4], regs.a[5]])
             }      // Linux mprotect
+            crate::guest::Op::LwpPrivate => {
+                // lwp_private(cmd, arg): 0=_LWP_SETPRIVATE(%fs=arg), 1=_LWP_GETPRIVATE(return %fs).
+                let cmd = regs.a[0];
+                if cmd == 0 { Action::Syscall(158, [0x1002, regs.a[1], 0, 0, 0, 0]) } // arch_prctl SET_FS
+                else { Action::Syscall(158, [0x1003, 0, 0, 0, 0, 0]) } // GET_FS (arg ptr in rsi unsupported; return 0)
+            }
+            crate::guest::Op::Mmapobj => {
+                // mmapobj(fd, flags, results, &nresults, arg) -> backend does the mapping.
+                let gfd = regs.a[0];
+                match self.host_fd(gfd) {
+                    Some(hfd) => Action::Mmapobj(hfd, regs.a[2], regs.a[3]),
+                    None => Action::Return((-9i64) as u64),
+                }
+            }
             crate::guest::Op::Resolvepath => {
                 // resolvepath(path, buf, bufsiz): copy path (as-is) into buf, return length.
                 let path_ptr = regs.a[0]; let buf = regs.a[1]; let cap = regs.a[2] as usize;

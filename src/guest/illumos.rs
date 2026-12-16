@@ -22,7 +22,7 @@ mod n {
     pub const CLOCK_GETTIME: u64 = 191; pub const SYSTEMINFO: u64 = 139; pub const MEMCNTL: u64 = 131;
     pub const STAT: u64 = 18; pub const LSTAT: u64 = 88; pub const GETPID: u64 = 20;
     pub const GETGID: u64 = 47; pub const GETDENTS: u64 = 81; pub const READLINK: u64 = 90;
-    pub const GETRANDOM: u64 = 126; pub const GETCWD: u64 = 229; pub const RESOLVEPATH: u64 = 209;
+    pub const GETRANDOM: u64 = 126; pub const GETCWD: u64 = 229; pub const RESOLVEPATH: u64 = 209; pub const MMAPOBJ: u64 = 127; pub const LWP_PRIVATE: u64 = 166;
     pub const SIGPROCMASK: u64 = 95; pub const SIGACTION: u64 = 98; pub const UNAME: u64 = 135;
     pub const PWRITE: u64 = 174; pub const MPROTECT: u64 = 116;
 }
@@ -56,6 +56,8 @@ impl GuestAbi for Illumos {
             x if x == n::SYSTEMINFO => Op::Systeminfo,
             x if x == n::MEMCNTL => Op::Mprotect,
             x if x == n::RESOLVEPATH => Op::Resolvepath,
+            x if x == n::MMAPOBJ => Op::Mmapobj,
+            x if x == n::LWP_PRIVATE => Op::LwpPrivate,
             x if x == n::MPROTECT => Op::Mprotect,
             x if x == n::STAT => Op::Stat,
             x if x == n::LSTAT => Op::Stat,

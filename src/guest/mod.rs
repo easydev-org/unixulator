@@ -43,6 +43,10 @@ pub enum Op {
     Getcwd,
     /// illumos resolvepath(path, buf, bufsiz): copy the path into buf, return its length.
     Resolvepath,
+    /// illumos mmapobj(fd, flags, results, &nresults, arg): map an ELF object's PT_LOADs.
+    Mmapobj,
+    /// illumos lwp_private(cmd, arg): cmd 0=SETPRIVATE(%fs=arg), 1=GETPRIVATE(return %fs).
+    LwpPrivate,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).
     SetFsTcb,
     /// BSD `__syscall(nr, args...)` indirect gate: re-dispatch a[0] as the real nr.
