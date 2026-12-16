@@ -361,6 +361,13 @@ impl PtraceTrap {
                     // AT_* (AT_HWCAP, AT_PAGESZ, ...). Go binaries don't need it.
                     if guest.eq_ignore_ascii_case("illumos") {
                         augment_illumos_auxv(main_tid, argc_ptr);
+                        // %fs must point at mapped memory: `mov %fs:0,%rax` reads the
+                        // ulwp self-ptr; a zeroed region => 0 => libc's graceful no-tcb path.
+                        let tcb = (argc_ptr - 0x8000) & !0xf;
+                        let poke = |a:u64,v:u64| unsafe { libc::ptrace(libc::PTRACE_POKEDATA, main_tid, a as *mut libc::c_void, v as *mut libc::c_void); };
+                        for i in 0..2048u64 { poke(tcb + i*8, 0); }  // 16 KiB: covers ulwp_t %fs:offsets (~0x2980)
+                        r.fs_base = tcb;
+                        unsafe { libc::ptrace(libc::PTRACE_SETREGS, main_tid, 0 as *mut libc::c_void, &r as *const _ as *mut libc::c_void); }
                     }
                     if !is_go && guest.eq_ignore_ascii_case("freebsd") {
                         fixup_freebsd_auxv(main_tid, argc_ptr);
@@ -574,8 +581,7 @@ impl Trap for PtraceTrap {
                         if std::env::var_os("LU_SIGTRACE").is_some() {
                             let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                             unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                            { let mut si: libc::siginfo_t = unsafe{std::mem::zeroed()};
-   unsafe{ if libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void)>=0 { eprintln!("[pt] rip={:#x} si_addr={:#x} code={}", q.rip, si.si_addr() as usize, si.si_code); } } }
+                            eprintln!("[pt] tid={} sig={} rip={:#x}", tid, sig, q.rip);
                         }
                         resume_sig = sig;
                     }
@@ -822,6 +828,7 @@ impl Trap for PtraceTrap {
                                 if dyn_sz > 0 {
                                     let ndyn = (dyn_sz / 16) as usize;
                                     let mut rela_va = 0u64; let mut rela_sz = 0u64;
+                                    let mut symtab_va = 0u64;
                                     let mut d = [0u8; 16];
                                     for i in 0..ndyn {
                                         if pread(dyn_off + (i as u64)*16, &mut d) < 16 { break; }
@@ -830,40 +837,78 @@ impl Trap for PtraceTrap {
                                         if tag == 0 { break; }
                                         if tag == 7 { rela_va = val; }       // DT_RELA
                                         else if tag == 8 { rela_sz = val; }  // DT_RELASZ
+                                        else if tag == 6 { symtab_va = val; } // DT_SYMTAB
                                     }
-                                    if rela_va != 0 && rela_sz != 0 {
-                                        // rela_va is a vaddr; find its file offset via PT_LOADs
-                                        // (same mapping used for segment fill: file offset).
-                                        let mut rela_off = 0u64;
+                                    // vaddr -> file offset helper (identity via PT_LOAD).
+                                    let va2off = |va: u64| -> Option<u64> {
                                         for i in 0..e_phnum {
                                             let mut ph = [0u8; 56];
-                                            if pread(e_phoff + i*e_phentsize, &mut ph) < 56 { break; }
+                                            if pread(e_phoff + i*e_phentsize, &mut ph) < 56 { return None; }
                                             if u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]) != 1 { continue; }
                                             let p_off = u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
                                             let p_va  = u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]);
                                             let p_fsz = u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]);
-                                            if rela_va >= p_va && rela_va < p_va + p_fsz { rela_off = p_off + (rela_va - p_va); }
+                                            if va >= p_va && va < p_va + p_fsz { return Some(p_off + (va - p_va)); }
                                         }
+                                        None
+                                    };
+                                    let symtab_off = if symtab_va != 0 { va2off(symtab_va).unwrap_or(0) } else { 0 };
+                                    // Resolve a symbol's value: base+st_value for defined
+                                    // symbols; 0 (leave lazy for external, e.g. dlopen/_ld_libc
+                                    // which live in ld.so). Elf64_Sym is 24 bytes; st_value at +8.
+                                    let resolve_sym = |symidx: u32| -> u64 {
+                                        if symtab_off == 0 { return 0; }
+                                        let mut se = [0u8; 24];
+                                        if pread(symtab_off + (symidx as u64)*24, &mut se) < 24 { return 0; }
+                                        let st_value = u64::from_le_bytes([se[8],se[9],se[10],se[11],se[12],se[13],se[14],se[15]]);
+                                        let st_shndx = u16::from_le_bytes([se[6],se[7]]);
+                                        // Undefined (0) or SHN_ABS (0xfff1, e.g. dlopen/dlsym/
+                                        // _ld_libc which the rtld provides) are external -> 0,
+                                        // bound lazily to ld.so exports.
+                                        if st_shndx == 0 || st_shndx == 0xfff1 { 0 } else { base.wrapping_add(st_value) }
+                                    };
+                                    if rela_va != 0 && rela_sz != 0 {
+                                        let rela_off = va2off(rela_va).unwrap_or(0);
                                         if rela_off != 0 {
                                             let nrel = (rela_sz / 24) as usize;
                                             let mut rb2 = [0u8; 24];
                                             for i in 0..nrel {
                                                 if pread(rela_off + (i as u64)*24, &mut rb2) < 24 { break; }
                                                 let r_offset = u64::from_le_bytes([rb2[0],rb2[1],rb2[2],rb2[3],rb2[4],rb2[5],rb2[6],rb2[7]]);
-                                                let r_type = (u64::from_le_bytes([rb2[8],rb2[9],rb2[10],rb2[11],rb2[12],rb2[13],rb2[14],rb2[15]]) & 0xffff_ffff) as u32;
+                                                let r_info = u64::from_le_bytes([rb2[8],rb2[9],rb2[10],rb2[11],rb2[12],rb2[13],rb2[14],rb2[15]]);
+                                                let r_type = (r_info & 0xffff_ffff) as u32;
+                                                let r_sym = (r_info >> 32) as u32;
                                                 let addend = u64::from_le_bytes([rb2[16],rb2[17],rb2[18],rb2[19],rb2[20],rb2[21],rb2[22],rb2[23]]);
                                                 let target = base.wrapping_add(r_offset);
                                                 match r_type {
-                                                    // RELATIVE / (self-referencing) GLOB_DAT / JUMP_SLOT:
-                                                    // the addend is the symbol's st_value in this object.
-                                                    8 | 6 | 7 => {
-                                                        let val = base.wrapping_add(addend);
-                                                        self.write_mem(target, &val.to_le_bytes());
+                                                    // R_X86_64_RELATIVE: value = base + addend.
+                                                    8 => {
+                                                        self.write_mem(target, &base.wrapping_add(addend).to_le_bytes());
+                                                    }
+                                                    // GLOB_DAT (6): value = resolved symbol
+                                                    // address (defined -> base+st_value; external
+                                                    // -> 0, lazily bound by the rtld).
+                                                    6 => {
+                                                        let v = resolve_sym(r_sym);
+                                                        self.write_mem(target, &v.to_le_bytes());
+                                                    }
+                                                    // JUMP_SLOT (7): if the symbol is defined in
+                                                    // this object, bind base+st_value. If external
+                                                    // (dlopen/dlsym/_ld_libc live in ld.so), the file's
+                                                    // .got.plt slot already holds a .plt-stub vaddr; make
+                                                    // it absolute (base + that value) so lazy PLT works.
+                                                    7 => {
+                                                        let v = resolve_sym(r_sym);
+                                                        if v != 0 { self.write_mem(target, &v.to_le_bytes()); }
+                                                        else {
+                                                            let mut cur = [0u8; 8];
+                                                            self.read_mem(target, &mut cur);
+                                                            let raw = u64::from_le_bytes(cur);
+                                                            self.write_mem(target, &base.wrapping_add(raw).to_le_bytes());
+                                                        }
                                                     }
                                                     // DTPMOD64: TLS module id; this object is module 1.
-                                                    16 => {
-                                                        self.write_mem(target, &1u64.to_le_bytes());
-                                                    }
+                                                    16 => { self.write_mem(target, &1u64.to_le_bytes()); }
                                                     _ => {}
                                                 }
                                             }

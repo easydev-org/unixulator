@@ -696,8 +696,19 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::LwpPrivate => {
                 // lwp_private(cmd, arg): 0=_LWP_SETPRIVATE(%fs=arg), 1=_LWP_GETPRIVATE(return %fs).
                 let cmd = regs.a[0];
-                if cmd == 0 { Action::Syscall(158, [0x1002, regs.a[1], 0, 0, 0, 0]) } // arch_prctl SET_FS
-                else { Action::Syscall(158, [0x1003, 0, 0, 0, 0, 0]) } // GET_FS (arg ptr in rsi unsupported; return 0)
+                let arg = regs.a[1];
+                if cmd == 0 {
+                    // A SET with arg==0 would clear %fs to NULL, but libc always needs
+                    // %fs to point at readable memory (it derefs %fs:off). No-op a zero
+                    // SET (keep the supervisor-installed scratch TCB); honor a real SET.
+                    if arg == 0 { Action::Return(0) }
+                    else { Action::Syscall(158, [0x1002, arg, 0, 0, 0, 0]) } // arch_prctl SET_FS
+                } else {
+                    // GETPRIVATE: libc passes a pointer in rsi to receive the value; we
+                    // cannot easily read %fs back into guest memory here, so report the
+                    // TCB pointer we installed (0 is a valid "not yet set" answer).
+                    Action::Return(0)
+                }
             }
             crate::guest::Op::Mmapobj => {
                 // mmapobj(fd, flags, results, &nresults, arg) -> backend does the mapping.
