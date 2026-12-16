@@ -44,6 +44,17 @@ if [ -x /usr/bin/tr ]; then
     if [ "$b" = "$l" ]; then pass=$((pass+1)); echo "[dy]   OK coreutils-tr"; else fail=$((fail+1)); failed="$failed\n  FAIL tr: [$b] vs [$l]"; fi
 fi
 
+# exec-chain + shell script + pipe (regression for PTRACE_O_TRACEEXEC):
+if [ -x /usr/bin/gzip ] && [ -x /usr/bin/gunzip ] && [ -x /usr/bin/gzip ]; then
+    echo "hello" > /tmp/dy_g.txt
+    /usr/bin/gzip -c /tmp/dy_g.txt > /tmp/dy_g.gz
+    b=$(/usr/bin/gunzip -c /tmp/dy_g.gz); l=$("$LU" /usr/bin/gunzip -c /tmp/dy_g.gz)
+    if [ "$b" = "$l" ]; then pass=$((pass+1)); echo "[dy]   OK gunzip-exec-chain"; else fail=$((fail+1)); failed="$failed\n  FAIL gunzip: [$b] vs [$l]"; fi
+fi
+# a shell script with an `exec` builtin (forces PTRACE_EVENT_EXEC)
+printf '#!/bin/sh\nexec /usr/bin/echo script-exec-ok\n' > /tmp/dy_sc.sh; chmod +x /tmp/dy_sc.sh
+b=$(/tmp/dy_sc.sh); l=$("$LU" /tmp/dy_sc.sh)
+if [ "$b" = "$l" ]; then pass=$((pass+1)); echo "[dy]   OK shell-exec-script"; else fail=$((fail+1)); failed="$failed\n  FAIL shell-exec: [$b] vs [$l]"; fi
 [ -x /usr/bin/git ] && { g="$("$LU" /usr/bin/git --version 2>&1)"; case "$g" in git\ version*) pass=$((pass+1)); echo "[dy]   OK git-version ($g)";; *) fail=$((fail+1)); failed="$failed\n  FAIL git-version: $g";; esac; }
 
 echo "[dy] pass=$pass fail=$fail skip=$skip"

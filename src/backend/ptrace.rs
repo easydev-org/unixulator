@@ -67,7 +67,8 @@ impl PtraceTrap {
                 (libc::PTRACE_O_TRACESYSGOOD
                     | libc::PTRACE_O_TRACECLONE
                     | libc::PTRACE_O_TRACEFORK
-                    | libc::PTRACE_O_TRACEVFORK) as *mut libc::c_void,
+                    | libc::PTRACE_O_TRACEVFORK
+                    | libc::PTRACE_O_TRACEEXEC) as *mut libc::c_void,
             );
         }
         let mut threads = HashMap::new();
@@ -135,6 +136,28 @@ impl Trap for PtraceTrap {
                     }
                     self.threads.entry(new_tid as i32).or_default();
                     // This thread is NOT at a syscall boundary; keep its phase, resume.
+                    handle_syscall = false;
+                } else if event == libc::PTRACE_EVENT_EXEC {
+                    // The tracee completed an execve; its registers/address space are
+                    // the new image's. This stop carries a plain SIGTRAP (not SIGTRAP|
+                    // 0x80), so it must NOT be forwarded as a signal (doing so kills
+                    // the freshly-exec'd program). If a non-leader thread called exec,
+                    // its tid becomes the thread-group id; re-key our per-thread state.
+                    let mut former = 0i64;
+                    unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_GETEVENTMSG,
+                            tid,
+                            0 as *mut libc::c_void,
+                            &mut former as *mut _ as *mut libc::c_void,
+                        );
+                    }
+                    if former != 0 && former as i32 != tid {
+                        if let Some(st) = self.threads.remove(&(former as i32)) {
+                            self.threads.insert(tid, st);
+                        }
+                    }
+                    self.threads.entry(tid).or_default().in_syscall = true;
                     handle_syscall = false;
                 } else if event == libc::PTRACE_EVENT_STOP || sig == libc::SIGSTOP {
                     // New-thread initial stop (ptrace attach of a cloned thread): it
