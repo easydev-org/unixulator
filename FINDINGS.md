@@ -604,3 +604,19 @@ mapped to arch_prctl SET/GET_FS; remaining is the exact TLS-capability signal th
 at startup (likely a sysconfig capability or AT_SUN_LDDATA semantics). DISTRO_ILLUMOS_PENDING.
 
 5 distros still fully pass; UNIXULATOR_TESTS_PASS.
+
+## illumos: RELATIVE relocs in mmapobj cleared the TLS gate; symbol+TLS-module relocs next (2026-12)
+
+mmapobj is the kernel ELF loader and applies R_X86_64_RELATIVE itself (ld.so.1 does not
+re-relocate mmapobj objects). Adding that to the mmapobj handler made libc's RTLDINFO
+capability pointers valid, so lml->lm_lcs[CI_TLS_STATMOD] is now established and the
+"TLS support is unavailable" abort is GONE — the rtld proceeds into libc's own init.
+
+Next: libc still has 44 R_X86_64_GLOB_DAT + 22 R_X86_64_JUMP_SLOT + 1 R_X86_64_DTPMOD
+(TLS module) relocations that require (a) the rtld's symbol binding of the mmapobj-loaded
+object and (b) TLS module-id allocation. The current fault is a NULL deref inside libc's
+early capability/init path (si_addr=0), consistent with an unresolved GLOB_DAT/DTPMOD.
+This is the full dynamic-linker symbol+TLS-arena work — the same magnitude the FreeBSD
+rtld effort was. DISTRO_ILLUMOS_PENDING.
+
+State: 5 distros fully pass; illumos ksh loads+relocates its libraries and enters libc init.
