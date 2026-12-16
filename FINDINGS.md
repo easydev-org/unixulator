@@ -401,3 +401,41 @@ real FreeBSD distribution binary on base-linux (and, later, easyos).
 
 NetBSD/OpenBSD/DragonFly/illumos will each need the analogous per-OS environment shim
 (their libc/ld.so read their own sysctl/auxv conventions).
+
+## Status of the 6-distro-easyos objective (2026-12 final)
+
+What actually runs:
+- **Linux/Alpine** — base-linux only: DISTRO_LINUX_PASS 10/10 (shell, pipes, fork/exec,
+  tar). The only distribution that runs anywhere.
+- 7 Go targets — base-linux (not distributions).
+
+What does NOT run and why (each precisely located):
+- **easyos backend**: runs a write guest (HELLO-FROM-EASYOS-GUEST) only. openat/read
+  blocked by easy-os-kernel#6 (SUP_SET_RET resume handshake: rax not delivered +
+  back-to-back syscalls re-execute). Needs the kernel owner's fix; unixulator side is
+  ready.
+- **FreeBSD /bin/sh (real ld.so, dynamic)**: SIGFPE at ld.so+0x13ee7 `idiv %esi`,
+  %esi=0 (TLS/atfork value from absent FreeBSD auxv/sysctl). tools/gdyn.c maps
+  PT_LOADs + R_X86_64_RELATIVE + auxv (AT_PHNUM/PHENT now correct) and jumps into
+  ld.so, which then needs the full FreeBSD auxv set.
+- **FreeBSD static (real libc.a, my own build)**: past jemalloc's movaps crash (fixed by
+  per-binary entry %rsp==8 mod 16) but then a memcpy with src = the CPUID value
+  (0xbfebfbff) — FreeBSD libc's cpu_feature/envp init under a Linux-built stack.
+- **NetBSD /rescue (static)**: SIGSEGV in crt auxv handling (`mov 0x18(%rsi)` — rsi
+  from a stack/auxv layout Linux didn't build NetBSD's way).
+
+Root cause, unified: **every BSD's crt/libc startup assumes its own kernel's exact
+process environment** — initial-stack layout, full auxv with that OS's AT_* numbering
+and values, a sysctl/kern/hw page, and CPU-feature detection. unixulator does not yet
+emulate these. This is the prerequisite subsystem for any real BSD distribution binary
+(on base-linux and later easyos); it is bounded but substantial and per-OS.
+
+Improvements landed this pass (kept, tested):
+- per-binary entry %rsp convention (Go vs C crt) — fixes the jemalloc movaps crash for
+  FreeBSD static libc binaries.
+- tools/gdyn.c auxv AT_PHNUM/AT_PHENT correctness.
+- easyos backend exit no longer resumes the guest (was #PF after exit).
+
+Honest bottom line: the objective (6 distros on easyos, then easyvm) is NOT met. Two
+blocking dependencies remain: (a) kernel easy-os-kernel#6 for easyos syscall returns;
+(b) a per-OS BSD/illumos process-environment shim for real distribution binaries.
