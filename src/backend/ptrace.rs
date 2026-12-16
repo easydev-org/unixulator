@@ -351,6 +351,13 @@ impl Trap for PtraceTrap {
                             st.suppress_ret = Some(v);
                             st.in_syscall = false;
                         }
+                        Action::SetFs(base) => {
+                            // x86_64 libc user_regs_struct carries fs_base; setting it
+                            // and PTRACE_SETREGS installs the FS base for the tracee.
+                            r.fs_base = base;
+                            self.setregs(tid, &r);
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
                         Action::Exit(code) => {
                             // The translate path suppresses the guest's own exit syscall,
                             // so tear the tracee down here and return the recorded code.

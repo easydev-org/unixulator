@@ -207,3 +207,48 @@ This is a dedicated subsystem, tracked as future work, not a one-line fix.
   into libc init.
 - Go apps: linux+freebsd+netbsd+dragonfly run (4/7); openbsd/solaris/illumos Go
   binaries are dynamic+libc and need the loader subsystem above.
+
+## Dynamic-Go loader status (2026-12 sixth pass): openbsd Go reaches runtime.main
+
+Built `tools/guestld2.c`, a freestanding loader (guest syscall numbers) that runs as
+`unixulator --translate --guest openbsd guestld2 <go-elf>`. It does what a minimal
+dynamic linker needs for these Go binaries (which are ET_EXEC at 0x400000 with only
+R_X86_64_JUMP_SLOT relocs):
+
+- maps the Go ELF's PT_LOADs at their fixed vaddrs (page-aligned; the ELF64 Phdr has
+  u32 p_type/p_flags — reading them as u64 silently skips every segment),
+- binds each JUMP_SLOT to a built-in shim function by name (write/read/exit/mmap/
+  pread/sysctl/clock_gettime/pthread_* …),
+- sets %fs to a TLS block so the Go runtime's `g` slot at -8(%fs) is valid, and
+- jumps to the Go entry.
+
+Result: the **openbsd Go runtime now fully initialises** — it prints a real Go panic
+from `runtime.main()` as goroutine 1:
+
+```
+fatal error: nanotime returning zero
+goroutine 1 gp=… m=0 mp=0x597f60 [running, locked to thread]:
+  runtime.throw /usr/lib/go-1.26/src/runtime/panic.go
+```
+
+That is far past the old "SIGSEGV before any syscall". The remaining gap: Go's
+`libc_clock_gettime` call does not land on the shim symbol. The JUMP_SLOT GOT slot
+(readelf offset 0x58c588) is referenced by **zero instructions** — Go binds its libc
+calls through its own cgo/osinit machinery, not the standard PLT GOT, so patching the
+JIT-style `.rela.plt` slot does not intercept the call. Resolving this needs hooking
+Go's actual libc-call indirection (its `libcCall`/`osinit` symbol table), or providing
+a real libc.so the Go binary's own resolution finds.
+
+Infrastructure added this pass (host-neutral, committed):
+- `Action::SetFs(base)` — the ptrace backend sets %fs via PTRACE_SETREGS fs_base, for
+  guests with no FS-setting syscall (openbsd). Exposed as the unixulator-private
+  guest syscall `0x1000`.
+- clockid translation in `Op::ClockGettime`: openbsd CLOCK_MONOTONIC=3 -> Linux 1,
+  illumos SVR4 ids -> Linux, so a foreign runtime's nanotime gets real values. Verified
+  standalone: an openbsd `clock_gettime(87, MONOTONIC=3)` program returns
+  `r=0 sec=… nsec=…` (nonzero) under unixulator.
+- openbsd `PREAD=173` mapping.
+
+So: 4/7 Go run (linux/freebsd/netbsd/dragonfly); openbsd/solaris/illumos Go now
+*start their runtime and reach runtime.main* but still need the libc-call-binding hook
+above. This is the precise, bounded last step — not a syscall-translation gap.

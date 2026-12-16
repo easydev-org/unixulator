@@ -36,6 +36,8 @@ pub enum Op {
     ThrNew,
     /// NetBSD _lwp_setprivate(317): a0 = TLS pointer -> arch_prctl(SET_FS, a0).
     Settls,
+    /// unixulator-private: set %fs base from a0 (for guests with no FS syscall).
+    SetFs,
     /// NetBSD _lwp_create(309): ucontext* -> clone.
     LwpCreate,
     /// DragonFly lwp_create(495): lwpparams{start_func,arg,stack,...} -> clone.

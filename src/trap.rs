@@ -55,6 +55,10 @@ pub enum Action {
     Return(u64),
     /// Terminate the guest: the program called a translated exit.
     Exit(i32),
+    /// Set the guest's %fs base directly (the backend does PTRACE_SETREGS fs_base).
+    /// Needed when a guest has no FS-setting syscall (e.g. openbsd), but its runtime
+    /// (Go) stores g at -8(%fs) and needs a valid base.
+    SetFs(u64),
     /// Create a thread: the backend issues Linux clone(flags, stack_top, ...) and, at
     /// the resulting PTRACE_EVENT_CLONE, sets the new thread's RIP=entry and RDI=arg so
     /// it starts at `entry(arg)` on the supplied stack with the given TLS. Used to map

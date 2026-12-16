@@ -359,6 +359,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     r8: rd(0x58), r9: rd(0x60), r12: rd(0x78), tls: 0,
                 }
             }
+            crate::guest::Op::SetFs => Action::SetFs(regs.a[0]),
             crate::guest::Op::Settls => {
                 // netbsd _lwp_setprivate(ptr): %fs base = ptr. arch_prctl(SET_FS).
                 // Use SyscallN(argc=2) so R8/R9 (mp/g held across settls by lwp_tramp)
@@ -392,7 +393,25 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::Sigaction => Action::Return(0),              // accept, don't install
             // Time / entropy / addr-space: FreeBSD numbers differ from Linux; re-issue
             // as the Linux syscall (struct timespec/timespec are identical on amd64).
-            crate::guest::Op::ClockGettime => Action::Syscall(228, regs.a), // Linux clock_gettime
+            crate::guest::Op::ClockGettime => {
+                // Translate the guest's clockid to Linux's. FreeBSD/NetBSD are the
+                // same numbering as Linux (REALTIME=0, MONOTONIC=1..), but OpenBSD
+                // uses MONOTONIC=3 (vs Linux 1) and its UPTIME/others differ. Map the
+                // common ones so the Go runtime's nanotime() gets a real monotonic
+                // value instead of a wrong clock (or 0).
+                let gid = regs.a[0];
+                let gname = self.guest.name();
+                let lid = if gname.eq_ignore_ascii_case("openbsd") {
+                    match gid { 3 => 1u64, 4 => 2, 5 => 5, 6 => 6, _ => gid } // MONOTONIC->1, UPTIME->2, ...
+                } else if gname.eq_ignore_ascii_case("solaris") || gname.eq_ignore_ascii_case("illumos") {
+                    // illumos: REALTIME=3, MONOTONIC=4, ... (SVR4). Map to Linux.
+                    match gid { 3 => 0u64, 4 => 1, 5 => 2, _ => gid }
+                } else {
+                    gid
+                };
+                let mut a = regs.a; a[0] = lid;
+                Action::Syscall(228, a)
+            }
             crate::guest::Op::Getrandom => Action::Syscall(318, regs.a),    // Linux getrandom
             crate::guest::Op::Brk => Action::Syscall(12, regs.a),           // Linux brk
             crate::guest::Op::Munmap => Action::Syscall(11, regs.a),        // Linux munmap

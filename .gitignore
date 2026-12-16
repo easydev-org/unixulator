@@ -9,3 +9,4 @@ tests/easyos/probe.elf
 tests/easyos/serial.log
 tests/easyos/rawhi_embed.rs
 tools/guestld
+tools/guestld2

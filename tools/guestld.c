@@ -51,6 +51,9 @@ static u64 load_elf(const char*path, u64 bias, u64*entry, u64*phoff, u64*phnum, 
     if(fd<0) die("guestld: open failed\n");
     Ehdr eh; if(R(FB_pread,fd,(long)&eh,sizeof eh,0,0,0)!=(i64)sizeof eh) die("guestld: read eh\n");
     if(eh.e_ident[0]!=0x7f||eh.e_ident[1]!='E') die("guestld: not ELF\n");
+    { char m[48]; int k=0; const char*pre="[re] phnum="; for(const char*q=pre;*q;q++)m[k++]=*q;
+      unsigned v=eh.e_phnum; m[k++]="0123456789abcdef"[(v>>4)&15]; m[k++]="0123456789abcdef"[v&15]; m[k++]='\n';
+      R(FB_write,2,(long)m,k,0,0,0); }
     u64 base=~0ull, dyn=0, dynsz=0;
     for(int i=0;i<eh.e_phnum;i++){
         Phdr ph; R(FB_pread,fd,(long)&ph,sizeof ph, eh.e_phoff+(u64)i*eh.e_phentsize,0,0);
