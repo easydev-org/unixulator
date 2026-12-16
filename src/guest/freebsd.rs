@@ -21,7 +21,7 @@ mod n {
     pub const CLOSE: u64 = 6; pub const LSEEK: u64 = 199; pub const PREAD: u64 = 475; pub const SYSARCH: u64 = 165;
     pub const SIGALTSTACK: u64 = 53; pub const SIGPROCMASK: u64 = 340; pub const SIGACTION: u64 = 416;
     pub const THR_NEW: u64 = 455; pub const GETRLIMIT: u64 = 194; pub const SETRLIMIT: u64 = 195; pub const SYSCTL: u64 = 202; pub const UMTX_OP: u64 = 454; pub const GETPID: u64 = 20; pub const GETPPID: u64 = 39; pub const GETUID: u64 = 24; pub const GETEUID: u64 = 25; pub const GETGID: u64 = 47; pub const GETEGID: u64 = 43;
-    pub const PWRITE: u64 = 476; pub const EXIT: u64 = 1; pub const FSTAT: u64 = 189;
+    pub const PWRITE: u64 = 476; pub const EXIT: u64 = 1; pub const FSTAT: u64 = 189; pub const FSTAT_NEW: u64 = 551; pub const FSTATAT_NEW: u64 = 552;
     pub const FTRUNCATE: u64 = 480; pub const FSYNC: u64 = 95; pub const FCNTL: u64 = 92;
     pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const IOCTL: u64 = 54;
     pub const GETDIRENTRIES: u64 = 272; pub const FSTATAT: u64 = 493;
@@ -62,6 +62,7 @@ impl GuestAbi for FreeBsd {
             x if x == n::PWRITE => Op::Pwrite64,
             x if x == n::EXIT => Op::Exit,
             x if x == n::FSTAT => Op::Fstat,
+            x if x == n::FSTAT_NEW => Op::Fstat,
             x if x == n::FSTATAT => Op::Newfstatat,
             x if x == n::GETDIRENTRIES => Op::Getdents64, // FreeBSD getdirentries ~ getdents
             x if x == n::FTRUNCATE => Op::Ftruncate,
