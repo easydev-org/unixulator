@@ -1,19 +1,36 @@
-//! base-linux backend: a `PTRACE_SYSCALL` supervisor over a native Linux guest.
+//! base-linux backend: a `PTRACE_SYSCALL` supervisor over a native Linux
+//! guest, following **all threads** (`PTRACE_O_TRACECLONE`) so a multi-threaded
+//! guest has every thread's syscalls translated — not just the main one.
 //!
 //! The guest is exec'd as an ordinary Linux process (an unmodified ELF). We
 //! `PTRACE_TRACEME` it before exec, trace every syscall entry/exit, and translate.
 //! This is the base-linux analogue of the easyos `SET_SUPERVISOR` path.
 
 use crate::trap::{Action, Regs, Trap};
+use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 
-pub struct PtraceTrap {
-    child: Child,
-    /// True between a syscall entry and its matching exit stop.
+/// Per-thread supervisor state. Each traced thread has its own entry/exit phase
+/// and pending suppressed return value (they do not share a syscall boundary).
+#[derive(Default)]
+struct Thread {
     in_syscall: bool,
-    /// Set when we suppressed a syscall: the value to force into rax at the exit stop.
     suppress_ret: Option<u64>,
+}
+
+pub struct PtraceTrap {
+    /// Kept so the guest process is reaped/owned for our lifetime (its pid/threads
+    /// are driven via ptrace, not the `Child` API, but dropping it releases the slot).
+    #[allow(dead_code)]
+    child: Child,
+    /// tid -> per-thread state. All threads are traced (TRACECLONE/FORK/VFORK).
+    threads: HashMap<i32, Thread>,
+    /// The registered "current" tid for the Trap::read_mem/write_mem calls that
+    /// happen while handling a syscall on that thread.
+    cur: i32,
+    /// Exit code once the whole process group has exited.
+    exit_code: Option<i32>,
 }
 
 impl PtraceTrap {
@@ -38,31 +55,33 @@ impl PtraceTrap {
             });
         }
         let child = cmd.spawn()?;
+        let main_tid = child.id() as i32;
         let mut status = 0i32;
-        // SAFETY: valid pid, valid status pointer. First stop is the exec trap.
+        // SAFETY: valid tid, valid status pointer. First stop is the exec trap.
         unsafe {
-            libc::waitpid(child.id() as i32, &mut status, 0);
+            libc::waitpid(main_tid, &mut status, 0);
             libc::ptrace(
                 libc::PTRACE_SETOPTIONS,
-                child.id() as i32,
+                main_tid,
                 0 as *mut libc::c_void,
-                libc::PTRACE_O_TRACESYSGOOD as *mut libc::c_void,
+                (libc::PTRACE_O_TRACESYSGOOD
+                    | libc::PTRACE_O_TRACECLONE
+                    | libc::PTRACE_O_TRACEFORK
+                    | libc::PTRACE_O_TRACEVFORK) as *mut libc::c_void,
             );
         }
-        Ok(PtraceTrap { child, in_syscall: true, suppress_ret: None })
+        let mut threads = HashMap::new();
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None });
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None })
     }
 
-    fn pid(&self) -> i32 {
-        self.child.id() as i32
-    }
-
-    fn getregs(&self) -> libc::user_regs_struct {
+    fn getregs(&self, tid: i32) -> libc::user_regs_struct {
         // SAFETY: zeroed POD; PTRACE_GETREGS fills it for a stopped tracee.
         let mut r: libc::user_regs_struct = unsafe { std::mem::zeroed() };
         unsafe {
             libc::ptrace(
                 libc::PTRACE_GETREGS,
-                self.pid(),
+                tid,
                 0 as *mut libc::c_void,
                 &mut r as *mut _ as *mut libc::c_void,
             );
@@ -70,11 +89,11 @@ impl PtraceTrap {
         r
     }
 
-    fn setregs(&self, r: &libc::user_regs_struct) {
+    fn setregs(&self, tid: i32, r: &libc::user_regs_struct) {
         unsafe {
             libc::ptrace(
                 libc::PTRACE_SETREGS,
-                self.pid(),
+                tid,
                 0 as *mut libc::c_void,
                 r as *const _ as *mut libc::c_void,
             );
@@ -87,67 +106,114 @@ impl Trap for PtraceTrap {
     where
         F: FnMut(&mut Self, &mut Regs) -> Action,
     {
+        // The main thread is stopped at exec; resume it to start the syscall stream.
+        unsafe {
+            libc::ptrace(libc::PTRACE_SYSCALL, self.cur, 0 as *mut libc::c_void, 0 as *mut libc::c_void);
+        }
         loop {
+            let mut status = 0i32;
+            // SAFETY: -1 = any traced child; valid status pointer.
+            let tid = unsafe { libc::waitpid(-1, &mut status, libc::__WALL) };
+            if tid < 0 {
+                return self.exit_code.unwrap_or(-1);
+            }
+            self.cur = tid;
+
+            // Default resume signal: 0 (continue). A real signal stop overrides it.
+            let mut resume_sig = 0i32;
+            let mut handle_syscall = true;
+
+            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
+                self.threads.remove(&tid);
+                if let Some(code) = self.terminal_code(status) {
+                    self.exit_code = Some(code);
+                }
+                if self.threads.is_empty() {
+                    return self.exit_code.unwrap_or(0);
+                }
+                continue; // dead thread: nothing to resume
+            }
+
+            if libc::WIFSTOPPED(status) {
+                let sig = libc::WSTOPSIG(status);
+                let event = (status >> 16) & 0xff;
+                if event == libc::PTRACE_EVENT_CLONE
+                    || event == libc::PTRACE_EVENT_FORK
+                    || event == libc::PTRACE_EVENT_VFORK
+                {
+                    let mut new_tid = 0i64;
+                    unsafe {
+                        libc::ptrace(
+                            libc::PTRACE_GETEVENTMSG,
+                            tid,
+                            0 as *mut libc::c_void,
+                            &mut new_tid as *mut _ as *mut libc::c_void,
+                        );
+                    }
+                    self.threads.entry(new_tid as i32).or_default();
+                    // This thread is NOT at a syscall boundary; keep its phase, resume.
+                    handle_syscall = false;
+                } else if event == libc::PTRACE_EVENT_STOP || sig == libc::SIGSTOP {
+                    // New-thread initial stop (ptrace attach of a cloned thread): it
+                    // starts before any syscall, so force entry phase and resume.
+                    self.threads.entry(tid).or_default().in_syscall = true;
+                    handle_syscall = false;
+                } else if sig == (libc::SIGTRAP | 0x80) {
+                    // syscall-stop: handled below.
+                } else {
+                    // A real signal (not a syscall stop): forward it.
+                    resume_sig = sig;
+                    handle_syscall = false;
+                }
+            }
+
+            if handle_syscall {
+                let mut r = self.getregs(tid);
+                let in_syscall = self.threads.entry(tid).or_default().in_syscall;
+                if in_syscall {
+                    let mut regs = Regs {
+                        nr: r.orig_rax,
+                        a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9],
+                        ret: 0,
+                    };
+                    match on_entry(self, &mut regs) {
+                        Action::Pass => {
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
+                        Action::Return(v) => {
+                            r.orig_rax = u64::MAX;
+                            r.rax = v;
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.suppress_ret = Some(v);
+                            st.in_syscall = false;
+                        }
+                        Action::Exit(code) => {
+                            // The guest called exit/exit_group. Do NOT kill here: a
+                            // multithreaded guest issues exit_group on one thread and
+                            // the kernel tears the rest down; let them reach their
+                            // terminal stops so we reap them and return the real code.
+                            self.exit_code = Some(code);
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
+                    }
+                } else {
+                    if let Some(v) = self.threads.entry(tid).or_default().suppress_ret.take() {
+                        r.rax = v;
+                        self.setregs(tid, &r);
+                    }
+                    self.threads.entry(tid).or_default().in_syscall = true;
+                }
+            }
+
+            // Resume just this thread and loop to wait for the next event.
             unsafe {
                 libc::ptrace(
                     libc::PTRACE_SYSCALL,
-                    self.pid(),
+                    tid,
                     0 as *mut libc::c_void,
-                    0 as *mut libc::c_void,
+                    resume_sig as *mut libc::c_void,
                 );
-            }
-            let mut status = 0i32;
-            if unsafe { libc::waitpid(self.pid(), &mut status, 0) } < 0 {
-                return -1;
-            }
-            if libc::WIFEXITED(status) {
-                return libc::WEXITSTATUS(status);
-            }
-            if libc::WIFSIGNALED(status) {
-                return 128 + libc::WTERMSIG(status);
-            }
-            let sig = libc::WSTOPSIG(status);
-            if sig != (libc::SIGTRAP | 0x80) {
-                // Not a syscall stop: forward the signal and continue.
-                unsafe {
-                    libc::ptrace(
-                        libc::PTRACE_SYSCALL,
-                        self.pid(),
-                        0 as *mut libc::c_void,
-                        sig as *mut libc::c_void,
-                    );
-                }
-                continue;
-            }
-
-            let mut r = self.getregs();
-            if self.in_syscall {
-                let mut regs = Regs {
-                    nr: r.orig_rax,
-                    a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9],
-                    ret: 0,
-                };
-                match on_entry(self, &mut regs) {
-                    Action::Pass => {
-                        self.in_syscall = false;
-                    }
-                    Action::Return(v) => {
-                        // Suppress: orig_rax = -1 makes the kernel skip the call
-                        // (no effect); we overwrite rax with v at the exit stop.
-                        r.orig_rax = u64::MAX;
-                        r.rax = v;
-                        self.setregs(&r);
-                        self.suppress_ret = Some(v);
-                        self.in_syscall = false;
-                    }
-                    Action::Exit(code) => return code,
-                }
-            } else {
-                if let Some(v) = self.suppress_ret.take() {
-                    r.rax = v;
-                    self.setregs(&r);
-                }
-                self.in_syscall = true;
             }
         }
     }
@@ -156,6 +222,7 @@ impl Trap for PtraceTrap {
         if buf.is_empty() {
             return 0;
         }
+        let tid = self.cur;
         let word = std::mem::size_of::<libc::c_long>();
         let mut n = 0usize;
         while n < buf.len() {
@@ -163,7 +230,7 @@ impl Trap for PtraceTrap {
             let data = unsafe {
                 libc::ptrace(
                     libc::PTRACE_PEEKDATA,
-                    self.pid(),
+                    tid,
                     (addr as usize + n) as *mut libc::c_void,
                     0 as *mut libc::c_void,
                 )
@@ -177,6 +244,7 @@ impl Trap for PtraceTrap {
     }
 
     fn write_mem(&mut self, addr: u64, buf: &[u8]) -> usize {
+        let tid = self.cur;
         let word = std::mem::size_of::<libc::c_long>();
         let mut n = 0usize;
         while n < buf.len() {
@@ -187,7 +255,7 @@ impl Trap for PtraceTrap {
             unsafe {
                 libc::ptrace(
                     libc::PTRACE_POKEDATA,
-                    self.pid(),
+                    tid,
                     (addr as usize + n) as *mut libc::c_void,
                     data as *mut libc::c_void,
                 );
@@ -195,5 +263,18 @@ impl Trap for PtraceTrap {
             n += take;
         }
         n
+    }
+}
+
+impl PtraceTrap {
+    /// Compute the terminal exit code from a wait status, if it is terminal.
+    fn terminal_code(&self, status: i32) -> Option<i32> {
+        if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status))
+        } else if libc::WIFSIGNALED(status) {
+            Some(128 + libc::WTERMSIG(status))
+        } else {
+            None
+        }
     }
 }

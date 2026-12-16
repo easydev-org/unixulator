@@ -24,10 +24,21 @@ pub mod nr {
     pub const LSEEK: u64 = 8;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+    pub const OPEN: u64 = 2;
     pub const OPENAT: u64 = 257;
     pub const GETDENTS64: u64 = 217;
     pub const NEWFSTATAT: u64 = 262;
     pub const FSTAT: u64 = 5;
+    pub const FTRUNCATE: u64 = 77;
+    pub const FCHMOD: u64 = 91;
+    pub const FCHOWN: u64 = 93;
+    pub const FCHDIR: u64 = 81;
+    pub const FSYNC: u64 = 74;
+    pub const FDATASYNC: u64 = 75;
+    pub const FLOCK: u64 = 73;
+    pub const FCNTL: u64 = 72;
+    pub const PREAD64: u64 = 17;
+    pub const PWRITE64: u64 = 18;
     pub const MMAP: u64 = 9;
     pub const MUNMAP: u64 = 11;
     pub const BRK: u64 = 12;
@@ -119,17 +130,26 @@ pub struct Linuxulator<C: Console, F: FileSys> {
     pub fs: F,
     /// guest fd number -> host fd. Guest fds are allocated from `first_guest_fd`.
     fds: HashMap<u64, i32>,
-    next_guest_fd: u64,
 }
 
 impl<C: Console, F: FileSys> Linuxulator<C, F> {
     pub fn new(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), next_guest_fd: 3 }
+        Linuxulator { console, fs, fds: HashMap::new() }
+    }
+
+    /// Resolve a guest fd to a host fd. The standard fds 0/1/2 pass straight
+    /// through (the guest shares the supervisor's stdio); everything else goes via
+    /// the guest->host map populated by openat/pipe/etc.
+    fn host_fd(&self, gfd: u64) -> Option<i32> {
+        if gfd <= 2 { Some(gfd as i32) } else { self.fds.get(&gfd).copied() }
     }
 
     fn map_in(&mut self, host_fd: i32) -> u64 {
-        let g = self.next_guest_fd;
-        self.next_guest_fd += 1;
+        // Allocate the lowest free guest fd >= 3, like a real kernel (POSIX fd
+        // reuse). Guests rely on this: after close(3), the next open gets 3, and
+        // dup2/fcntl(F_DUPFD) semantics depend on it.
+        let mut g = 3u64;
+        while self.fds.contains_key(&g) { g += 1; }
         self.fds.insert(g, host_fd);
         g
     }
@@ -185,7 +205,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let gfd = regs.a[0];
                 let ptr = regs.a[1];
                 let len = regs.a[2] as usize;
-                match self.fds.get(&gfd).copied() {
+                match self.host_fd(gfd) {
                     Some(hfd) => {
                         let want = len.min(1 << 20);
                         let mut buf = vec![0u8; want];
@@ -198,6 +218,16 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         }
                     }
                     None => Action::Return((-9i64) as u64), // -EBADF
+                }
+            }
+            nr::OPEN => {
+                // open(path, flags, mode) == openat(AT_FDCWD, path, flags, mode).
+                let path_ptr = regs.a[0];
+                let flags = regs.a[1] as i32;
+                let path = Self::read_path(trap, path_ptr);
+                match self.fs.open(&path, flags) {
+                    Ok(hfd) => Action::Return(self.map_in(hfd)),
+                    Err(e) => Action::Return(e as u64),
                 }
             }
             nr::OPENAT => {
@@ -234,7 +264,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let gfd = regs.a[0];
                 let off = regs.a[1] as i64;
                 let whence = regs.a[2] as i32;
-                match self.fds.get(&gfd).copied() {
+                match self.host_fd(gfd) {
                     Some(hfd) => match self.fs.lseek(hfd, off, whence) {
                         Ok(r) => Action::Return(r as u64),
                         Err(e) => Action::Return(e as u64),
@@ -248,7 +278,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let gfd = regs.a[0];
                 let buf_ptr = regs.a[1];
                 let len = regs.a[2] as usize;
-                match self.fds.get(&gfd).copied() {
+                match self.host_fd(gfd) {
                     Some(hfd) => {
                         let want = len.min(1 << 20);
                         let mut buf = vec![0u8; want];
@@ -270,7 +300,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             nr::FSTAT => {
                 let gfd = regs.a[0];
                 let stat_ptr = regs.a[1];
-                match self.fds.get(&gfd).copied() {
+                match self.host_fd(gfd) {
                     Some(hfd) => {
                         // x86_64 struct stat is 144 bytes; guest and host are both
                         // x86_64 Linux, so the layout is byte-identical.
@@ -325,6 +355,99 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 } else {
                     trap.write_mem(stat_ptr, &st);
                     Action::Return(0)
+                }
+            }
+            // fcntl: file locks / flags. Executed by the supervisor on the host fd.
+            // F_GETLK/F_SETLK/F_SETLKW carry a `struct flock*` in guest memory, which
+            // we copy in/out (guest and supervisor are distinct processes).
+            nr::FCNTL => {
+                let gfd = regs.a[0];
+                let cmd = regs.a[1] as i32;
+                let arg = regs.a[2];
+                match self.host_fd(gfd) {
+                    Some(hfd) => {
+                        const F_GETLK: i32 = 5;
+                        const F_SETLK: i32 = 6;
+                        const F_SETLKW: i32 = 7;
+                        if cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW {
+                            // struct flock is 32 bytes on x86_64.
+                            let mut fl = [0u8; 32];
+                            if cmd != F_GETLK || trap.read_mem(arg, &mut fl) > 0 {
+                                trap.read_mem(arg, &mut fl);
+                            }
+                            // SAFETY: raw fcntl(2) with a local struct flock.
+                            let r = unsafe {
+                                libc::fcntl(hfd, cmd, fl.as_mut_ptr() as *mut libc::c_void)
+                            };
+                            if r < 0 {
+                                Action::Return((-(errno() as i64)) as u64)
+                            } else {
+                                if cmd == F_GETLK {
+                                    trap.write_mem(arg, &fl);
+                                }
+                                Action::Return(0)
+                            }
+                        } else {
+                            // SAFETY: raw fcntl(2) with a scalar argument.
+                            let r = unsafe { libc::fcntl(hfd, cmd, arg) };
+                            if r < 0 {
+                                Action::Return((-(errno() as i64)) as u64)
+                            } else {
+                                Action::Return(r as u64)
+                            }
+                        }
+                    }
+                    None => Action::Return((-9i64) as u64), // -EBADF
+                }
+            }
+            // pread64/pwrite64: positioned I/O on the host fd; buffer is in guest
+            // memory, so copy it across (guest and supervisor are distinct processes).
+            nr::PREAD64 | nr::PWRITE64 => {
+                let gfd = regs.a[0];
+                let buf_ptr = regs.a[1];
+                let count = regs.a[2] as usize;
+                let off = regs.a[3] as i64;
+                match self.host_fd(gfd) {
+                    Some(hfd) => {
+                        let want = count.min(1 << 20);
+                        let mut b = vec![0u8; want];
+                        if regs.nr == nr::PWRITE64 {
+                            trap.read_mem(buf_ptr, &mut b);
+                            // SAFETY: raw pwrite64(2) with our buffer.
+                            let r = unsafe { libc::syscall(libc::SYS_pwrite64, hfd, b.as_ptr(), want, off) };
+                            if r < 0 { Action::Return((-(errno() as i64)) as u64) } else { Action::Return(r as u64) }
+                        } else {
+                            // SAFETY: raw pread64(2) into our buffer.
+                            let r = unsafe { libc::syscall(libc::SYS_pread64, hfd, b.as_mut_ptr(), want, off) };
+                            if r < 0 { Action::Return((-(errno() as i64)) as u64) }
+                            else { let n = r as usize; trap.write_mem(buf_ptr, &b[..n]); Action::Return(n as u64) }
+                        }
+                    }
+                    None => Action::Return((-9i64) as u64),
+                }
+            }
+            // ftruncate(fd, len) / fdatasync(fd) / fsync(fd) / flock(fd,op) /
+            // fchmod / fchown / fchdir: scalar fd-first syscalls done on the host fd.
+            nr::FTRUNCATE | nr::FDATASYNC | nr::FSYNC | nr::FLOCK | nr::FCHMOD
+            | nr::FCHOWN | nr::FCHDIR => {
+                let gfd = regs.a[0];
+                match self.host_fd(gfd) {
+                    Some(hfd) => {
+                        // Re-issue the same syscall number with the host fd in place of
+                        // the guest fd; other args pass through unchanged.
+                        let mut a = regs.a;
+                        a[0] = hfd as u64;
+                        // SAFETY: raw syscall passthrough with a swapped fd arg.
+                        let r = unsafe {
+                            libc::syscall(regs.nr as libc::c_long, a[0], a[1], a[2], a[3], a[4], a[5])
+                        };
+                        if r < 0 {
+                            Action::Return((-(errno() as i64)) as u64)
+                        } else {
+                            Action::Return(r as u64)
+                        }
+                    }
+                    None => Action::Return((-9i64) as u64),
                 }
             }
             // Explicitly-passed-through: the guest's own address space / clock /

@@ -52,6 +52,24 @@ The busybox suite exercises the syscall mix a real program needs — `openat`,
 `brk`, `read`/`write`/`lseek`/`close` — across `ls`/`cat`/`grep`/`find`/`md5sum`/
 `readlink`/`date`/... All pass.
 
+Heavier real static binaries, built by `tests/build-heavy.sh`:
+
+```
+$ tests/heavy.sh
+[hv]   OK c-sqlite      (C static sqlite: transactions, file locks, pread/pwrite)
+[hv]   OK go-hello      (Go, CGO_ENABLED=0)
+[hv]   OK go-goroutine  (Go channels + goroutines -> clone/futex)
+[hv]   OK go-fileio     (Go file I/O + json + regexp)
+[hv]   OK go-crypto     (Go sha256 + prime sieve)
+[hv]   OK go-mt-file    (Go goroutines doing per-thread file I/O)
+[hv]   OK go-sqlite     (Go modernc.org/sqlite — pure-Go DB engine)
+HEAVY_STATIC_PASS
+```
+
+`go-mt-file` and `go-goroutine` are the key multithreading proof: the supervisor
+follows **all** cloned threads (`PTRACE_O_TRACECLONE` + `waitpid(__WALL)`), so each
+thread's `openat` gets its own translated fd (not just the main thread's).
+
 | guest syscall | translation |
 |---|---|
 | `openat` (0x101) | path read from guest memory; opened on the fs backend; guest gets a linuxulator-allocated fd mapped to the host fd |
@@ -61,6 +79,10 @@ The busybox suite exercises the syscall mix a real program needs — `openat`,
 | `close` (0x3) | drops the fd map entry, closes the host fd |
 | `getdents64` (0xd9) | directory read on the mapped host fd; result written into guest memory |
 | `fstat` (0x5) / `newfstatat` (0x106) | performed on the mapped host fd (or AT_FDCWD) with a byte-identical x86_64 `struct stat` |
+| `open` (0x2) / `openat` (0x101) | both translated (Go's os.Open uses `open(2)`, glibc uses `openat`) |
+| `pread64` (0x11) / `pwrite64` (0x12) | positioned I/O on the host fd, buffer copied across guest memory |
+| `fcntl` (0x48) | file locks (F_GETLK/F_SETLK/F_SETLKW) + flags on the host fd, `struct flock` copied |
+| `ftruncate`/`fsync`/`fdatasync`/`flock`/`fchmod`/`fchown`/`fchdir` | re-issued on the host fd |
 | `exit` / `exit_group` (0x3c / 0xe7) | guest terminated, exit code propagated |
 | `brk`(0xc) / `mmap`(0x9) / `munmap`(0xb) | **passthrough by design** — the guest is a native process; its address space is the kernel's |
 | `clock_gettime` (0xe4) / `getrandom` (0x13e) | **passthrough by design** — same clock/entropy as the host |
