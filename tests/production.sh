@@ -41,6 +41,34 @@ if [ -x /bin/bash ]; then
                        "$LU /bin/bash -c \"for i in 1 2 3 4; do (echo j\\\$i) & done; wait\""
 else skip=$((skip+1)); fi
 
+# 4) git performs a real repository operation (init/add/commit/log/status) — a
+#    heavy multi-process tool using fsync, atomic rename, mmap.
+if [ -x /usr/bin/git ]; then
+  git_repo() { # $1 = git command prefix (may be "linuxulator /usr/bin/git"), $2=dir
+    local pre="$1" d="$2"; rm -rf "$d"; eval "$pre init -q \"$d\"" 2>&1
+    ( cd "$d" && echo hi > f.txt && eval "$pre add f.txt" 2>&1 && \
+      GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t \
+        eval "$pre commit -q -m first" 2>&1 && \
+      eval "$pre log --oneline" 2>&1 | sed 's/^[0-9a-f]*/H/' && eval "$pre status --short" 2>&1 )
+  }
+  chk git-repo "git_repo /usr/bin/git /tmp/pr_gr_a" "git_repo '$LU /usr/bin/git' /tmp/pr_gr_b"
+else skip=$((skip+1)); fi
+
+# 5) TCP loopback client+server (socket/bind/listen/accept/connect) via python.
+if [ -x /usr/bin/python3 ]; then
+  cat > /tmp/pr_sock.py <<'EOF'
+import socket, threading
+srv=socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0)); port=srv.getsockname()[1]; srv.listen(1)
+def serve():
+    c,_=srv.accept(); c.sendall(b"pong"); c.close(); srv.close()
+t=threading.Thread(target=serve); t.start()
+cli=socket.create_connection(("127.0.0.1",port)); print("got:", cli.recv(16).decode()); cli.close(); t.join()
+EOF
+  chk python-tcp "/usr/bin/python3 /tmp/pr_sock.py" "$LU /usr/bin/python3 /tmp/pr_sock.py"
+else skip=$((skip+1)); fi
+
 echo "[pr] pass=$pass fail=$fail skip=$skip"
 if [ "$fail" -ne 0 ]; then printf "%b\n" "$failed"; echo "PRODUCTION_FAIL"; exit 1; fi
 echo "PRODUCTION_PASS"
