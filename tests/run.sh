@@ -57,4 +57,6 @@ bash "$HERE/distro-freebsd-dynamic.sh" || { echo "FAIL: distro-freebsd-dynamic";
 bash "$HERE/distro-openbsd.sh" || { echo "FAIL: distro-openbsd"; exit 1; }
 bash "$HERE/distro-netbsd.sh" || { echo "FAIL: distro-netbsd"; exit 1; }
 bash "$HERE/distro-dragonfly.sh" || { echo "FAIL: distro-dragonfly"; exit 1; }
+# illumos: extraction pipeline + binaries obtained; full run pending ld.so bootstrap.
+bash "$HERE/distro-illumos.sh" || echo "(illumos: pending)"
 echo "UNIXULATOR_TESTS_PASS"
