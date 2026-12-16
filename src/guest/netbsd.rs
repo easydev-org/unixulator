@@ -10,7 +10,7 @@ pub struct NetBsd;
 
 #[allow(dead_code)]
 mod n {
-    pub const EXIT: u64 = 1; pub const SETPRIVATE: u64 = 317; pub const SYSCTL: u64 = 202; pub const READ: u64 = 3; pub const WRITE: u64 = 4;
+    pub const EXIT: u64 = 1; pub const SETPRIVATE: u64 = 317; pub const LWP_CREATE: u64 = 309; pub const SYSCTL: u64 = 202; pub const READ: u64 = 3; pub const WRITE: u64 = 4;
     pub const OPEN: u64 = 5; pub const CLOSE: u64 = 6; pub const LSEEK: u64 = 199;
     pub const FSTAT: u64 = 440; pub const PREAD: u64 = 173; pub const PWRITE: u64 = 174;
     pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const FCNTL: u64 = 92;
@@ -36,6 +36,7 @@ impl GuestAbi for NetBsd {
             x if x == n::PWRITE => Op::Pwrite64,
             x if x == n::EXIT => Op::Exit,
             x if x == n::SETPRIVATE => Op::Settls,
+            x if x == n::LWP_CREATE => Op::LwpCreate,
             x if x == n::SYSCTL => Op::Sysctl,
             x if x == n::FSTAT => Op::Fstat,
             x if x == n::FSTATAT => Op::Newfstatat,

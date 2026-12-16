@@ -54,6 +54,9 @@ pub enum Action {
     /// it starts at `entry(arg)` on the supplied stack with the given TLS. Used to map
     /// FreeBSD thr_new (which passes start_func/arg/stack/tls) onto Linux clone.
     ThreadCreate { entry: u64, arg: u64, stack_top: u64, tls: u64 },
+    /// Like ThreadCreate but also sets RSP explicitly and R8/R9/R12 (NetBSD lwp_tramp
+    /// reads mp=R8, g=R9, fn=R12). stack_top is ignored; rsp is used.
+    ThreadCreateRegs { entry: u64, rsp: u64, r8: u64, r9: u64, r12: u64, tls: u64 },
 }
 
 /// A backend that can trap a guest's syscalls and run its loop.

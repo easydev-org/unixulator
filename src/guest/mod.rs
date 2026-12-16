@@ -36,6 +36,8 @@ pub enum Op {
     ThrNew,
     /// NetBSD _lwp_setprivate(317): a0 = TLS pointer -> arch_prctl(SET_FS, a0).
     Settls,
+    /// NetBSD _lwp_create(309): ucontext* -> clone.
+    LwpCreate,
     /// DragonFly set_tls_area(which=0, tls_info* in a1): [info]=TLS base.
     SettlsInfo,
     /// Umtx sleep/wakeup (FreeBSD/DragonFly futex-like): a0=ptr a1=val.

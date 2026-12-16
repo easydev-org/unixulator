@@ -337,6 +337,19 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 trap.write_mem(oldlenp, &sz.to_ne_bytes());
                 Action::Return(0)
             }
+            crate::guest::Op::LwpCreate => {
+                // NetBSD _lwp_create(309): read the ucontext mcontext __gregs.
+                // Empirically (dumped): rip@+0xe0 (=lwp_tramp), fn R12@+0x78,
+                // rsp@+0xf8, mp R8@+0x58, g R9@+0x60. lwp_tramp uses R8/R9/R12.
+                let uc = regs.a[0];
+                let mut b = [0u8; 0x100];
+                trap.read_mem(uc, &mut b);
+                let rd = |o: usize| u64::from_ne_bytes([b[o],b[o+1],b[o+2],b[o+3],b[o+4],b[o+5],b[o+6],b[o+7]]);
+                Action::ThreadCreateRegs {
+                    entry: rd(0xe0), rsp: rd(0xf8),
+                    r8: rd(0x58), r9: rd(0x60), r12: rd(0x78), tls: 0,
+                }
+            }
             crate::guest::Op::Settls => {
                 // netbsd _lwp_setprivate(ptr): %fs base = ptr. arch_prctl(SET_FS).
                 Action::Syscall(158, [0x1002, regs.a[0], 0, 0, 0, 0])

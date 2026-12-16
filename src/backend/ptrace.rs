@@ -37,6 +37,8 @@ pub struct PtraceTrap {
     pending_thread: HashMap<i32, (u64, u64, u64)>,
     /// New-tid -> (entry,arg,tls) to apply at the child's first (SIGSTOP) stop.
     wait_child_start: HashMap<i32, (u64, u64, u64)>,
+    /// New-tid -> full (entry,rsp,r8,r9,r12) for NetBSD-style thread start.
+    pending_regs: HashMap<i32, (u64, u64, u64, u64, u64)>,
 }
 
 impl PtraceTrap {
@@ -110,7 +112,7 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new() })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new() })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -218,6 +220,16 @@ impl Trap for PtraceTrap {
                                 0 as *mut libc::c_void, &nr as *const _ as *mut libc::c_void); }
                         }
                     }
+                    if let Some((entry, rsp, r8, r9, r12)) = self.pending_regs.remove(&tid) {
+                        let mut nr: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+                        if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid,
+                                0 as *mut libc::c_void, &mut nr as *mut _ as *mut libc::c_void) } >= 0 {
+                            nr.rip = entry; nr.rsp = rsp;
+                            nr.r8 = r8; nr.r9 = r9; nr.r12 = r12;
+                            unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid,
+                                0 as *mut libc::c_void, &nr as *const _ as *mut libc::c_void); }
+                        }
+                    }
                     self.threads.entry(tid).or_default().in_syscall = true;
                     handle_syscall = false;
                 } else if sig == (libc::SIGTRAP | 0x80) {
@@ -254,6 +266,21 @@ impl Trap for PtraceTrap {
                             crate::arch::cur::set_args(&mut r, args);
                             self.setregs(tid, &r);
                             self.threads.entry(tid).or_default().in_syscall = false;
+                        }
+                        Action::ThreadCreateRegs { entry, rsp, r8, r9, r12, tls } => {
+                            self.pending_regs.insert(tid, (entry, rsp, r8, r9, r12));
+                            const CLONE_VM: u64 = 0x100; const CLONE_FS: u64 = 0x200;
+                            const CLONE_FILES: u64 = 0x400; const CLONE_SIGHAND: u64 = 0x800;
+                            const CLONE_THREAD: u64 = 0x10000; const CLONE_SYSVSEM: u64 = 0x40000;
+                            const CLONE_SETTLS: u64 = 0x80000; const CLONE_PARENT_SETTID: u64 = 0x100000;
+                            const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+                            let flags = CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD
+                                |CLONE_SYSVSEM|CLONE_SETTLS|CLONE_PARENT_SETTID|CLONE_CHILD_CLEARTID;
+                            r.orig_rax = 56; r.rax = 56;
+                            crate::arch::cur::set_args(&mut r, [flags, rsp, 0, 0, tls, 0]);
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.in_syscall = false; st.suppress_ret = Some(0);
                         }
                         Action::ThreadCreate { entry, arg, stack_top, tls } => {
                             // Issue Linux clone() in the GUEST (new thread lands in the
