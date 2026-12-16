@@ -30,6 +30,11 @@ pub struct Regs {
 pub enum Action {
     /// Let the guest's syscall execute unchanged (transparent passthrough).
     Pass,
+    /// Rewrite the syscall's arg registers to these values, then let the guest's
+    /// **own** kernel execute it. Needed when a translation only remaps an argument
+    /// (e.g. a guest fd -> host fd) but the effect must happen in the guest's own
+    /// address space (mmap of a file, which the supervisor cannot map for the guest).
+    Rewrite([u64; 6]),
     /// Suppress the guest's syscall and make it return `ret` instead (the
     /// supervisor already performed the translated effect).
     Return(u64),

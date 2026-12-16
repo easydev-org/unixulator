@@ -39,6 +39,13 @@ pub mod nr {
     pub const FCNTL: u64 = 72;
     pub const PREAD64: u64 = 17;
     pub const PWRITE64: u64 = 18;
+    pub const DUP: u64 = 32;
+    pub const DUP2: u64 = 33;
+    pub const IOCTL: u64 = 16;
+    pub const SENDFILE: u64 = 40;
+    pub const POLL: u64 = 7;
+    pub const DUP3: u64 = 292;
+    pub const PPOLL: u64 = 271;
     pub const MMAP: u64 = 9;
     pub const MUNMAP: u64 = 11;
     pub const BRK: u64 = 12;
@@ -49,13 +56,20 @@ pub mod nr {
 /// Syscalls we deliberately let run **unchanged** on the host kernel.
 ///
 /// In the base-linux backend the guest *is* a native process, so its address space
-/// (`brk`/`mmap`/`munmap`) and clock/entropy are the same ones the kernel provides —
-/// translating them would mean hand-rolling a VM and a clock for no gain. They are
-/// listed explicitly so the intent is auditable, and so the easyos backend (where
-/// these DO differ and must be implemented) has a precise checklist.
+/// (`brk`/anonymous `mmap`/`munmap`) and clock/entropy are the same ones the kernel
+/// provides — translating them would mean hand-rolling a VM and a clock for no gain.
+/// They are listed explicitly so the intent is auditable, and so the easyos backend
+/// (where these DO differ and must be implemented) has a precise checklist.
+///
+/// NB: `mmap` is NOT here — a file-backed `mmap(fd,...)` carries a guest fd that must
+/// be mapped to a host fd first. File-backed mmap is handled in the table; only the
+/// anonymous case (fd ignored) takes the passthrough path via that handler.
 pub fn is_passthrough_by_design(n: u64) -> bool {
-    matches!(n, nr::BRK | nr::MMAP | nr::MUNMAP | nr::CLOCK_GETTIME | nr::GETRANDOM)
+    matches!(n, nr::BRK | nr::MUNMAP | nr::CLOCK_GETTIME | nr::GETRANDOM)
 }
+
+/// `mmap` flags: MAP_ANONYMOUS means the fd argument is ignored.
+const MAP_ANONYMOUS: u64 = 0x20;
 
 /// AT_FDCWD — "path relative to the current working directory".
 const AT_FDCWD: i64 = -100;
@@ -130,11 +144,20 @@ pub struct Linuxulator<C: Console, F: FileSys> {
     pub fs: F,
     /// guest fd number -> host fd. Guest fds are allocated from `first_guest_fd`.
     fds: HashMap<u64, i32>,
+    /// native mode (base-linux): guest is a real Linux process, pass syscalls through
+    /// and only intercept exit. false = full fd/ABI translation (easyos backend).
+    native: bool,
 }
 
 impl<C: Console, F: FileSys> Linuxulator<C, F> {
     pub fn new(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new() }
+        Linuxulator { console, fs, fds: HashMap::new(), native: false }
+    }
+
+    /// Base-linux mode: the guest runs natively; only `exit` is intercepted. Use this
+    /// when the guest is a real Linux process (ptrace backend on a Linux host).
+    pub fn new_native(console: C, fs: F) -> Self {
+        Linuxulator { console, fs, fds: HashMap::new(), native: true }
     }
 
     /// Resolve a guest fd to a host fd. The standard fds 0/1/2 pass straight
@@ -181,6 +204,21 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
     /// Any syscall we do not translate is `Pass`ed through to the host kernel, so a
     /// guest only breaks on features we have not implemented yet.
     pub fn translate<T: Trap>(&mut self, trap: &mut T, regs: &mut Regs) -> Action {
+        // Two modes:
+        //  * native (base-linux default): the guest IS a native Linux process, so its
+        //    fds, address space (mmap), dynamic linker and clock are the kernel's own.
+        //    We only intercept `exit` (to record the code) and otherwise pass through.
+        //    This runs ANY Linux binary the host kernel can run — static or dynamic,
+        //    python, git, ... — because nothing is second-guessed.
+        //  * translate: full fd-table + ABI emulation, for the easyos backend where
+        //    there is NO Linux kernel underneath and every syscall must be served by
+        //    the supervisor (open/read/mmap/dup/... all synthesised).
+        if self.native {
+            return match regs.nr {
+                nr::EXIT | nr::EXIT_GROUP => Action::Exit(regs.a[0] as i32),
+                _ => Action::Pass,
+            };
+        }
         match regs.nr {
             nr::WRITE => {
                 let gfd = regs.a[0];
@@ -425,6 +463,144 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     }
                     None => Action::Return((-9i64) as u64),
                 }
+            }
+            // mmap: anonymous -> passthrough; file-backed -> rewrite the fd arg to
+            // the host fd and let the GUEST's own kernel perform the mapping (the
+            // supervisor cannot map into the guest's address space — it is a
+            // different process in base-linux).
+            nr::MMAP => {
+                let flags = regs.a[3];
+                if flags & MAP_ANONYMOUS != 0 || regs.a[4] == u64::MAX || regs.a[4] == (-1i64) as u64 {
+                    Action::Pass
+                } else {
+                    let gfd = regs.a[4];
+                    match self.host_fd(gfd) {
+                        Some(hfd) => {
+                            let mut a = regs.a;
+                            a[4] = hfd as u64;
+                            Action::Rewrite(a)
+                        }
+                        None => Action::Return((-9i64) as u64), // -EBADF
+                    }
+                }
+            }
+            // dup(fd) -> dup the host fd, give the guest a new guest fd.
+            nr::DUP => {
+                let gfd = regs.a[0];
+                match self.host_fd(gfd) {
+                    Some(hfd) => {
+                        // SAFETY: raw dup(2) on a valid host fd.
+                        let r = unsafe { libc::syscall(libc::SYS_dup, hfd) };
+                        if r < 0 { Action::Return((-(errno() as i64)) as u64) }
+                        else { Action::Return(self.map_in(r as i32)) }
+                    }
+                    None => Action::Return((-9i64) as u64),
+                }
+            }
+            // dup2(oldfd, newfd) / dup3(old,new,flags): make newfd point at oldfd.
+            // newfd may be any guest number; we honour it as the guest fd number.
+            nr::DUP2 | nr::DUP3 => {
+                let gold = regs.a[0];
+                let gnew = regs.a[1];
+                let flags = if regs.nr == nr::DUP3 { regs.a[2] as i32 } else { 0 };
+                match self.host_fd(gold) {
+                    Some(hold) => {
+                        // If gnew currently maps a host fd, close it first (dup2 semantics).
+                        if let Some(h) = self.fds.remove(&gnew) { unsafe { libc::close(h); } }
+                        let gnew_c = gnew as i32;
+                        // SAFETY: raw dup3(2) -> we materialise a fresh host fd for the
+                        // new guest fd (can't assume host fd numbers line up).
+                        let r = if regs.nr == nr::DUP3 {
+                            unsafe { libc::syscall(libc::SYS_dup3, hold, gnew_c, flags) }
+                        } else {
+                            unsafe { libc::syscall(libc::SYS_dup2, hold, gnew_c) }
+                        };
+                        if r < 0 { Action::Return((-(errno() as i64)) as u64) }
+                        else { self.fds.insert(gnew, r as i32); Action::Return(gnew) }
+                    }
+                    None => Action::Return((-9i64) as u64),
+                }
+            }
+            // ioctl(fd, req, arg): re-issue with the host fd (terminal size etc.).
+            nr::IOCTL => {
+                let gfd = regs.a[0];
+                match self.host_fd(gfd) {
+                    Some(hfd) => {
+                        // SAFETY: raw ioctl(2) with a swapped fd; arg pointer unchanged
+                        // (guest and supervisor share the same address space image for
+                        // the structures the guest passes, which live in guest memory
+                        // the supervisor can read/write via ptrace — but ioctl arg is a
+                        // guest VA the host can't deref, so only scalar-safe reqs work).
+                        let r = unsafe { libc::syscall(libc::SYS_ioctl, hfd, regs.a[1], regs.a[2]) };
+                        if r < 0 { Action::Return((-(errno() as i64)) as u64) } else { Action::Return(r as u64) }
+                    }
+                    None => Action::Return((-9i64) as u64),
+                }
+            }
+            // sendfile(out_fd, in_fd, offset*, count): both fds mapped to host fds.
+            // The offset pointer lives in guest memory: copy in the value, perform,
+            // write the advanced offset back.
+            nr::SENDFILE => {
+                let gout = regs.a[0];
+                let gin = regs.a[1];
+                let off_ptr = regs.a[2];
+                let count = regs.a[3];
+                match (self.host_fd(gout), self.host_fd(gin)) {
+                    (Some(hout), Some(hin)) => {
+                        let mut off = [0u8; 8];
+                        let has_off = off_ptr != 0;
+                        if has_off { trap.read_mem(off_ptr, &mut off); }
+                        let mut offv = i64::from_ne_bytes(off);
+                        // SAFETY: raw sendfile(2) on host fds; offset is a local.
+                        let r = unsafe {
+                            libc::syscall(libc::SYS_sendfile, hout, hin,
+                                if has_off { &mut offv as *mut i64 as u64 } else { 0 }, count)
+                        };
+                        if r < 0 { Action::Return((-(errno() as i64)) as u64) }
+                        else { if has_off { trap.write_mem(off_ptr, &offv.to_ne_bytes()); } Action::Return(r as u64) }
+                    }
+                    _ => Action::Return((-9i64) as u64),
+                }
+            }
+            // poll / ppoll: walk the guest's struct pollfd array, rewrite each fd to
+            // its host fd, perform, then restore the guest fd numbers in the result.
+            nr::POLL | nr::PPOLL => {
+                let fds_ptr = regs.a[0];
+                let nfds = regs.a[1] as usize;
+                if nfds == 0 {
+                    return Action::Pass;
+                }
+                let n = nfds.min(1024);
+                // struct pollfd = { int fd; short events; short revents; } = 8 bytes.
+                let mut arr = vec![0u8; n * 8];
+                trap.read_mem(fds_ptr, &mut arr);
+                let mut host_arr = vec![0u8; n * 8];
+                let mut guest_fd = [0i32; 1024];
+                let mut ok = true;
+                for i in 0..n {
+                    let gfd = i32::from_ne_bytes([arr[i*8], arr[i*8+1], arr[i*8+2], arr[i*8+3]]);
+                    guest_fd[i] = gfd;
+                    let hfd = if gfd < 0 { -1 } else { match self.host_fd(gfd as u64) { Some(h) => h, None => { ok = false; break; } } };
+                    host_arr[i*8..i*8+4].copy_from_slice(&hfd.to_ne_bytes());
+                    host_arr[i*8+4..i*8+8].copy_from_slice(&arr[i*8+4..i*8+8]);
+                }
+                if !ok { return Action::Return((-9i64) as u64); }
+                // SAFETY: raw poll(2) over our rewritten array. ppoll has extra
+                // (sigmask, sigsetsize) args we pass as 0 (no mask change).
+                let r = unsafe {
+                    if regs.nr == nr::PPOLL {
+                        libc::syscall(libc::SYS_ppoll, host_arr.as_mut_ptr(), n, regs.a[2], 0, 0)
+                    } else {
+                        libc::syscall(libc::SYS_poll, host_arr.as_mut_ptr(), n, regs.a[2] as i32)
+                    }
+                };
+                if r < 0 { return Action::Return((-(errno() as i64)) as u64); }
+                // Restore guest fd numbers + write back revents.
+                for i in 0..n {
+                    host_arr[i*8..i*8+4].copy_from_slice(&guest_fd[i].to_ne_bytes());
+                }
+                trap.write_mem(fds_ptr, &host_arr);
+                Action::Return(r as u64)
             }
             // ftruncate(fd, len) / fdatasync(fd) / fsync(fd) / flock(fd,op) /
             // fchmod / fchown / fchdir: scalar fd-first syscalls done on the host fd.

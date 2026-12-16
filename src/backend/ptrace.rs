@@ -180,6 +180,18 @@ impl Trap for PtraceTrap {
                         Action::Pass => {
                             self.threads.entry(tid).or_default().in_syscall = false;
                         }
+                        Action::Rewrite(args) => {
+                            // Write the new arg registers, then let the guest's own
+                            // kernel run the syscall in the guest's address space.
+                            r.rdi = args[0];
+                            r.rsi = args[1];
+                            r.rdx = args[2];
+                            r.r10 = args[3];
+                            r.r8 = args[4];
+                            r.r9 = args[5];
+                            self.setregs(tid, &r);
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
                         Action::Return(v) => {
                             r.orig_rax = u64::MAX;
                             r.rax = v;

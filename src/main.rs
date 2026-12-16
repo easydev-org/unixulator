@@ -1,13 +1,18 @@
 //! easy-os-linuxulator — run unmodified Linux ELF binaries on easyos by trapping
 //! and translating their syscalls (FreeBSD-linuxulator style).
 //!
-//! Two backends behind one translation core:
-//!   * **base-linux** (`backend::ptrace`): ptrace supervisor over a native Linux
+//! Two backends behind one trap/translation core:
+//!   * **base-linux** (`backend::ptrace`): a ptrace supervisor over a native Linux
 //!     guest — what runs on a dev/CI Linux host today.
 //!   * **easyos** (future): the same core driven by the easyos fault supervisor
 //!     (`SET_SUPERVISOR`/`FAULT_INFO`/`TASK_RESUME`).
 //!
-//! The translation table (`translate`) is written once and reused by both.
+//! Two translation modes (see `Linuxulator`):
+//!   * **native** (base-linux default): the guest is a real Linux process, so fds,
+//!     mmap, the dynamic linker and the clock are the kernel's own — we only
+//!     intercept `exit`. Runs ANY Linux binary (static or dynamic, python, git...).
+//!   * **translate** (easyos): full fd-table + ABI emulation, since easyos has no
+//!     Linux kernel underneath. Selected with `--translate` (or on the easyos backend).
 
 mod backend;
 mod translate;
@@ -18,7 +23,7 @@ use translate::{HostConsole, HostFs, Linuxulator};
 use trap::Trap;
 
 fn usage() -> ! {
-    eprintln!("usage: linuxulator <guest-elf> [args...]");
+    eprintln!("usage: linuxulator [--translate] <guest-elf> [args...]");
     std::process::exit(2);
 }
 
@@ -26,6 +31,16 @@ fn main() {
     let mut argv: Vec<String> = std::env::args().collect();
     if argv.len() < 2 {
         usage();
+    }
+    // Optional leading mode flag.
+    let mut translate_mode = false;
+    while argv.len() > 2 && argv[1].starts_with("--") {
+        match argv[1].as_str() {
+            "--translate" => translate_mode = true,
+            "--native" => translate_mode = false,
+            _ => { eprintln!("unknown flag: {}", argv[1]); usage(); }
+        }
+        argv.remove(1);
     }
     let prog = argv.remove(1);
     // `argv` still has our own argv[0] at index 0; the guest's argv[0] is the program
@@ -39,7 +54,13 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let mut lu = Linuxulator::new(HostConsole, HostFs);
+    // Base-linux default is native (real process -> real fds/mmap/ld.so); the full
+    // translation core is used for the easyos backend or with --translate.
+    let mut lu = if translate_mode {
+        Linuxulator::new(HostConsole, HostFs)
+    } else {
+        Linuxulator::new_native(HostConsole, HostFs)
+    };
 
     let code = trap.run(&mut |t, regs| lu.translate(t, regs));
     std::process::exit(code);

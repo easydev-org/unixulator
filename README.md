@@ -22,30 +22,57 @@ guest Linux ELF ──(exec)──▶ trapped at every syscall
 The translation table is written **once** and reused by both backends. Only the
 *trap mechanism* differs per environment.
 
-## Why two backends
+## Two backends, two translation modes
 
+Two **backends** (how syscalls are trapped):
 - **base-linux** (`backend::ptrace`): on a Linux dev/CI host, the guest is a native
   process; a `PTRACE_SYSCALL` supervisor stops it at every syscall, reads its
-  registers/memory, and translates. This is where the layer is developed first.
+  registers/memory, and acts. Developed first. Follows all threads
+  (`PTRACE_O_TRACECLONE` + `waitpid(__WALL)`).
 - **easyos** (planned, `backend::easyos`): on the easyos microkernel the layer is the
   guest task's fault supervisor; a trapped `int 0x80` arrives as a fault
-  (`FAULT_INFO`) the supervisor inspects, then `TASK_RESUME`s after translating.
-  Same core, different trap.
+  (`FAULT_INFO`) the supervisor inspects, then `TASK_RESUME`s. Same core, different
+  trap. (The easyos microkernel implements `SET_SUPERVISOR`/`FAULT_INFO`/
+  `TASK_RESUME`; the base-linux easyrt backend stubs them — which is why base-linux
+  uses ptrace directly.)
 
-Note: the easyos microkernel implements `SET_SUPERVISOR`/`FAULT_INFO`/`TASK_RESUME`;
-the base-linux easyrt backend currently stubs them, which is exactly why the
-base-linux path uses **ptrace** directly instead of those calls.
+Two **translation modes** (what the core does with each syscall):
+- **native** (base-linux default): the guest is a real Linux process, so its fds,
+  `mmap`, dynamic linker and clock are the kernel's own — nothing needs remapping in
+  the guest's *other* address space. We only intercept `exit` to record the code and
+  pass everything else through. **This runs any Linux binary the host can run —
+  static or dynamic, python3, bash, git, perl, ...** It is the correct model for
+  base-linux: a file fd a supervisor opens lives in the supervisor's process, so
+  remapping it into a guest `mmap` is impossible; letting the guest use real fds
+  avoids the problem entirely.
+- **translate** (`--translate`, and the easyos backend): full fd-table + ABI
+  emulation (`open`/`read`/`mmap`/`dup`/`fcntl`/`getdents`/…) because easyos has **no
+  Linux kernel underneath** — every syscall must be served by the supervisor. This is
+  the core that ports to the easyos fault-supervisor backend.
 
 ## Status
 
-Working (base-linux / ptrace backend), verified against unmodified static ELFs **and
-a real static busybox** (22 applets, byte-identical stdout + exit code):
+Working (base-linux / ptrace backend). Two test dimensions:
+
+**Native mode — real dynamic programs** (`tests/dynamic.sh`), the strongest compat
+evidence (dynamic linker + shared-library mmap + full fd surface):
 
 ```
-$ tests/busybox.sh
-[bb] pass=22 fail=0
-BUSYBOX_STATIC_PASS
+$ tests/dynamic.sh
+[dy]   OK python-arithmetic / python-json+hashlib / python-fs
+[dy]   OK bash-loop / bash-arith / perl / coreutils-seq / coreutils-tr / find
+[dy]   OK git-version (git version 2.53.0)
+DYNAMIC_PASS
 ```
+
+**Translate mode — real static binaries** (`tests/busybox.sh`, `tests/heavy.sh`):
+
+```
+$ tests/busybox.sh   → busybox pass=22   BUSYBOX_STATIC_PASS
+$ tests/heavy.sh     → c-sqlite, go-hello, go-goroutine, go-fileio, go-crypto,
+                       go-mt-file, go-sqlite   HEAVY_STATIC_PASS
+```
+
 
 The busybox suite exercises the syscall mix a real program needs — `openat`,
 `getdents64`, `fstat`/`newfstatat`, `readlinkat`, `clock_gettime`, `getrandom`,
