@@ -181,7 +181,7 @@ impl PtraceTrap {
                         let envp_ptr = argv_ptr + (argc + 1) * 8;
                         let mut envc = 0u64;
                         while envc < 4096 && peek(envp_ptr + envc * 8) != 0 { envc += 1; }
-                        let ps = (argc_ptr - 0x40) & !0xf;
+                        let ps = (argc_ptr - 0x100) & !0xf;
                         poke(ps, argv_ptr);       // ps_argvstr
                         poke(ps + 8, argc);       // ps_nargvstr
                         poke(ps + 16, envp_ptr);  // ps_envstr

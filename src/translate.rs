@@ -533,7 +533,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // KERN_ARND (CTL_KERN=1, KERN_ARND=24): fill old with *oldlenp random
                 // bytes; libc's arc4random uses this. Without it the RNG buffer is
                 // left as arith-0 and later pointer math corrupts (jemalloc crash).
-                if mib[0] == 1 && mib[1] == 24 {
+                // KERN_ARND: FreeBSD=24, NetBSD=81. Provide random bytes.
+                let arnd = if self.guest.name().eq_ignore_ascii_case("netbsd") { 81 } else { 24 };
+                if mib[0] == 1 && mib[1] == arnd {
                     let mut l = [0u8; 8];
                     trap.read_mem(oldlenp, &mut l);
                     let want = u64::from_ne_bytes(l) as usize;
