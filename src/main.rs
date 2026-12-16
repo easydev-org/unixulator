@@ -37,6 +37,7 @@ fn main() {
     // Optional leading mode flag.
     let mut translate_mode = false;
     let mut guest_name: Option<String> = None;
+    let mut rootfs: Option<String> = None;
     // `--version` / `--help` / `--list-guests` work with no guest.
     if let Some(a) = argv.get(1) {
         match a.as_str() {
@@ -58,6 +59,11 @@ fn main() {
             "--guest" => {
                 if argv.len() < 4 { eprintln!("--guest needs a name"); usage(); }
                 guest_name = Some(argv[2].clone());
+                argv.remove(2);
+            }
+            "--rootfs" => {
+                if argv.len() < 4 { eprintln!("--rootfs needs a dir"); usage(); }
+                rootfs = Some(argv[2].clone());
                 argv.remove(2);
             }
             _ => { eprintln!("unknown flag: {}", argv[1]); usage(); }
@@ -96,11 +102,12 @@ fn main() {
     // Base-linux default is native (real process -> real fds/mmap/ld.so); the full
     // translation core is used for the easyos backend or with --translate.
     let mut lu = if translate_mode {
-        Linuxulator::new(HostConsole, HostFs)
+        Linuxulator::new(HostConsole, HostFs{rootfs:rootfs.clone()})
     } else {
-        Linuxulator::new_native(HostConsole, HostFs)
+        Linuxulator::new_native(HostConsole, HostFs{rootfs:rootfs.clone()})
     };
     lu.set_guest(guest_abi);
+    lu.rootfs = rootfs.clone();
 
     let code = trap.run(&mut |t, regs| lu.translate(t, regs));
     std::process::exit(code);

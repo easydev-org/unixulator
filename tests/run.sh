@@ -51,4 +51,5 @@ bash "$HERE/static-libc.sh" || { echo "FAIL: static-libc suite"; exit 1; }
 bash "$HERE/go-apps.sh" || { echo "FAIL: go-apps suite"; exit 1; }
 bash "$HERE/go-multi-os.sh" || { echo "FAIL: go-multi-os suite"; exit 1; }
 bash "$HERE/dynamic-go.sh" || { echo "FAIL: dynamic-go suite"; exit 1; }
+bash "$HERE/distro-linux.sh" || { echo "FAIL: distro-linux suite"; exit 1; }
 echo "UNIXULATOR_TESTS_PASS"

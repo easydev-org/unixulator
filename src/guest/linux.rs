@@ -12,7 +12,7 @@ mod n {
     pub const READ: u64 = 0; pub const WRITE: u64 = 1; pub const CLOSE: u64 = 3;
     pub const LSEEK: u64 = 8; pub const EXIT: u64 = 60; pub const EXIT_GROUP: u64 = 231;
     pub const OPEN: u64 = 2; pub const OPENAT: u64 = 257; pub const GETDENTS64: u64 = 217;
-    pub const NEWFSTATAT: u64 = 262; pub const FSTAT: u64 = 5; pub const FTRUNCATE: u64 = 77;
+    pub const STAT: u64 = 4; pub const LSTAT: u64 = 6; pub const NEWFSTATAT: u64 = 262; pub const FSTAT: u64 = 5; pub const FTRUNCATE: u64 = 77;
     pub const FCHMOD: u64 = 91; pub const FCHOWN: u64 = 93; pub const FCHDIR: u64 = 81;
     pub const FSYNC: u64 = 74; pub const FDATASYNC: u64 = 75; pub const FLOCK: u64 = 73;
     pub const FCNTL: u64 = 72; pub const PREAD64: u64 = 17; pub const PWRITE64: u64 = 18;
@@ -52,6 +52,8 @@ impl GuestAbi for Linux {
             x if x == n::OPEN => Op::Open,
             x if x == n::OPENAT => Op::OpenAt,
             x if x == n::GETDENTS64 => Op::Getdents64,
+            x if x == n::STAT => Op::Stat,
+            x if x == n::LSTAT => Op::Stat,
             x if x == n::NEWFSTATAT => Op::Newfstatat,
             x if x == n::FSTAT => Op::Fstat,
             x if x == n::FTRUNCATE => Op::Ftruncate,

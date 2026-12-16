@@ -17,6 +17,7 @@ pub enum Op {
     Open, OpenAt,
     Exit, ExitGroup,
     Getdents64, Fstat, Newfstatat,
+    Stat,
     Ftruncate, Fchmod, Fchown, Fchdir, Fsync, Fdatasync, Flock, Fcntl,
     Pread64, Pwrite64,
     Dup, Dup2, Dup3,

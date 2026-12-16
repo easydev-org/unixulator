@@ -62,10 +62,16 @@ pub trait FileSys {
 }
 
 /// Real host file syscalls (base-linux). Falls back to the supervisor's own fds.
-pub struct HostFs;
+/// When `rootfs` is set, every absolute guest path is transparently re-rooted under
+/// it (a userspace chroot implemented entirely in the translator — no kernel chroot).
+pub struct HostFs {
+    pub rootfs: Option<String>,
+}
 
 impl FileSys for HostFs {
     fn open(&mut self, path: &[u8], flags: i32) -> Result<i32, i64> {
+        let mapped = remap_path(self.rootfs.as_deref(), path);
+        let path = &mapped[..];
         let mut c = vec![0u8; path.len() + 1];
         c[..path.len()].copy_from_slice(path);
         // SAFETY: RUST: NUL-terminated path, valid flags; open(2) copies the string.
@@ -94,6 +100,37 @@ impl FileSys for HostFs {
     }
 }
 
+/// Re-root an absolute guest path under `rootfs`, normalising `..` so a guest
+/// cannot escape the rootfs. This is a userspace chroot done in the translator
+/// (no kernel chroot, no namespaces). Relative paths and paths already inside the
+/// rootfs are left alone.
+pub fn remap_path(rootfs: Option<&str>, path: &[u8]) -> Vec<u8> {
+    let root = match rootfs { Some(r) if !r.is_empty() => r, _ => return path.to_vec() };
+    if path.first() != Some(&b'/') {
+        return path.to_vec();
+    }
+    if path.starts_with(root.as_bytes()) {
+        return path.to_vec();
+    }
+    // Normalise "/a/../b" -> "/b" and "/./" -> "/".
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for seg in path.split(|&b| b == b'/') {
+        match seg {
+            b"" | b"." => {}
+            b".." => { parts.pop(); }
+            other => parts.push(other),
+        }
+    }
+    let mut out = Vec::with_capacity(root.len() + path.len() + 1);
+    out.extend_from_slice(root.as_bytes());
+    for seg in parts {
+        out.push(b'/');
+        out.extend_from_slice(seg);
+    }
+    if out.len() == root.len() { out.push(b'/'); }
+    out
+}
+
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(-1).abs()
 }
@@ -109,17 +146,19 @@ pub struct Linuxulator<C: Console, F: FileSys> {
     native: bool,
     /// The guest OS ABI (syscall-number table + errno mapping). Defaults to Linux.
     guest: &'static dyn crate::guest::GuestAbi,
+    /// Optional userspace rootfs prefix (absolute guest paths are re-rooted here).
+    pub rootfs: Option<String>,
 }
 
 impl<C: Console, F: FileSys> Linuxulator<C, F> {
     pub fn new(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), native: false, guest: &crate::guest::linux::Linux }
+        Linuxulator { console, fs, fds: HashMap::new(), native: false, guest: &crate::guest::linux::Linux, rootfs: None }
     }
 
     /// Base-linux mode: the guest runs natively; only `exit` is intercepted. Use this
     /// when the guest is a real Linux process (ptrace backend on a Linux host).
     pub fn new_native(console: C, fs: F) -> Self {
-        Linuxulator { console, fs, fds: HashMap::new(), native: true, guest: &crate::guest::linux::Linux }
+        Linuxulator { console, fs, fds: HashMap::new(), native: true, guest: &crate::guest::linux::Linux, rootfs: None }
     }
 
     /// Resolve a guest fd to a host fd. The standard fds 0/1/2 pass straight
@@ -141,6 +180,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         self.fds.insert(g, host_fd);
         g
     }
+
+    /// Re-root an absolute guest path under self.rootfs (userspace chroot). No-op if
+    /// rootfs is unset or the path is relative.
+    fn reroot(&self, path: &[u8]) -> Vec<u8> { remap_path(self.rootfs.as_deref(), path) }
 
     /// Read a NUL-terminated path from guest memory (bounded).
     fn read_path<T: Trap>(trap: &mut T, addr: u64) -> Vec<u8> {
@@ -243,11 +286,12 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let dirfd = regs.a[0] as i64;
                 let path_ptr = regs.a[1];
                 let flags = regs.a[2] as i32;
-                let path = Self::read_path(trap, path_ptr);
+                let path0 = Self::read_path(trap, path_ptr);
+                let path = self.reroot(&path0);
                 // Only absolute paths + AT_FDCWD are handled for now; relative dirfd
                 // resolution is a later step.
                 let _ = dirfd;
-                if !path.starts_with(b"/") && dirfd != AT_FDCWD {
+                if !path0.starts_with(b"/") && dirfd != AT_FDCWD {
                     return Action::Return((-2i64) as u64); // -ENOENT
                 }
                 // Mask out O_LARGEFILE etc. is unnecessary: base-linux host == Linux.
@@ -470,6 +514,20 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     None => Action::Return((-9i64) as u64),
                 }
             }
+            crate::guest::Op::Stat => {
+                // stat(path, buf) / lstat(path, buf): reroot the path, stat it.
+                let path_ptr = regs.a[0];
+                let stat_ptr = regs.a[1];
+                let path = self.reroot(&Self::read_path(trap, path_ptr));
+                let mut c = vec![0u8; path.len() + 1];
+                c[..path.len()].copy_from_slice(&path);
+                let mut st = [0u8; 144];
+                // SAFETY: raw newfstatat(2) with a valid path + buffer.
+                let r = unsafe { libc::syscall(libc::SYS_newfstatat, libc::AT_FDCWD,
+                    c.as_ptr() as *const libc::c_char, st.as_mut_ptr(), 0i32) };
+                if r < 0 { Action::Return((-(errno() as i64)) as u64) }
+                else { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+            }
             crate::guest::Op::Newfstatat => {
                 // newfstatat(dirfd, path, statbuf, flags): resolve dirfd through the
                 // map, then perform it ourselves so struct stat matches.
@@ -479,7 +537,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let path_ptr = regs.a[1];
                 let stat_ptr = regs.a[2];
                 let flags = regs.a[3] as i32;
-                let path = Self::read_path(trap, path_ptr);
+                let path = self.reroot(&Self::read_path(trap, path_ptr));
                 let hdirfd: i32 = if gdirfd == AT_FDCWD as i32 {
                     libc::AT_FDCWD
                 } else {
