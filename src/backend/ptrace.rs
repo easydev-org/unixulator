@@ -254,17 +254,7 @@ impl Trap for PtraceTrap {
                     if std::env::var_os("LU_SIGTRACE").is_some() {
                         let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                         unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                        eprintln!("[pt] tid={} deliver signal={} rip={:#x} rax={:#x}", tid, sig, q.rip, q.rax);
-                        if std::env::var_os("ALLPDUMP").is_some() {
-                            eprintln!("[tid] crash tid={} mainchild={}", tid, self.child.id() as i32);
-                            // allp slice header at 0x59b450: [ptr, len, cap]
-                            let rd = |a:u64| unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, a as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
-                            let ptr=rd(0x59b450); let len=rd(0x59b458); let cap=rd(0x59b460);
-                            let a0 = if ptr!=0 { rd(ptr) } else { 0xdead };
-                            let m0p = rd(0x59c780+0xd8); // m0.p
-                            let g0m = rd(0x59b9c0+0x30); // g0.m
-                            eprintln!("[allp] allp[0]={:#x} m0.p={:#x} g0.m={:#x}", a0, m0p, g0m);
-                        }
+                        eprintln!("[pt] tid={} deliver signal={} rip={:#x}", tid, sig, q.rip);
                     }
                     resume_sig = sig;
                     handle_syscall = false;

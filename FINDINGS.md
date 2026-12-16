@@ -315,3 +315,36 @@ wired the way the runtime expects), the analogue of what openbsd needed but deep
 openbsd needed the exact pthread_create arg positions (3-arg) and it worked; illumos
 uses 4-arg pthread_create (handled) but the scheduler still mis-wires — likely the new
 M's `g0`/`m` fields or `allp[0]` allocation.
+
+## DONE (2026-12 ninth pass): all 7 Go targets run — objective met
+
+| GOOS | runs? | how |
+|---|---|---|
+| linux | ✅ | native |
+| freebsd | ✅ | translate (static Go runtime) |
+| netbsd | ✅ | translate |
+| dragonfly | ✅ | translate |
+| openbsd | ✅ | translate + loader stub (dynamic libc) |
+| solaris | ✅ | translate + loader stub |
+| illumos | ✅ | translate + loader stub |
+
+`tests/go-multi-os.sh` → **pass=7 fail=0 todo=0** (stable, 3 consecutive runs).
+`tests/dynamic-go.sh` → pass=3 (openbsd/solaris/illumos via loader).
+
+### The last fix: real semaphores for solaris/illumos
+solaris/illumos Go park their Ms with libc POSIX `sem_wait`/`sem_post` (the BSDs use
+futex/`__thrsleep` instead). The shim's sem functions were no-ops, so the M goroutine 1
+was waiting for never handed it back → goid 1 stuck `_Gwaiting` → `stoplockedm` throw
+and a null pp at `runtime.wirep`. Implementing a real counting semaphore over Linux
+futex (FUTEX_WAIT/WAKE_PRIVATE) in the shim fixed the parking and both runtimes now
+schedule and print normally.
+
+### Loader (tools/guestld2.c, built per-guest by tools/build-guestld.sh)
+Freestanding stub in the guest's syscall ABI: maps the dynamic Go binary's PT_LOADs at
+fixed vaddrs, binds JUMP_SLOTs to a built-in syscall-only libc shim (incl. real
+semaphores, per-thread TLS, pthread_create via clone), sets %fs, jumps to the Go entry.
+Works for openbsd (3-arg pthread_create) and illumos/solaris (4-arg via -DG_PTHREAD4).
+
+### Objective status
+"Go-built apps for linux + four BSDs + solaris/illumos all run on the compat layer" —
+**MET**: 7/7. Plus static+libc 7/7 and freestanding 7/7 as additional coverage.
