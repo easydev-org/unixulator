@@ -54,15 +54,15 @@ Two **translation modes** (what the core does with each syscall):
 
 Working (base-linux / ptrace backend). Two test dimensions:
 
-**Native mode — real dynamic programs** (`tests/dynamic.sh`), the strongest compat
-evidence (dynamic linker + shared-library mmap + full fd surface):
+**Native mode — real dynamic programs** (`tests/dynamic.sh`, `tests/toolchain.sh`), the
+strongest compat evidence (dynamic linker + shared-library mmap + full fd surface +
+exec chains):
 
 ```
-$ tests/dynamic.sh
-[dy]   OK python-arithmetic / python-json+hashlib / python-fs
-[dy]   OK bash-loop / bash-arith / perl / coreutils-seq / coreutils-tr / find
-[dy]   OK git-version (git version 2.53.0)
-DYNAMIC_PASS
+$ tests/dynamic.sh    → python3/bash/perl/git/coreutils/find + gunzip exec-chain +
+                        shell-exec-script   DYNAMIC_PASS (12/12)
+$ tests/toolchain.sh  → sed/awk/cut/sort/uniq/wc/head/tail/stat/du/cksum/od/gzip/
+                        md5sum/sha256sum/tar/tr/tee/grep/cat   TOOLCHAIN_PASS (22/22)
 ```
 
 **Translate mode — real static binaries** (`tests/busybox.sh`, `tests/heavy.sh`):
