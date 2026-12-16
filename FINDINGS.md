@@ -586,3 +586,21 @@ piece to get illumos ksh producing output on base-linux. It is a bounded, well-s
 supervisor operation (analogous to the FRB SyscallFill file-mmap work).
 
 5 distros still fully pass; UNIXULATOR_TESTS_PASS.
+
+## illumos mmapobj done; TLS-setup is the next layer (2026-12)
+
+Implemented mmapobj(127) (Action::Mmapobj + backend): the supervisor preads the ELF from
+the host fd, maps one anon region spanning the PT_LOAD vaddr range in the guest, fills each
+segment from the file at syscall-exit, and writes mmapobj_result_t[] +
+MR_HDR_ELF. Result: illumos's real rtld now LOADS its libraries (libumem, libc, ...) —
+the hard "libumem.so.1: unknown file type" wall is gone.
+
+Next discrete layer: the rtld now stops at
+  ld.so.1: ksh: fatal: /tmp/ilr/ksh: TLS requirement failure : TLS support is unavailable
+i.e. illumos static-TLS setup. ksh/ld.so present no PT_TLS in these files but the rtld still
+gates on TLS capability — it derives RT_FL_TLS from its own setup (AT_SUN_LDDATA / a
+lwp_private probe) that isn't satisfied by our synthesized auxv. lwp_private(166) is now
+mapped to arch_prctl SET/GET_FS; remaining is the exact TLS-capability signal the rtld reads
+at startup (likely a sysconfig capability or AT_SUN_LDDATA semantics). DISTRO_ILLUMOS_PENDING.
+
+5 distros still fully pass; UNIXULATOR_TESTS_PASS.
