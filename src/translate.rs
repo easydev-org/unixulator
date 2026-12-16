@@ -591,7 +591,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // foreign number on Linux and fail.
                 let fd = regs.a[4];
                 let anon = (flags & MAP_ANONYMOUS != 0)
-                    || (flags & 0x1000 != 0) // FreeBSD MAP_ANON
+                    || (flags & 0x1000 != 0) // FreeBSD/NetBSD/DragonFly/MacOS MAP_ANON
+                    || (flags & 0x100 != 0)  // illumos/solaris MAP_ANON=0x100
                     || fd == u64::MAX
                     || fd == (-1i64) as u64
                     || (fd as u32) == 0xffff_ffff;
@@ -599,7 +600,22 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if anon {
                     if foreign {
                         // Re-issue as Linux mmap(MAP_ANONYMOUS|MAP_PRIVATE, fd=-1).
-                        let lflags = (flags & !0x1000u64) | MAP_ANONYMOUS;
+                        let nm = self.guest.name();
+                        let illumos = nm.eq_ignore_ascii_case("illumos")
+                            || nm.eq_ignore_ascii_case("solaris");
+                        let lflags = if illumos {
+                            // illumos/solaris: PRIVATE=2 FIXED=0x10 SHARED=1 ANON=0x100
+                            // NORESERVE=0x40. Linux: ANON=0x20 NORESERVE=0x4000.
+                            let mut f = 0u64;
+                            if flags & 0x1 != 0 { f |= 0x1; }
+                            if flags & 0x2 != 0 { f |= 0x2; }
+                            if flags & 0x10 != 0 { f |= 0x10; }
+                            if flags & 0x40 != 0 { f |= 0x4000; }
+                            f | MAP_ANONYMOUS
+                        } else {
+                            // FreeBSD/NetBSD/DragonFly/openbsd: ANON=0x1000 -> Linux 0x20.
+                            (flags & !0x1000u64) | MAP_ANONYMOUS
+                        };
                         Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], lflags, u64::MAX, regs.a[5]])
                     } else {
                         Action::Pass

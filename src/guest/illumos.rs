@@ -13,6 +13,7 @@ pub struct Illumos;
 #[allow(dead_code)]
 mod n {
     pub const EXIT: u64 = 1; pub const FORK: u64 = 2; pub const READ: u64 = 3;
+    pub const PREAD: u64 = 68; pub const SETFS_PRIV: u64 = 0x1000; pub const THREAD_PRIV: u64 = 0x1001;
     pub const WRITE: u64 = 4; pub const OPEN: u64 = 5; pub const CLOSE: u64 = 6;
     pub const LSEEK: u64 = 19; pub const FSTAT: u64 = 28; pub const FCNTL: u64 = 55;
     pub const IOCTL: u64 = 54; pub const DUP: u64 = 41; pub const DUP2: u64 = 90;
@@ -27,6 +28,9 @@ impl GuestAbi for Illumos {
     fn op(&self, nr: u64) -> Option<Op> {
         Some(match nr {
             x if x == n::READ => Op::Read,
+            x if x == n::PREAD => Op::Pread64,
+            x if x == n::SETFS_PRIV => Op::SetFs,
+            x if x == n::THREAD_PRIV => Op::ThreadCreatePriv,
             x if x == n::WRITE => Op::Write,
             x if x == n::OPEN => Op::Open,
             x if x == n::OPENAT => Op::OpenAt,

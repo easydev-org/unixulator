@@ -39,6 +39,18 @@ typedef unsigned short u16; typedef unsigned int u32; typedef unsigned char u8;
 #ifndef G_EXIT
 #define G_EXIT 1
 #endif
+#ifndef G_MAP_ANON
+#define G_MAP_ANON 0x1002
+#endif
+#ifndef G_MAP_PRIV
+#define G_MAP_PRIV 0x2
+#endif
+#ifndef G_MAP_FIXED
+#define G_MAP_FIXED 0x10
+#endif
+#ifndef G_CLOCK
+#define G_CLOCK 87
+#endif
 #ifndef G_FSTAT
 #define G_FSTAT 189
 #endif
@@ -72,7 +84,7 @@ static void*sh_mmap(void*a,unsigned long l,int p,int f,int fd,long o){ return (v
 static int  sh_munmap(void*a,unsigned long l){ return 0; }
 static int  sh_madvise(void*a,unsigned long l,int adv){ return 0; }
 static int  sh_sched_yield(void){ return 0; }
-static int  sh_clock_gettime(int id,void*tp){ return (int)sc(87,(long)id,(long)tp,0,0,0,0); }
+static int  sh_clock_gettime(int id,void*tp){ return (int)sc(G_CLOCK,(long)id,(long)tp,0,0,0,0); }
 static int* sh_errno(void){ return &g_errno; }
 static int* sh___errno(void){ return &g_errno; }
 static int  sh_issetugid(void){ return 0; }
@@ -116,18 +128,50 @@ static void sh_usleep(unsigned u){ (void)u; }
 // starts at fn(arg). This is enough for the Go runtime's first extra M.
 static int sh_pthread_create(void*attr, void*(*fn)(void*), void*arg){
     (void)attr;
-    u64 f=(u64)fn, a=(u64)arg;
-    // Go's pthread_create trampoline passes (attr, fn, arg, ...) but the arg
-    // positions can differ; the real entry is always a code address (0x4xxxxx).
-    if(!(f>=0x400000&&f<0x500000) && (a>=0x400000&&a<0x500000)){ u64 t=f; f=a; a=t; }
-    long stk=sc(G_MMAP,0,0x100000,3,0x1002,-1,0);
+    // Go's openbsd pthread_create trampoline calls libc pthread_create with
+    // (attr, start_routine, arg, ...) but the wrapper packs them so that the
+    // register slots arrive as: rsi=attr-ish, rdx=start_routine(mstart_stub),
+    // rcx=mp. Capture rcx as the real arg (mp) and use rdx as the entry.
+    u64 entry=(u64)arg;         // rdx = mstart_stub (0x47c000)
+    u64 mp=0; __asm__ volatile("mov %%rcx,%0":"=r"(mp));  // rcx = mp
+    if(!(entry>=0x400000&&entry<0x500000)){ u64 t=entry; entry=(u64)fn; fn=(void*)t; (void)fn; }
+    long stk=sc(G_MMAP,0,0x100000,3,G_MAP_ANON,-1,0);
     if(stk<0) return 11;
     long stktop=stk+0x100000-64;
-    long tls=sc(G_MMAP,0,0x10000,3,0x1002,-1,0);
+    long tls=sc(G_MMAP,0,0x10000,3,G_MAP_ANON,-1,0);
     long fsb = tls<0 ? 0 : (tls+0x8000);
-    sc(0x1001,(long)f,(long)a,stktop,fsb,0,0);
+    sc(0x1001,(long)entry,(long)mp,stktop,fsb,0,0);
     return 0;
 }
+
+
+// illumos extra libc symbols the Go runtime references (event ports, semaphores,
+// rctl, misc). Stubs so the GOT isn't a null pointer; the simple programs here
+// don't exercise them deeply.
+static int sh_pthread_self(void){ return 0; }
+static int sh_pthread_kill(void*a,int sig){ return 0; }
+static int sh_pthread_attr_getstack(void*a,void**b,unsigned long*c){ if(b)*b=0; if(c)*c=0; return 0; }
+static int sh_pthread_attr_setstack(void*a,void*b,unsigned long c){ return 0; }
+static int sh_raise(int sig){ return 0; }
+static int sh_port_create(unsigned a,unsigned b){ return -1; }
+static int sh_port_associate(int a,int b,void*c,int d){ return -1; }
+static int sh_port_dissociate(int a,int b){ return -1; }
+static int sh_port_alert(int a,void*b,int c){ return 1; }
+static int sh_port_getn(int a,void*b,int c,void*d,unsigned*e){ return -1; }
+static int sh_sem_init(void*a,int b,unsigned c){ return 0; }
+static int sh_sem_post(void*a){ return 0; }
+static int sh_sem_wait(void*a){ return 0; }
+static int sh_sem_reltimedwait_np(void*a,void*b){ return 0; }
+static long sh_sysconf(int n){ if(n==11) return 4096; /*illumos _SC_PAGESIZE=0xb*/ return 1; }
+static int sh_uname(void*b){ return 0; }
+static int sh_accept4(int a,void*b,void*c,int d){ return -1; }
+static int sh_xnet_socket(int a,int b,int c){ return -1; }
+static int sh_getrctl(const char*a,int b,void*c,unsigned long*d){ return -1; }
+static int sh_rctlblk_get_local_action(void*a,int*b){ if(b)*b=0; return -1; }
+static int sh_rctlblk_get_local_flags(void*a,unsigned*b){ if(b)*b=0; return 0; }
+static long sh_rctlblk_get_value(void*a){ return 0; }
+static long sh_rctlblk_size(void){ return 0; }
+static void* sh_malloc(unsigned long n){ return (void*)sc(G_MMAP,0,(n+4095)&~4095ul,3,G_MAP_ANON,-1,0); }
 
 struct syment { const char*name; void*fn; };
 static const struct syment symtab[] = {
@@ -146,6 +190,15 @@ static const struct syment symtab[] = {
     {"pthread_attr_getstacksize",(void*)sh_pthread_attr_getstacksize},{"pthread_attr_setdetachstate",(void*)sh_pthread_attr_setdetachstate},
     {"pthread_sigmask",(void*)sh_pthread_sigmask},{"pthread_create",(void*)sh_pthread_create},
     {"__thrsleep",(void*)sh___thrsleep},{"__thrwakeup",(void*)sh___thrwakeup},{"usleep",(void*)sh_usleep},
+    {"pthread_self",(void*)sh_pthread_self},{"pthread_kill",(void*)sh_pthread_kill},
+    {"pthread_attr_getstack",(void*)sh_pthread_attr_getstack},{"pthread_attr_setstack",(void*)sh_pthread_attr_setstack},
+    {"raise",(void*)sh_raise},{"port_create",(void*)sh_port_create},{"port_associate",(void*)sh_port_associate},
+    {"port_dissociate",(void*)sh_port_dissociate},{"port_alert",(void*)sh_port_alert},{"port_getn",(void*)sh_port_getn},
+    {"sem_init",(void*)sh_sem_init},{"sem_post",(void*)sh_sem_post},{"sem_wait",(void*)sh_sem_wait},
+    {"sem_reltimedwait_np",(void*)sh_sem_reltimedwait_np},{"sysconf",(void*)sh_sysconf},{"uname",(void*)sh_uname},
+    {"accept4",(void*)sh_accept4},{"__xnet_socket",(void*)sh_xnet_socket},{"getrctl",(void*)sh_getrctl},
+    {"rctlblk_get_local_action",(void*)sh_rctlblk_get_local_action},{"rctlblk_get_local_flags",(void*)sh_rctlblk_get_local_flags},
+    {"rctlblk_get_value",(void*)sh_rctlblk_get_value},{"rctlblk_size",(void*)sh_rctlblk_size},{"malloc",(void*)sh_malloc},
     {0,0}
 };
 
@@ -160,7 +213,8 @@ int main_proto(long argc,char**argv){
     const char* path=argv[1];
     int fd=sc(G_OPEN,(long)path,0,0,0,0,0);
     if(fd<0) die("guestld2: open\n");
-    Ehdr eh; if(sc(G_PREAD,fd,(long)&eh,sizeof eh,0,0,0)!=(i64)sizeof eh) die("guestld2: eh\n");
+    Ehdr eh; long pr=sc(G_PREAD,fd,(long)&eh,sizeof eh,0,0,0);
+    if(pr!=(i64)sizeof eh) die("guestld2: eh\n");
     // Map PT_LOADs at fixed vaddr (page-aligned) + find PT_DYNAMIC.
     u64 dyn=0, dynsz=0;
     for(int i=0;i<eh.e_phnum;i++){
@@ -169,7 +223,7 @@ int main_proto(long argc,char**argv){
         if(ph.type!=1) continue;
         u64 skew=ph.vaddr & 0xfffull, av=ph.vaddr-skew, asz=ph.memsz+skew;
         int prot=7; // RWX (overlapping segments under FIXED would strip X)
-        u64 m=sc(G_MMAP, av, asz, prot, 0x12 /*PRIVATE|FIXED*/, -1, 0);
+        u64 m=sc(G_MMAP, av, asz, prot, (G_MAP_PRIV|G_MAP_FIXED), -1, 0);
         if(m!=av) die("guestld2: mmap LOAD\n");
         if(ph.filesz) sc(G_PREAD,fd,(long)ph.vaddr,ph.filesz, ph.off,0,0);
     }
@@ -200,7 +254,7 @@ int main_proto(long argc,char**argv){
     u64 fsb=((u64)tlsblk & ~0xffffUL) + 0x8000;
     sc(0x1000 /*unixulator SETFS_PRIV*/, fsb, 0,0,0,0,0);
     // Build a minimal FreeBSD/OpenBSD-style stack and jump to the Go entry.
-    u64 stk=sc(G_MMAP,0,0x40000,3,0x1002 /*PRIVATE|ANON*/, -1,0)+0x40000;
+    u64 stk=sc(G_MMAP,0,0x40000,3,G_MAP_ANON, -1,0)+0x40000;
     int nargs=argc-1; u64 ap[64]; int na=nargs>60?60:nargs;
     u64 cur=stk-512;
     for(int i=0;i<na;i++){ const char*s=argv[1+i]; unsigned long n=0;while(s[n])n++; n++; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=s[k]; ap[i]=cur; }
