@@ -187,11 +187,10 @@ impl Trap for PtraceTrap {
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
                     // code); we override RIP/RDI so it runs `entry(arg)` instead.
-                    if let Some((entry, arg, tls)) = self.pending_thread.remove(&tid) {
-                        // Defer: apply at the child's own first stop (no race with it
-                        // running). Stash by the new tid.
-                        let _ = tls;
-                        self.wait_child_start.insert(new_tid as i32, (entry, arg, tls));
+                    if let Some((entry, arg, rsp3)) = self.pending_thread.remove(&tid) {
+                        // Defer: apply at the child's own first stop. Third element is
+                        // the child rsp (stack_top for ThreadCreate) or tls (unused here).
+                        self.wait_child_start.insert(new_tid as i32, (entry, arg, rsp3));
                     }
                     // ThreadCreateRegs (NetBSD lwp_tramp style) is stored under the
                     // PARENT tid when the clone is issued; re-key it to the new tid so
@@ -226,11 +225,12 @@ impl Trap for PtraceTrap {
                 } else if event == libc::PTRACE_EVENT_STOP || sig == libc::SIGSTOP {
                     // New-thread initial stop: apply any pending ThreadCreate start
                     // (RIP=entry, RDI=arg) here — the child is stopped, so no race.
-                    if let Some((entry, arg, _tls)) = self.wait_child_start.remove(&tid) {
+                    if let Some((entry, arg, stktop)) = self.wait_child_start.remove(&tid) {
                         let mut nr: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                         if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid,
                                 0 as *mut libc::c_void, &mut nr as *mut _ as *mut libc::c_void) } >= 0 {
                             nr.rip = entry; nr.rdi = arg;
+                            if stktop != 0 { nr.rsp = stktop; }
                             unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid,
                                 0 as *mut libc::c_void, &nr as *const _ as *mut libc::c_void); }
                         }
@@ -320,7 +320,7 @@ impl Trap for PtraceTrap {
                             // Issue Linux clone() in the GUEST (new thread lands in the
                             // guest's address space). SetTLS + thread flags. The child's
                             // RIP/RDI are fixed at the CLONE event so it runs entry(arg).
-                            self.pending_thread.insert(tid, (entry, arg, tls));
+                            self.pending_thread.insert(tid, (entry, arg, stack_top));
                             const CLONE_VM: u64 = 0x100;
                             const CLONE_FS: u64 = 0x200;
                             const CLONE_FILES: u64 = 0x400;

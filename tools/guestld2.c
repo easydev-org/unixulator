@@ -60,7 +60,7 @@ typedef struct { u32 st_name; u8 st_info,st_other; u16 st_shndx; u64 st_value,st
 // ---- built-in shim libc (guest syscall numbers fixed at compile time) --------
 static char tlsblk[16384];
 static int g_errno;
-static long sh_write(int fd,const void*b,unsigned long n){ return sc(G_WRITE,fd,(long)b,(long)n,0,0,0); }
+static long sh_write(int fd,const void*b,unsigned long n){ long r=sc(G_WRITE,fd,(long)b,(long)n,0,0,0); return r; }
 static long sh_read(int fd,void*b,unsigned long n){ return sc(G_READ,fd,(long)b,(long)n,0,0,0); }
 static int  sh_open(const char*p,int fl,int m){ return sc(G_OPEN,(long)p,fl,m,0,0,0); }
 static int  sh_close(int fd){ return sc(G_CLOSE,fd,0,0,0,0,0); }
@@ -72,7 +72,7 @@ static void*sh_mmap(void*a,unsigned long l,int p,int f,int fd,long o){ return (v
 static int  sh_munmap(void*a,unsigned long l){ return 0; }
 static int  sh_madvise(void*a,unsigned long l,int adv){ return 0; }
 static int  sh_sched_yield(void){ return 0; }
-static int  sh_clock_gettime(int id,void*tp){ return sc(G_FSTAT,0,0,0,0,0,0), -1; }
+static int  sh_clock_gettime(int id,void*tp){ return (int)sc(87,(long)id,(long)tp,0,0,0,0); }
 static int* sh_errno(void){ return &g_errno; }
 static int* sh___errno(void){ return &g_errno; }
 static int  sh_issetugid(void){ return 0; }
@@ -115,10 +115,17 @@ static void sh_usleep(unsigned u){ (void)u; }
 // pthread_create: clone the current address space onto a fresh stack. The child
 // starts at fn(arg). This is enough for the Go runtime's first extra M.
 static int sh_pthread_create(void*attr, void*(*fn)(void*), void*arg){
-    static char stk[1<<20];
-    long r = sc(56 /*linux clone is wrong here; guest clone? openbsd has no clone*/,
-                0,0,0,0,0,0);
-    (void)r;(void)attr;(void)fn;(void)stk;(void)arg;
+    (void)attr;
+    u64 f=(u64)fn, a=(u64)arg;
+    // Go's pthread_create trampoline passes (attr, fn, arg, ...) but the arg
+    // positions can differ; the real entry is always a code address (0x4xxxxx).
+    if(!(f>=0x400000&&f<0x500000) && (a>=0x400000&&a<0x500000)){ u64 t=f; f=a; a=t; }
+    long stk=sc(G_MMAP,0,0x100000,3,0x1002,-1,0);
+    if(stk<0) return 11;
+    long stktop=stk+0x100000-64;
+    long tls=sc(G_MMAP,0,0x10000,3,0x1002,-1,0);
+    long fsb = tls<0 ? 0 : (tls+0x8000);
+    sc(0x1001,(long)f,(long)a,stktop,fsb,0,0);
     return 0;
 }
 
@@ -185,6 +192,7 @@ int main_proto(long argc,char**argv){
                 const char*name=(const char*)(strtab_a+sym->st_name);
                 void*fn=find_sym(name);
                 if(fn) *(u64*)(rel->r_offset)= (u64)fn;
+
             }
         }
     }

@@ -360,6 +360,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             crate::guest::Op::SetFs => Action::SetFs(regs.a[0]),
+            crate::guest::Op::ThreadCreatePriv =>
+                Action::ThreadCreate { entry: regs.a[0], arg: regs.a[1], stack_top: regs.a[2], tls: regs.a[3] },
             crate::guest::Op::Settls => {
                 // netbsd _lwp_setprivate(ptr): %fs base = ptr. arch_prctl(SET_FS).
                 // Use SyscallN(argc=2) so R8/R9 (mp/g held across settls by lwp_tramp)

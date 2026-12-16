@@ -12,7 +12,7 @@ pub struct OpenBsd;
 #[allow(dead_code)]
 mod n {
     pub const EXIT: u64 = 1; pub const READ: u64 = 3; pub const WRITE: u64 = 4;
-    pub const PREAD: u64 = 173; pub const SETFS_PRIV: u64 = 0x1000; // unixulator-private: set %fs
+    pub const PREAD: u64 = 173; pub const SETFS_PRIV: u64 = 0x1000; pub const THREAD_PRIV: u64 = 0x1001; // unixulator-private: set %fs
     pub const OPEN: u64 = 5; pub const CLOSE: u64 = 6; pub const LSEEK: u64 = 199;
     pub const FSTAT: u64 = 551; pub const FCNTL: u64 = 92; pub const IOCTL: u64 = 54;
     pub const DUP: u64 = 41; pub const DUP2: u64 = 90; pub const MMAP: u64 = 197;
@@ -29,6 +29,7 @@ impl GuestAbi for OpenBsd {
             x if x == n::READ => Op::Read,
             x if x == n::WRITE => Op::Write,
             x if x == n::SETFS_PRIV => Op::SetFs,
+            x if x == n::THREAD_PRIV => Op::ThreadCreatePriv,
             x if x == n::PREAD => Op::Pread64,
             x if x == n::OPEN => Op::Open,
             x if x == n::OPENAT => Op::OpenAt,

@@ -252,3 +252,35 @@ Infrastructure added this pass (host-neutral, committed):
 So: 4/7 Go run (linux/freebsd/netbsd/dragonfly); openbsd/solaris/illumos Go now
 *start their runtime and reach runtime.main* but still need the libc-call-binding hook
 above. This is the precise, bounded last step — not a syscall-translation gap.
+
+## openbsd Go: nanotime fixed, runtime reaches mstart0/scheduler (2026-12 seventh pass)
+
+The one named blocker — "fatal error: nanotime returning zero" — is **fixed**. Root
+cause: openbsd Go's `nanotime1` → `libcCall(clock_gettime_trampoline)` →
+`clock_gettime@plt` → the shim. The shim's `clock_gettime` had been a stub returning
+-1 / a bogus syscall, so `ts` stayed zero. Fixed the shim to issue the *openbsd*
+clock_gettime(87) with the clockid translated (openbsd MONOTONIC=3 → Linux 1) — now
+nanotime returns real values and the runtime proceeds.
+
+With nanotime working, openbsd Go now runs its **entire runtime startup and starts
+threads**: it calls pthread_create (×3), the new Ms run `mstart_stub` → `mstart0` →
+`startTheWorldWithSema`. It currently faults at `runtime.mstart0`'s
+`cmpq $0x0,(%r14)` — i.e. the per-thread `g` (r14, loaded from -8(%fs)) is not a valid
+pointer on the freshly-cloned thread.
+
+New infrastructure (host-neutral, committed):
+- unixulator-private guest syscalls (openbsd): `0x1000` = set %fs (Action::SetFs via
+  PTRACE_SETREGS fs_base), `0x1001` = create thread (entry,arg,stack_top,tls →
+  Action::ThreadCreate → Linux clone, child starts at entry(arg)). This lets a guest
+  whose only thread API is libc `pthread_create` (no clone/thr_new) spawn real threads.
+- The ptrace backend applies the child's RIP/RDI/**RSP** at its first SIGSTOP
+  (wait_child_start now carries the stack pointer too).
+
+Remaining for openbsd (bounded, same class NetBSD needed): the new thread's `%fs` must
+hold a valid `g` before `mstart0` reads `(%r14)`. mstart_stub writes g from `m_g0(DI)`,
+so DI (the `mp` arg) and the CLONE_SETTLS base must line up. This is per-thread Go TLS
+plumbing, not a syscall-translation gap. Same approach applies to solaris/illumos once
+openbsd's thread start is correct.
+
+Go status: 4/7 fully run (linux/freebsd/netbsd/dragonfly). openbsd/solaris/illumos Go
+*start their runtime and spawn threads* (past nanotime), faulting only on per-thread g.

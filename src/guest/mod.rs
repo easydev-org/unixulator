@@ -38,6 +38,10 @@ pub enum Op {
     Settls,
     /// unixulator-private: set %fs base from a0 (for guests with no FS syscall).
     SetFs,
+    /// unixulator-private: create a thread. a0=entry fn, a1=arg, a2=stack_top.
+    /// Lets a guest with only libc pthread_create (no clone/thr_new) spawn real
+    /// threads: the shim's pthread_create calls this.
+    ThreadCreatePriv,
     /// NetBSD _lwp_create(309): ucontext* -> clone.
     LwpCreate,
     /// DragonFly lwp_create(495): lwpparams{start_func,arg,stack,...} -> clone.
