@@ -1115,8 +1115,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // uninitialised buffer makes programs (jq, glibc isatty) think they
             // are on a tty and block or misbehave.
             let req = a[1];
-            if a[0] <= 2 && (req == 0x5401 || req == 0x5402 || req == 0x5403 || req == 0x5404
-                || req == 0x5413 || req == 0x5410 || req == 0x541B || req == 0x5421) {
+            // fd 0/1/2 are a serial/pipe console, never a tty: answer ENOTTY for
+            // the whole tty/termios ioctl family (TCGETS 0x5401, TCSETS, TCGETS2
+            // 0x802c542a, TIOCGWINSZ 0x5413, FIONREAD, TIOCGPGRP, ...). glibc's
+            // isatty() uses TCGETS2 on modern systems; missing it makes programs
+            // (jq) think stdout is a tty and then block reading stdin.
+            let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
+            if a[0] <= 2 && is_tty_req {
                 ret = -25; // ENOTTY
             } else {
                 ret = 0;
