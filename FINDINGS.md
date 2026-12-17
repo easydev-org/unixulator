@@ -1407,3 +1407,22 @@ this needs SYS_THREAD_PARK/UNPARK wired to _umtx_op WAIT/WAKE on the waiter's ad
 the timer as a timeout source. OpenBSD cat+ksh still run+exit cleanly on easyos.
 
 base-linux is FULLY GREEN this turn (Linux/Alpine 10/10 + all BSDs + illumos).
+
+## easyos: real futex park/wake implemented; Go now spawns 3 guest threads (2026-12)
+
+Implemented actual blocking futex in the easyos backend (Action::Umtx):
+- WAIT_PRIVATE(0xf): if *addr == val, park the guest thread (record it as a waiter and do
+  NOT sup_set_ret) so it stays blocked in ST_UNIX_SYSCALL until a wake.
+- WAKE_PRIVATE(0x10): sup_set_ret(0) up to `val` (or all) waiters blocked on the same addr.
+- Deadlock breaker: if parking would leave no other non-waiter guest thread runnable, report
+  woken (0) instead of parking forever (Go is single-threaded at that instant).
+
+Result: FreeBSD Go now creates 3 guest threads (runtime m's) via SYS_SUP_THREAD and drives
+_umtx_op wait/wake among them (previously only 1 thread). It still does not reach main: all
+3 m's park on semaphores and the supervisor's cooperative wake does not advance Go's
+scheduler — closing this needs timer-driven preemptive rescheduling of parked guest threads
+(so a parked m is resumed by the timer, not only by a matching wake) plus exact Go semaphore
+protocol. That is the next block for Go-on-easyos.
+
+Baselines intact: OpenBSD ksh (KSH-EASYOS-OK, task 1 exit) and Alpine musl
+(ALPINE-MUSL-LIBC-ON-EASYOS) still pass on easyos with the new kernel.
