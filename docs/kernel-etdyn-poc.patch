@@ -1,5 +1,5 @@
 --- /tmp/elf.rs.orig	2026-12-17 02:26:25.468732978 +0000
-+++ src/elf.rs	2026-12-17 02:27:10.779219562 +0000
++++ src/elf.rs	2026-12-17 03:46:53.769712715 +0000
 @@ -10,6 +10,7 @@
  //! design.
  
@@ -20,16 +20,17 @@
      #[cfg(target_arch = "aarch64")]
      let want = EM_AARCH64;
      #[cfg(target_arch = "riscv64")]
-@@ -109,7 +111,7 @@
+@@ -109,7 +111,8 @@
          };
          match ph.p_type {
              PT_INTERP => return Err(ElfError::NeedsInterp),
 -            PT_DYNAMIC => return Err(ElfError::HasDynamic),
-+            PT_DYNAMIC => { if !is_dyn { return Err(ElfError::HasDynamic); } }
++            PT_DYNAMIC => { /* allowed: Go/static ET_EXEC emits PT_DYNAMIC that the
++                               guest's own runtime processes; we just load PT_LOADs. */ }
              PT_LOAD => {
                  if ph.p_memsz < ph.p_filesz {
                      return Err(ElfError::BadSegment);
-@@ -208,3 +210,34 @@
+@@ -208,3 +211,34 @@
      }
      Ok((entry, base, end, done.max(segments)))
  }
@@ -65,8 +66,21 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 03:40:01.570365509 +0000
-@@ -99,25 +99,43 @@
++++ src/arch/x86_64/user.rs	2026-12-17 03:55:34.624252215 +0000
+@@ -75,7 +75,11 @@
+     let pml4 = paging::new_kernel_space();
+     let span = end - base;
+     let frames = ((span + PAGE - 1) / PAGE) as usize;
+-    let phys = pmm::alloc_contiguous(frames)?;
++    crate::serial::write_str("[build] base="); crate::serial::write_hex(base);
++    crate::serial::write_str(" end="); crate::serial::write_hex(end);
++    crate::serial::write_str(" frames="); crate::serial::write_u32(frames as u32);
++    crate::serial::write_str("\n");
++    let phys = match pmm::alloc_contiguous(frames) { Some(p)=>p, None=>{ crate::serial::write_str("[build] alloc_contig FAILED\n"); return None; } };
+     unsafe { core::ptr::write_bytes(phys as *mut u8, 0, frames * PAGE as usize) };
+     for s in segs {
+         let dst = (phys + (s.vaddr - base)) as *mut u8;
+@@ -99,25 +103,41 @@
  }
  
  pub fn build(image: &[u8]) -> Option<(u64, u64)> {
@@ -102,9 +116,7 @@
 +    // lands at USER_BASE. For non-PIE bias==0 (unchanged behaviour).
 +    if pie {
 +        crate::elf::load_into_bias(image, phys, bias).ok()?;
-+    } else {
-+        crate::elf::load_into(image, phys).ok()?;
-+    }
++    } else { crate::elf::load_into(image, phys).ok()?; }
      paging::map_range(pml4, base, phys, span, PTE_PRESENT | PTE_WRITE | PTE_USER);
  
      // Every task's address space gets the shared read-only clock page.
@@ -117,7 +129,7 @@
      let stack_frames = USER_STACK_PAGES as usize;
      let stack_phys = pmm::alloc_contiguous(stack_frames)?;
      paging::map_range(
-@@ -128,5 +146,84 @@
+@@ -128,5 +148,84 @@
          PTE_PRESENT | PTE_WRITE | PTE_USER,
      );
  
@@ -202,18 +214,3 @@
 +    let _ = end;
 +    sp
 +}
-
-# ----------------------------------------------------------------------------
-# Additional easyos kernel additions for running REAL distro guests (all in the
-# local fork /tmp/kbuild2):
-#  * src/syscall.rs: SYS_SUP_MMAP=135 (supervisor maps fresh zeroed RW frames at a
-#      given VA in a supervised task; READ bit doubles as PRESENT, must be set) and
-#      SYS_SUP_SETFS=136 (set a supervised task %fs base).
-#  * src/sched.rs: Task.fs_base field + SwitchMeta.fs_base + switch_to installs it;
-#      switch_context asm writes MSR_FS_BASE(0xC0000100) from meta[5] (preserving
-#      rcx/rdx which carry new_fpu/old_fpu).
-#  * src/arch/x86_64/user.rs: build_with loads ET_DYN at USER_BASE, builds a real
-#      argc/argv/auxv stack; argv now ["/bin/cat","/etc/os-release"] for the demo.
-# Result: a real OpenBSD /bin/cat on easyos prints the served /etc/os-release
-# (ID=openbsd) and exits cleanly.
-# ----------------------------------------------------------------------------

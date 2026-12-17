@@ -1231,3 +1231,23 @@ runs to completion with correct output and clean exit.
 Still-open for a full distro suite on easyos: writable rootfs (tar/cp), fork/exec/pipes
 (real shell), and the same treatment for FreeBSD/NetBSD/DragonFly/illumos binaries.
 baselines musl + FreeBSD-ABI still PASS.
+
+## easyos: second distro (NetBSD) binary loads+runs Go runtime; OpenBSD cat milestone holds (2026-12)
+
+Two kernel/loader fixes enable Go/static ET_EXEC distro binaries on easyos:
+  * elf.rs: allow PT_DYNAMIC for ET_EXEC too (Go static binaries always emit it; the
+    guest runtime processes it — we only load PT_LOADs).
+  * user.rs: build_with loads an ET_EXEC at its link address if >= USER_BASE.
+Built real NetBSD Go binaries at USER_BASE via `GOOS=netbsd go build -ldflags "-T
+0x8000100000"` (first LOAD 0x80000ff000 >= USER_BASE; `-T 0x8000000000` put the header
+page one page BELOW USER_BASE => kernel rejected => "spawn FAILED"; fixed by -T 0x8000100000).
+
+Result: the NetBSD Go "hello" now SPAWNS, loads at USER_BASE, and executes real Go runtime
+code on easyos (issues _lwp_setprivate(317)->%fs, mmap arenas, __clock_gettime50(427)). It
+does not finish within tens of seconds: Go's runtime needs full mmap-arena + futex +
+clock semantics (we stub clock_gettime/futex), so it spins in init. This is concrete
+progress past "only OpenBSD cat": a 2nd distro's binary runs its own runtime.
+
+easyos backend additions this turn: SyscallN(158,SET_FS) for NetBSD _lwp_setprivate;
+mmap PROT_NONE => reservation (return va, no frames) and mprotect(RW) => back it with frames
+(Go reserves huge arenas lazily). OpenBSD cat regression: still prints ID=openbsd, exits.
