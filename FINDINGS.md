@@ -1251,3 +1251,14 @@ progress past "only OpenBSD cat": a 2nd distro's binary runs its own runtime.
 easyos backend additions this turn: SyscallN(158,SET_FS) for NetBSD _lwp_setprivate;
 mmap PROT_NONE => reservation (return va, no frames) and mprotect(RW) => back it with frames
 (Go reserves huge arenas lazily). OpenBSD cat regression: still prints ID=openbsd, exits.
+
+## easyos NetBSD-Go: clock_gettime real timespec added — Go advances past its time stall (2026-12)
+
+The easyos backend now answers Linux clock_gettime(228) by writing a real timespec from
+e::clock_millis(). Before, returning 0 with an unfilled timespec made the Go runtime's
+nanotime stall in init. After: the NetBSD Go binary advances further (no longer stuck on
+the earlier repeat syscalls) but still does not finish within tens of seconds — Go's
+scheduler/GC need real futex + thread (clone) semantics, which the easyos backend does not
+yet provide (clone/create-thread, futex wait/wake). That is the next bounded block for Go
+distro binaries on easyos; OpenBSD cat (C static-PIE) already runs+exits cleanly and is the
+PASS gate. base-linux stays 6/6.
