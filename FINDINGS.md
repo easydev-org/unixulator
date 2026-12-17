@@ -1625,3 +1625,24 @@ socket) and (2) a `daemon off;` serving image booted with
 `NGINX-ON-EASYOS-SERVING` body. Verified on pod qemu+KVM:
 `HTTP_RESPONSE: HTTP/1.1 200 OK | Server: nginx/1.26.3 | ...` and
 `EASYOS_NGINX_PASS`. easyos-debian-dash and easyos-backend still PASS.
+
+## easyos: FreeBSD dynamic ld-elf.so.1 progress — auxv retargeting (2026-12, WIP)
+
+Started running a real FreeBSD dynamic /bin/sh (ld-elf.so.1 + libc.so.7 + libedit +
+ncurses) on easyos. The easyos kernel builds Linux-numbered auxv (AT_HWCAP=16,
+AT_CLKTCK=17, AT_RANDOM=25, AT_EXECFN=31, ...), while FreeBSD's rtld bootstrap reads
+FreeBSD numbering (AT_CANARY=16, AT_CANARYLEN=17, AT_OSRELDATE=18, AT_NCPUS=19,
+AT_PAGESIZES=20, AT_PAGESIZESLEN=21, AT_HWCAP=25, AT_HWCAP2=26).
+
+Added `patch_freebsd_auxv` + `locate_initial_sp` in the easyos backend: because a
+freshly spawned task is ST_SUSPENDED (SUP_GETREGS only reads parked ST_UNIX_SYSCALL
+tasks, returning u64::MAX), the supervisor scans the top user-stack page for the
+[argc][argv..][0][envp 0][auxv..] frame and retargets auxv entries in place before
+start_task. Result: ld-elf.so.1 now gets past the initial auxv read and reaches its
+rtld bootstrap (previously it never executed a single syscall); it currently dies at
+`#PF rip=0` from a NULL function-pointer call inside rtld init (rbx/rdi=ld.so+0x3118,
+rsi=0x9000000008). Next: trace the rtld init path / missing auxv (AT_OSRELDATE,
+AT_PAGESIZES pointer validation) or TLS setup to finish FreeBSD dynamic /bin/sh on
+easyos.
+
+No regressions: easyos-freebsd-abi and easyos-multi-os (7/7) still PASS.

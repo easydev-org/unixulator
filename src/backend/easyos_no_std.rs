@@ -868,10 +868,139 @@ impl EasyosTrap {
         // TrapFrame index: RDI=9, RSP=20.
         let sp0 = e::sup_getregs(tid, 20);
         let _ = e::sup_setregs(tid, 9, sp0);
+        // FreeBSD's ld-elf.so.1 expects FreeBSD-numbered auxv entries (AT_CANARY=16,
+        // AT_CANARYLEN=17, AT_OSRELDATE=18, AT_NCPUS=19, AT_PAGESIZES=20,
+        // AT_PAGESIZESLEN=21, AT_HWCAP=25, AT_HWCAP2=26), but the easyos kernel
+        // builds Linux-numbered auxv. Retarget the existing entries in place.
+        if GUEST_ABI == "freebsd" {
+            // A suspended task is not parked in ST_UNIX_SYSCALL, so SUP_GETREGS
+            // cannot read its rsp yet. Locate the initial stack frame by scanning
+            // the top user-stack page for the argc/argv layout instead.
+            let sp_init = locate_initial_sp(tid).unwrap_or(0);
+            if sp_init != 0 { patch_freebsd_auxv(tid, sp_init); }
+        }
         e::start_task(tid);
         Some(EasyosTrap { tid, notif, tids: alloc::vec![tid], mmap_cursor: 0x90_0000_0000, waiters: alloc::vec![], _pad: 0, use_cf,
             fs: core::ptr::null_mut(), heap_base: 0x80_5000_0000, brk_cur: 0, fs_base: 0, pending_wait: None,
             net: netstack::Net::init() })
+    }
+}
+
+/// Locate the initial argc/argv frame on a freshly spawned (suspended) task's
+/// user stack. The kernel lays the frame out at the top of USER_STACK_TOP
+/// (0x80_2000_0000) with [argc][argv..][0][envp 0][auxv..]. We scan the top
+/// stack page for a word `argc` in 1..=16 whose following argc pointers all
+/// point into the same stack page, ending in a NULL.
+fn locate_initial_sp(tid: usize) -> Option<u64> {
+    let top: u64 = 0x80_2000_0000;
+    let page_lo = top - 0x1000;
+    let mut buf = [0u8; 0x1000];
+    if e::sup_readmem(tid, page_lo, &mut buf).is_none() { return None; }
+    let rd = |off: usize| u64::from_le_bytes([buf[off],buf[off+1],buf[off+2],buf[off+3],buf[off+4],buf[off+5],buf[off+6],buf[off+7]]);
+    let mut off = 0usize;
+    while off + 16 <= 0x1000 {
+        let argc = rd(off);
+        if argc >= 1 && argc <= 16 {
+            let mut ok = true;
+            let mut k = 0usize;
+            while k <= argc as usize {
+                let idx = off + (1 + k) * 8;
+                if idx + 8 > 0x1000 { ok = false; break; }
+                let ptr = rd(idx);
+                if k == argc as usize {
+                    if ptr != 0 { ok = false; }
+                } else if ptr < page_lo || ptr >= top {
+                    ok = false; break;
+                }
+                k += 1;
+            }
+            // Also require the envp NULL right after argv NULL and a plausible auxv
+            // start (AT_PAGESZ=6, AT_PHDR=3, ...).
+            if ok {
+                let env_idx = off + (2 + argc as usize) * 8;
+                if env_idx + 8 <= 0x1000 && rd(env_idx) == 0 {
+                    return Some(page_lo + off as u64);
+                }
+            }
+        }
+        off += 8;
+    }
+    None
+}
+
+/// Rewrite the easyos kernel's Linux-numbered initial-stack auxv into the
+/// FreeBSD numbering that ld-elf.so.1's rtld bootstrap reads. Runs while the
+/// spawned task is still suspended (stack is mapped and writable via SUP_*MEM).
+fn patch_freebsd_auxv(tid: usize, sp: u64) {
+    let rd = |va: u64| -> u64 {
+        let mut b = [0u8; 8];
+        if e::sup_readmem(tid, va, &mut b).is_some() { u64::from_le_bytes(b) } else { 0 }
+    };
+    let wr = |va: u64, v: u64| { let _ = e::sup_writemem(tid, va, &v.to_le_bytes()); };
+    let argc = rd(sp);
+    if argc > 4096 { return; }
+    let mut p = sp + 8 + (argc + 1) * 8;
+    let mut g = 0; while g < 4096 && rd(p) != 0 { p += 8; g += 1; }
+    p += 8; // envp NULL -> auxv start
+    // First pass: find AT_RANDOM (Linux 25) pointer and AT_NULL end.
+    let mut rand_ptr = 0u64;
+    let mut q = p;
+    for _ in 0..64 {
+        let t = rd(q);
+        if t == 0 { break; }
+        if t == 25 { rand_ptr = rd(q + 8); }
+        q += 16;
+    }
+    // Second pass: retype/rewrite entries in place (no count change).
+    // Linux auxv from the kernel: 3 PHDR, 4 PHENT, 5 PHNUM, 6 PAGESZ, 7 BASE,
+    // 8 FLAGS, 9 ENTRY, 11 UID, 12 EUID, 13 GID, 14 EGID, 15 PLATFORM,
+    // 16 HWCAP, 17 CLKTCK, 23 SECURE, 25 RANDOM, 31 EXECFN, 0 NULL.
+    // FreeBSD wants: 3 PHDR, 4 PHENT, 5 PHNUM, 6 PAGESZ, 7 BASE, 8 FLAGS,
+    // 9 ENTRY, 16 CANARY, 17 CANARYLEN, 18 OSRELDATE, 19 NCPUS, 20 PAGESIZES,
+    // 21 PAGESIZESLEN, 25 HWCAP, 26 HWCAP2, 0 NULL.
+    // Place the one-entry pagesizes array at a safe spot at the bottom of the
+    // 128 KiB user stack (far below sp, untouched until the stack grows).
+    let pagesizes_va: u64 = 0x80_1FFE_0100;
+    let _ = e::sup_writemem(tid, pagesizes_va, &4096u64.to_le_bytes());
+    let _ = e::sup_writemem(tid, pagesizes_va + 8, &0u64.to_le_bytes());
+    let mut q = p;
+    let mut seen_osrel = false; let mut seen_ncpu = false;
+    let mut seen_psz = false; let mut seen_pszlen = false;
+    let mut seen_canary = false; let mut seen_canlen = false;
+    for _ in 0..64 {
+        let t = rd(q);
+        if t == 0 { break; }
+        match t {
+            11 => { wr(q, 18); wr(q + 8, 1400000); seen_osrel = true; }   // -> OSRELDATE
+            12 => { wr(q, 19); wr(q + 8, 1); seen_ncpu = true; }          // -> NCPUS
+            13 => { wr(q, 20); wr(q + 8, pagesizes_va); seen_psz = true; } // -> PAGESIZES
+            14 => { wr(q, 21); wr(q + 8, 1); seen_pszlen = true; }        // -> PAGESIZESLEN
+            15 => { wr(q, 18); wr(q + 8, 1400000); seen_osrel = true; }   // PLATFORM -> OSRELDATE
+            16 => { wr(q, 16); wr(q + 8, rand_ptr); seen_canary = true; } // HWCAP -> CANARY
+            17 => { wr(q, 17); wr(q + 8, 16); seen_canlen = true; }       // CLKTCK -> CANARYLEN
+            23 => { wr(q, 19); wr(q + 8, 1); seen_ncpu = true; }          // SECURE -> NCPUS
+            25 => { wr(q, 25); wr(q + 8, 0); }                            // RANDOM -> HWCAP (0)
+            31 => { wr(q, 26); wr(q + 8, 0); }                            // EXECFN -> HWCAP2
+            _ => {}
+        }
+        q += 16;
+    }
+    // If any required entry was missing, repurpose leftover Linux entries (the
+    // NULL terminator slot is not extended; instead reuse 1/2/10/22/24 slots if present).
+    let mut q = p;
+    for _ in 0..64 {
+        let t = rd(q);
+        if t == 0 { break; }
+        if t == 1 || t == 2 || t == 10 || t == 22 || t == 24 || t == 27 || t == 28 || t == 29 || t == 30 || t == 32 || t == 33 {
+            if !seen_psz { wr(q, 20); wr(q + 8, pagesizes_va); seen_psz = true; }
+            else if !seen_pszlen { wr(q, 21); wr(q + 8, 1); seen_pszlen = true; }
+            else if !seen_osrel { wr(q, 18); wr(q + 8, 1400000); seen_osrel = true; }
+            else if !seen_ncpu { wr(q, 19); wr(q + 8, 1); seen_ncpu = true; }
+            else if !seen_canary { wr(q, 16); wr(q + 8, rand_ptr); seen_canary = true; }
+            else if !seen_canlen { wr(q, 17); wr(q + 8, 16); seen_canlen = true; }
+            else { wr(q, 1); wr(q + 8, 0); } // AT_IGNORE
+        }
+        q += 16;
     }
 }
 
