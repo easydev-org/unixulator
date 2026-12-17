@@ -66,7 +66,7 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 05:39:58.982154284 +0000
++++ src/arch/x86_64/user.rs	2026-12-17 06:03:38.423069818 +0000
 @@ -31,6 +31,7 @@
      /// Enter ring 3 at `entry` with user stack `stack_top`, using the current
      /// kernel stack (already set as TSS.rsp0 by the scheduler).
@@ -272,6 +272,141 @@
 +    let _ = end;
 +    sp
 +}
+--- /tmp/kbuild2/src/sched.rs.orig	2026-12-16 19:25:00.155723851 +0000
++++ src/sched.rs	2026-12-17 05:39:48.084051635 +0000
+@@ -66,6 +66,9 @@
+     /// survive a context switch (CR3.NOFLUSH). 0 is reserved for the kernel boot
+     /// space; user spaces get 1..MAX_PCID. Unused when the CPU lacks PCID.
+     pub pcid: u16,
++    /// Per-task %fs base (MSR_FS_BASE). Lets a supervised guest use TLS: the easyos
++    /// backend sets it via SYS_SUP_SETFS; switch_context installs it on every switch.
++    pub fs_base: u64,
+     pub kstack_top: u64,
+     /// Physical base of this task's kernel stack, allocated from PMM (untyped-
+     /// managed memory) at spawn and freed at teardown. 0 for the boot/idle task
+@@ -76,6 +79,9 @@
+     pub entry: u64,
+     pub user_rsp: u64,
+     pub start_arg: u64,
++    pub init_r8: u64,
++    pub init_r9: u64,
++    pub init_r12: u64,
+     /// seL4 `seL4_TCBFlag_fpuDisabled`: when true this task is not allowed to use
+     /// the FPU, so the switch skips FXSAVE/FXRSTOR for it (like seL4). Set by a
+     /// task on itself at start (the fair-IPC benchmark does this, matching
+@@ -125,6 +131,7 @@
+     /// Saved register frame (arch TrapFrame, opaque 256 bytes) of a task parked in
+     /// ST_UNIX_SYSCALL so the supervisor can read/write its GPRs.
+     pub unix_frame: [u64; 32],
++    pub unix_resume_ready: bool,
+     pub fault_addr: u64, // CR2 of the last fault (valid while BLK_FAULTED)
+     pub fault_rip: u64,  // instruction pointer at the fault
+     pub fault_err: u64,  // error code / vector
+@@ -173,12 +180,16 @@
+             state: ST_UNUSED,
+             cr3: 0,
+             pcid: 0,
++            fs_base: 0,
+             kstack_top: 0,
+             kstack_phys: 0,
+             kctx: 0,
+             entry: 0,
+             user_rsp: 0,
+             start_arg: 0,
++            init_r8: 0,
++            init_r9: 0,
++            init_r12: 0,
+             shared_vspace: false,
+             fpu_disabled: false,
+             caps: CapTable::new(),
+@@ -201,6 +212,7 @@
+             unix_sup: -1,
+             unix_notif: -1,
+             unix_frame: [0; 32],
++            unix_resume_ready: false,
+             fault_addr: 0,
+             fault_rip: 0,
+             fault_err: 0,
+@@ -465,6 +477,17 @@
+     jz 1f
+     mov cr3, rax
+ 1:
++    /* Install incoming task's %fs base (MSR_FS_BASE 0xC0000100) from meta[5].
++     * Preserve rcx (still holds new_fpu for fxrstor) and rdx (old_fpu). */
++    push rcx
++    push rdx
++    mov rax, [r8 + 40]
++    mov rdx, rax
++    shr rdx, 32
++    mov ecx, 0xC0000100
++    wrmsr
++    pop rdx
++    pop rcx
+     mov rsp, rsi
+     /* Skip FXRSTOR if next task has FPU disabled (meta bit1). */
+     test qword ptr [r8 + 32], 2
+@@ -536,6 +559,8 @@
+     pub kstack_top: u64,
+     /// bit0 = skip FXSAVE (prev FPU-disabled), bit1 = skip FXRSTOR (next FPU-disabled).
+     pub fpu_flags: u64,
++    /// Incoming task's %fs base (MSR_FS_BASE 0xC0000100). Installed by switch_context.
++    pub fs_base: u64,
+ }
+ 
+ #[cfg(target_arch = "x86_64")]
+@@ -622,12 +647,12 @@
+         AP_USER_OK.store(true, Ordering::SeqCst);
+     }
+     let me = cur();
+-    let (cr3, entry, user_rsp, start_arg) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg) };
++    let (cr3, entry, user_rsp, start_arg, r8, r9, r12) = { let t = task(me); (t.cr3, t.entry, t.user_rsp, t.start_arg, t.init_r8, t.init_r9, t.init_r12) };
+     // Record that a user task is entering ring-3, and on which core.
+     if crate::smp::this_cpu() != 0 {
+         AP_USER_OK.store(true, Ordering::SeqCst);
+     }
+-    unsafe { user::enter_user_iretq(cr3, entry, user_rsp, start_arg) }
++    unsafe { user::enter_user_iretq_full(cr3, entry, user_rsp, start_arg, r8, r9, r12) }
+ }
+ 
+ fn cur() -> usize {
+@@ -962,6 +987,7 @@
+             kstack_top: ntop,
+             fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
+                      | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 }),
++            fs_base: if next == 0 { 0 } else { task(next).fs_base },
+         };
+         let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
+         let old_slot = if prev == 0 { &mut IDLE_KCTX[c] as *mut u64 }
+@@ -1028,6 +1054,7 @@
+                     kstack_top: ntop,
+                     fpu_flags: (if prev != 0 && task(prev).fpu_disabled { 1 } else { 0 })
+                              | (if next != 0 && task(next).fpu_disabled { 2 } else { 0 }),
++                    fs_base: if next == 0 { 0 } else { task(next).fs_base },
+                 };
+                 let new_rsp = if next == 0 { IDLE_KCTX[c] } else { task(next).kctx };
+                 let old_slot = if prev == 0 { &mut IDLE_KCTX[c] as *mut u64 }
+@@ -1239,7 +1266,9 @@
+ /// reload after the supervisor resumes it). None if not parked.
+ pub fn unix_guest_frame(tid: usize) -> Option<[u64; 32]> {
+     if tid == 0 || tid >= MAX_TASKS { return None; }
+-    let t = task(tid);
++    let _l = crate::sync::SCHED.lock();
++    let t = task_mut(tid);
++    if t.unix_resume_ready { t.unix_resume_ready = false; return Some(t.unix_frame); }
+     if t.state != ST_UNIX_SYSCALL { return None; }
+     Some(t.unix_frame)
+ }
+@@ -1254,8 +1283,9 @@
+     let t = task_mut(tid);
+     if t.state != ST_UNIX_SYSCALL { return false; }
+     t.unix_frame[ri] = val;
+-    t.unix_frame[pi] = t.unix_frame[pi].wrapping_add(crate::arch::UNIX_SYSCALL_LEN);
++    let _ = pi;
+     t.state = ST_RUNNABLE;
++    t.unix_resume_ready = true;
+     rq_enqueue_locked(tid);
+     true
+ }
 
 # ============================================================================
 # Additional easyos kernel additions (local fork /tmp/kbuild2) for real distro
@@ -322,4 +457,25 @@
 # also added in the unixulator translate core (distro/netbsd.rs), and getcontext now
 # fills the ucontext gregs (Action::GetcontextFill) — without it Go's wrapper hits its
 # `MOVL $0xf1,0xf1` failure stub.
+# ============================================================================
+
+# ============================================================================
+# Additional easyos kernel additions — 3rd summary (guest fork):
+#
+# * arch/x86_64/paging.rs: fork_user_space(src_cr3) -> new_cr3 — clone a user address
+#   space: fresh PML4 (with kernel identity map) + copy every PRESENT USER page (vaddr
+#   >= USER_BASE) into a new frame at the same vaddr, preserving PTE perm bits.
+# * sched/ipc_block.rs: sup_fork(guest) -> child tid. Clones the address space, seeds the
+#   child's saved unix-syscall frame from the parent's with rax=0 (so the child returns
+#   from fork() seeing 0), inherits delegation/%fs, leaves it ST_UNIX_SYSCALL so the
+#   kernel resumes it like a syscall return.
+# * syscall.rs + idt.rs: SYS_SUP_FORK=138 (a0=guest tid -> child tid).
+# * Task.init_r8/r9/r12 + enter_user_iretq_full + dispatch6 (from the earlier thread work)
+#   are also included above.
+#
+# The unixulator translate core gained Op::Fork -> Action::Fork (OpenBSD fork=2), and both
+# backends implement Action::Fork: base-linux via real clone(SIGCHLD); easyos via
+# SYS_SUP_FORK. Full external-command fork+exec on easyos additionally needs the exec side
+# (reload a new ELF into the cloned guest) + a multi-tid servicing backend; the fork
+# primitive + address-space clone are the foundation and are in place.
 # ============================================================================

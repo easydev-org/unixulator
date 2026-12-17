@@ -97,6 +97,9 @@ pub enum Action {
     /// NetBSD getcontext(uc): fill ucontext gregs from the current registers. The
     /// backend knows the live regs; it writes them at the NetBSD/amd64 offsets.
     GetcontextFill(u64),
+    /// fork(): the backend duplicates the guest address space into a new task, returns
+    /// 0 in the child and the child tid in the parent.
+    Fork,
 }
 
 /// A backend that can trap a guest's syscalls and run its loop.

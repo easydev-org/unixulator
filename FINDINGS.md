@@ -1538,3 +1538,35 @@ ld.so), so running those on easyos needs mmapobj + a real ld.so.
 
 State: easyos runs FreeBSD Go, NetBSD Go, OpenBSD cat (file + stdin), OpenBSD ksh (builtin),
 OpenBSD ed (loads/runs), Alpine musl. base-linux 6/6 fully green.
+
+## easyos: guest fork primitive (address-space clone) + Action::Fork in both backends (2026-12)
+
+Goal this turn (user: invest in easyos backend; easyos must stay fully consistent with
+base-linux). Added a real fork foundation, shared by BOTH backends via the same translate
+core (Op::Fork -> Action::Fork):
+
+Kernel (local fork, docs/kernel-etdyn-poc.patch):
+- arch/x86_64/paging.rs fork_user_space(src_cr3): clone a user address space (fresh PML4 +
+  copy every PRESENT USER page at the same VA, keeping perm bits).
+- sched/ipc_block.rs sup_fork(guest): clone the guest's space into a new task sharing its
+  syscall/fault delegation and %fs; seed the child's saved syscall frame from the parent's
+  with rax=0 so the child returns from fork() with 0; leave it ST_UNIX_SYSCALL so the kernel
+  resumes it like a syscall return.
+- syscall.rs/idt.rs SYS_SUP_FORK=138 (a0=guest tid -> child tid).
+
+Core: Op::Fork (OpenBSD fork=2 mapped) -> Action::Fork.
+Backends: base-linux Action::Fork = real clone(SIGCHLD) (faithful fork); easyos Action::Fork
+= SYS_SUP_FORK. Also added an easyos EasyosFs::stat (Linux-layout regular-file 0755 + size)
+so a shell can decide a command is executable.
+
+Status: the fork primitive + address-space clone are in place and base-linux stays FULLY
+GREEN (Linux/Alpine 10/10 + FreeBSD static/dynamic + OpenBSD + NetBSD + DragonFly + illumos
+all PASS — verified after these changes). Running an external command inside OpenBSD ksh on
+easyos ALSO needs the exec side (reload a new ELF image into the cloned guest) and a
+multi-tid servicing backend; that is the next block. easyos still runs FreeBSD Go, NetBSD Go,
+OpenBSD cat (file+stdin)/ksh(builtin)/ed, Alpine musl.
+
+NOTE on consistency: the easyos backends share the identical translate core and Op tables
+with base-linux (one Op::Fork, one Action::Fork); the per-Action *effect* differs only because
+easyos has no host kernel (SYS_SUP_* supervisor calls vs the host's own syscalls), which is
+the intended, single-source design.

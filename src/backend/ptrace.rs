@@ -1115,6 +1115,17 @@ impl Trap for PtraceTrap {
                             st.in_syscall = false;
                             st.pending_brk = Some(nva);
                         }
+                        Action::Fork => {
+                            // Real fork: Linux clone(SIGCHLD) with a fresh address space
+                            // (no CLONE_VM). The Linux kernel copies the guest's memory and
+                            // returns 0 in the child and the child pid in the parent — exactly
+                            // fork semantics — so this is a faithful passthrough.
+                            const SIGCHLD: u64 = 17;
+                            r.orig_rax = 56; r.rax = 56;
+                            crate::arch::cur::set_args(&mut r, [SIGCHLD, 0, 0, 0, 0, 0]);
+                            self.setregs(tid, &r);
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
                         Action::ThreadCreateRegs { entry, rsp, r8, r9, r12, tls } => {
                             if std::env::var_os("UX_LWP").is_some() { eprintln!("[lwp] entry={:#x} rsp={:#x} r8(mp)={:#x} r9(g)={:#x} r12(fn)={:#x}", entry,rsp,r8,r9,r12); }
                             self.pending_regs.insert(tid, (entry, rsp, r8, r9, r12));

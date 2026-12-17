@@ -948,6 +948,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // reaches here (it Passes).
             // Exit: terminate the guest and return its code. For foreign guests the
             // backend SIGKILLs the tracee (no Linux exit_group nr to rely on).
+            crate::guest::Op::Fork => Action::Fork,
             crate::guest::Op::Exit | crate::guest::Op::ExitGroup => Action::Exit(regs.a[0] as i32),
             // --- fd-consuming path syscalls: perform with the mapped host fd ---
             crate::guest::Op::Getdents64 => {

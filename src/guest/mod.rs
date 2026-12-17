@@ -15,7 +15,9 @@
 pub enum Op {
     Read, Write, Close, Lseek,
     Open, OpenAt, Execve,
-    Exit, ExitGroup,
+    Exit,
+    /// fork(): duplicate the process (child returns 0, parent returns child pid).
+    Fork, ExitGroup,
     Getdents64, Fstat, Newfstatat,
     Stat,
     /// unlink(path): remove a file (translated to Linux unlinkat on the rerooted path).
