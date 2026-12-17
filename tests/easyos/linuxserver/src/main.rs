@@ -22,7 +22,7 @@ use easyrt as e;
 
 // --- bump allocator over a static heap ---
 struct Bump;
-static mut HEAP: [u8; 24 << 20] = [0; 24 << 20];
+static mut HEAP: [u8; 64 << 20] = [0; 64 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -30,7 +30,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (24 << 20) { return core::ptr::null_mut(); }
+        if end > (64 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }
@@ -572,14 +572,20 @@ fn start_proc(p: &mut Proc, entry: u64, rsp: u64) -> bool {
 static mut HANDLER_NOTIF: usize = 0;
 static mut NEXT_PID: u64 = 1;
 
-/// The loaded guest ELF for execve (from rootfs or INIT_GUEST_ELF).
-fn find_executable(path: &[u8]) -> Option<Vec<u8>> {
+/// Locate the guest ELF for execve: returns the rootfs index, or None to use
+/// INIT_GUEST_ELF. Avoids cloning the whole ELF (the rootfs already owns it).
+fn find_executable(path: &[u8]) -> Option<Option<usize>> {
     if let Some(i) = fs_find(path) {
-        let d = &rootfs()[i].1;
-        if !d.is_empty() { return Some(d.clone()); }
+        if !rootfs()[i].1.is_empty() { return Some(Some(i)); }
     }
-    if path == INIT_PROG && !INIT_GUEST_ELF.is_empty() { return Some(INIT_GUEST_ELF.to_vec()); }
+    if path == INIT_PROG && !INIT_GUEST_ELF.is_empty() { return Some(None); }
     None
+}
+fn executable_bytes(which: Option<usize>) -> Vec<u8> {
+    match which {
+        Some(i) => rootfs()[i].1.clone(),
+        None => INIT_GUEST_ELF.to_vec(),
+    }
 }
 
 /// For a dynamically linked ELF (PT_INTERP), resolve the interpreter path.
@@ -608,7 +614,8 @@ fn elf_interp(d: &[u8]) -> Vec<u8> {
 /// dynamic ELF (loads the PT_INTERP ld.so as the initial image and passes the
 /// program as its argv[1]). Returns the new Proc (started).
 fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
-    let mut elf = find_executable(path)?;
+    let which = find_executable(path)?;
+    let mut elf = executable_bytes(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     let mut used_ldso = false;
     let interp = elf_interp(&elf);
@@ -714,12 +721,21 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
 
 fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     let len = len.min(1 << 20);
+    if fd == 1 || fd == 2 {
+        // console: stream in 256-byte chunks without a big heap buffer
+        let mut chunk = [0u8; 256];
+        let mut done = 0usize;
+        while done < len {
+            let n = core::cmp::min(256, len - done);
+            let got = gread(p, ptr + done as u64, &mut chunk[..n]);
+            if got == 0 { break; }
+            console(&chunk[..got]);
+            done += got;
+        }
+        return done as i64;
+    }
     let mut tmp = alloc::vec![0u8; len];
     let got = gread(p, ptr, &mut tmp);
-    if fd == 1 || fd == 2 {
-        console(&tmp[..got]);
-        return got as i64;
-    }
     if let Some(fdinfo) = p.fds.get(&fd).copied() {
         if fdinfo.is_dev == 1 { return got as i64; }
         let rf = rootfs();
@@ -867,8 +883,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let foff = off as usize + (va - base) as usize;
                     if foff < data.len() {
                         let n = core::cmp::min(0x1000, data.len() - foff);
-                        let mut tmp = Vec::new(); tmp.extend_from_slice(&data[foff..foff + n]);
-                        frame_write(slot, 0, &tmp);
+                        frame_write(slot, 0, &data[foff..foff + n]);
                     }
                     va += 0x1000;
                 }
@@ -1167,7 +1182,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
 
 /// execve into an existing Proc: unmap all pages, load the ELF, build stack.
 fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), i64> {
-    let mut elf = find_executable(path).ok_or(-2i64)?;
+    let which = find_executable(path).ok_or(-2i64)?;
+    let mut elf = executable_bytes(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     if args.is_empty() { args.push(path.to_vec()); }
     let interp = elf_interp(&elf);
