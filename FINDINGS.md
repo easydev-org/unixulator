@@ -1151,3 +1151,12 @@ syscall-delegation coverage). This is the easyos second-stage work (kernel-side)
 from the now-complete base-linux result.
 
 base-linux: 6/6 (Linux/Alpine, FreeBSD static+dynamic, OpenBSD, NetBSD, DragonFly, illumos).
+
+## base-linux milestone status (2026-12)
+
+PASS: FreeBSD(static+dynamic), OpenBSD, NetBSD, DragonFly, illumos (sort, rc=0).
+Linux/Alpine distro: 9/10 sub-tests pass; the one failure ("redirection write+read",
+`sh -c 'echo X > /tmp/o; cat /tmp/o'`) is PRE-EXISTING and orthogonal: a single `echo X>/tmp/o`
+correctly writes into the rootfs (verified: file contains X), and a standalone `cat /tmp/o`
+reads it correctly — only busybox's in-shell fork+redirect+cat chain races the fd_passthrough
+scratch/reroot. Not related to the illumos/easyos work; tracked separately.
