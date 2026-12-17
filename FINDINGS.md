@@ -992,3 +992,33 @@ Residual for full OpenBSD-on-easyos:
     delegated translator (an OpenBSD set-tcb path) before user code touches %fs.
 This is now a syscall-delegation-coverage + TLS-bootstrap contract on the easyos side, not
 an ELF-loading gap (ET_DYN load + self-relocation + initial stack all proven working).
+
+## illumos: ucontext size overflow + open-flags ABI (sort now reads input, sorts, writes temp) (2026-12)
+
+Two more real ABI bugs fixed; `sort` advanced from "fails at malloc" to "reads its input,
+creates/writes temp files, and runs its sort loop":
+
+A. **GETCONTEXT buffer overflow (the 0x134f6b jump-to-garbage).** Our getsetcontext
+   GETCONTEXT wrote a 1024-byte ucontext at the caller's `ucontext_t*`. illumos/amd64
+   `sizeof(ucontext_t)` is **0x348** (840 bytes), so writing 1024 smashed ~0xb8 bytes of
+   the caller's stack (it is a stack-local ucontext), corrupting saved return addresses and
+   sending a later return into libc `.rodata` (0x134f6b). Fixed: write exactly 0x348 bytes.
+   (Verified: `[ctx] flag=0 ... rip=libc+0x11ea04` — the GETCONTEXT return RIP is now
+   correct.)
+
+B. **illumos open(2) flag values differ from Linux.** illumos O_CREAT=0x100 (Linux 0x40),
+   O_EXCL=0x400 (0x80), O_APPEND=0x08 (0x400), O_NONBLOCK=0x80 (0x800), O_DSYNC=0x40,
+   O_SYNC=0x10, O_DIRECTORY=0x1000000 (0x10000). We were passing illumos bits straight to
+   Linux open, so a creat/trunc open was misread and sort's temp file never appeared on
+   reopen (`sort: can't open /var/tmp/stmAAA...: ENOENT`). Added
+   `illumos_open_flags_to_linux`, wired into Open/OpenAt. Now sort creates the temp file
+   with the right mode and opens the input (`/tmp/in.txt`).
+
+Current state: sort reads input, allocates, creates temp files, and enters its merge/sort
+loop. Residual crash: `fault=0x24` inside libc stdio/merge after a `setegid`-adjacent call
+(deep libc FILE-state handling — "internal file state corrupted"), i.e. illumos stdio's
+FILE bookkeeping under our fd model, not a load/reloc/syscall-translation gap. 5 distros
+still PASS (no regression).
+
+Diagnostics added (env-gated, harmless): Regs.rip, UX_SSTEP one-shot single-stepper,
+UX_CHAIN/UX_STK crash dumps — these pin the exact null-jump instruction for future work.

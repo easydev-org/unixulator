@@ -31,6 +31,9 @@ struct Thread {
     /// At syscall-exit the backend converts Linux's return (new break / old break on
     /// failure) to illumos semantics: brk(0)->current break, brk(nva)->0 on success.
     pending_brk: Option<u64>,
+    /// One-shot single-step budget for tracing the exact crash RIP (UX_SSTEP).
+    sstep_budget: i32,
+    prev_sstep_rip: u64,
 }
 
 static STORE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -520,7 +523,7 @@ impl PtraceTrap {
             );
         }
         let mut threads = HashMap::new();
-        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None });
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0 });
         let mut ill_symtab_init: HashMap<Vec<u8>, u64> = HashMap::new();
         if let Some(m) = ill_interp_exports_init { for (k, v) in m { ill_symtab_init.entry(k).or_insert(v); } }
         Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: ill_symtab_init, ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: true, ill_interp_exports: None })
@@ -682,7 +685,7 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None });
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0 });
                     // If this clone came from an Action::ThreadCreate, point the new
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
@@ -755,6 +758,13 @@ impl Trap for PtraceTrap {
                     // SIGSEGV). Then synthesize a syscall: read eax as the nr, translate,
                     // write rax, advance RIP by 2, and resume without the signal.
                     let mut handled_trap = false;
+                    // A SIGTRAP while single-stepping is our own PTRACE_SINGLESTEP
+                    // stop; suppress it (the loop will log RIP and continue).
+                    if sig == libc::SIGTRAP && self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0) > 0 {
+                        resume_sig = 0;
+                        handled_trap = true;
+                        handle_syscall = false;
+                    }
                     if sig == libc::SIGSEGV && self.guest_is_illumos {
                         let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                         if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void) } >= 0 {
@@ -813,34 +823,48 @@ impl Trap for PtraceTrap {
                         if std::env::var_os("LU_SIGTRACE").is_some() {
                             let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                             unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                            eprintln!("[pt] tid={} sig={} rip={:#x} rsp={:#x} rax={:#x} rdi={:#x} rsi={:#x} rdx={:#x} rbx={:#x} rcx={:#x}", tid, sig, q.rip, q.rsp, q.rax, q.rdi, q.rsi, q.rdx, q.rbx, q.rcx);
                             let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                            if unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) } >= 0 {
-                                eprintln!("[pt] fault addr={:?}", unsafe { si.si_addr() });
-                            if std::env::var_os("UX_STK").is_some() {
-                                for k in 0..6u64 {
-                                    let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, (q.rsp + k*8) as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
-                                    eprintln!("[pt]   stack[{}]={:#x}", k, w);
-                                }
-                            }
-                            if std::env::var_os("UX_STK").is_some() {
-                                for k in 0..6u64 {
-                                    let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, (q.rsp + k*8) as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
-                                    eprintln!("[pt]   stack[{}]={:#x}", k, w);
-                                }
-                            }
-                            }
-                            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
-                                for line in maps.lines() {
-                                    if let Some((range, rest)) = line.split_once(' ') {
-                                        if let Some((lo, hi)) = range.split_once('-') {
-                                            let lo = u64::from_str_radix(lo, 16).unwrap_or(0);
-                                            let hi = u64::from_str_radix(hi, 16).unwrap_or(0);
-                                            if q.rip >= lo && q.rip < hi {
-                                                eprintln!("[pt] fault VMA: {}", line);
+                            let _ = unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) };
+                            let prev = self.threads.get(&tid).map(|t| t.prev_sstep_rip).unwrap_or(0);
+                            eprintln!("[pt] sig={} rip={:#x} prev_sstep_rip={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, prev, q.rsp, q.rax, unsafe { si.si_addr() });
+                            if std::env::var_os("UX_CHAIN").is_some() {
+                                if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                                    for line in maps.lines() {
+                                        if let Some(rng)=line.split_whitespace().next() {
+                                            if let Some((lo,hi))=rng.split_once('-') {
+                                                let lo=u64::from_str_radix(lo,16).unwrap_or(0);
+                                                let hi=u64::from_str_radix(hi,16).unwrap_or(0);
+                                                if q.rax>=lo && q.rax<hi { eprintln!("[chain] rax in VMA {} +{:#x}", line.split_whitespace().last().unwrap_or("?"), q.rax-lo); }
                                             }
                                         }
-                                        let _ = rest;
+                                    }
+                                }
+                                let peek = |a:u64| unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, a as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                                eprintln!("[chain] rax={:#x} [rax]={:#x} [rax+0xa0]={:#x} [[rax+0xa0]+0x10]={:#x}", q.rax, peek(q.rax), peek(q.rax+0xa0), peek(peek(q.rax+0xa0)+0x10));
+                                eprintln!("[chain] mem@rax:"); for i in 0..20u64 { eprintln!("[chain]   +{:#x} = {:#x}", i*8, peek(q.rax+i*8)); }
+                                eprintln!("[chain] stack head: [rsp]={:#x} [rsp+8]={:#x} [rsp+0x10]={:#x} rbp={:#x}", peek(q.rsp), peek(q.rsp+8), peek(q.rsp+0x10), q.rbp);
+                            }
+                            if std::env::var_os("UX_STK").is_some() {
+                                // Dump a few stack words that point into executable mappings (return addrs).
+                                let mut regions: Vec<(u64,u64,&str)> = Vec::new();
+                                if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                                    for line in maps.lines() {
+                                        if line.contains("r-xp") || line.contains("rwxp") {
+                                            if let Some(rng)=line.split_whitespace().next() {
+                                                if let Some((lo,hi))=rng.split_once('-') {
+                                                    let lo=u64::from_str_radix(lo,16).unwrap_or(0);
+                                                    let hi=u64::from_str_radix(hi,16).unwrap_or(0);
+                                                    let nm=if line.contains("sort"){"sort"}else if line.contains("ld.so"){"ldso"}else{"libc"};
+                                                    regions.push((lo,hi,nm));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for k in 0..96u64 {
+                                    let w=unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, (q.rsp+k*8) as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                                    for &(lo,hi,nm) in &regions {
+                                        if w>=lo && w<hi { eprintln!("[stk] +{:#x}: {:#x} {} +{:#x}", k*8, w, nm, w-lo); }
                                     }
                                 }
                             }
@@ -1370,15 +1394,49 @@ impl Trap for PtraceTrap {
                 }
             }
 
+            // UX_SSTEP: once we've serviced getsetcontext(SETUSTACK), single-step the
+            // guest and log RIPs until it faults, to pinpoint the exact null-jump.
+            if std::env::var_os("UX_SSTEP").is_some() && self.guest_is_illumos {
+                let hits = crate::translate::ILL_SETUSTACK_HITS.load(std::sync::atomic::Ordering::Relaxed);
+                if hits > 0 && self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0) == 0 {
+                    let rq = self.getregs(tid);
+                    let mut loc = String::from("?");
+                    if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                        for line in maps.lines() {
+                            if let Some(rng)=line.split_whitespace().next() {
+                                if let Some((lo,hi))=rng.split_once('-') {
+                                    let lo=u64::from_str_radix(lo,16).unwrap_or(0);
+                                    let hi=u64::from_str_radix(hi,16).unwrap_or(0);
+                                    if rq.rip>=lo && rq.rip<hi {
+                                        loc=format!("{} +{:#x}", line.split_whitespace().last().unwrap_or("anon"), rq.rip-lo);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    eprintln!("[sstep] arming after SETUSTACK hits={} cur_rip={:#x} in {}", hits, rq.rip, loc);
+                    self.threads.entry(tid).or_default().sstep_budget = 200000;
+                }
+            }
+
             if std::env::var_os("UX_RES").is_some() { eprintln!("[res] tid={} sig={} hs={}", tid, resume_sig, handle_syscall); }
             // Resume just this thread and loop to wait for the next event.
-            unsafe {
-                libc::ptrace(
-                    libc::PTRACE_SYSCALL,
-                    tid,
-                    0 as *mut libc::c_void,
-                    resume_sig as *mut libc::c_void,
-                );
+            let sstep_budget = self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0);
+            if sstep_budget > 0 {
+                let q = self.getregs(tid);
+                let st = self.threads.entry(tid).or_default();
+                st.prev_sstep_rip = q.rip;
+                st.sstep_budget = sstep_budget - 1;
+                unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, tid, 0 as *mut libc::c_void, resume_sig as *mut libc::c_void); }
+            } else {
+                unsafe {
+                    libc::ptrace(
+                        libc::PTRACE_SYSCALL,
+                        tid,
+                        0 as *mut libc::c_void,
+                        resume_sig as *mut libc::c_void,
+                    );
+                }
             }
         }
     }

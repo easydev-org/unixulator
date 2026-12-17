@@ -301,6 +301,28 @@ pub fn freebsd_open_flags_to_linux(flags: i32) -> i32 {
     l
 }
 
+/// Translate illumos/Solaris open(2) flags to Linux flags. illumos uses DIFFERENT
+/// bit values from Linux: O_CREAT=0x100 (Linux 0x40), O_TRUNC=0x200 (same),
+/// O_EXCL=0x400 (Linux 0x80), O_APPEND=0x08 (Linux 0x400), O_NONBLOCK=0x80 (Linux
+/// 0x800), O_DSYNC=0x40 (Linux 0x1000), O_SYNC=0x10 (Linux 0x101000), O_NOFOLLOW
+/// =0x20000 (same), O_DIRECTORY=0x1000000 (Linux 0x10000), O_NOCTTY=0x800 (Linux
+/// 0x100). Without this, a creat/trunc open is misread and the file never appears
+/// (sort's temp-file reopen failed with ENOENT).
+pub fn illumos_open_flags_to_linux(flags: i32) -> i32 {
+    let mut l = flags & 0x3; // O_RDONLY/WRONLY/RDWR coincide
+    if flags & 0x08    != 0 { l |= 0x400; }    // O_APPEND
+    if flags & 0x10    != 0 { l |= 0x101000; } // O_SYNC
+    if flags & 0x40    != 0 { l |= 0x1000; }   // O_DSYNC
+    if flags & 0x80    != 0 { l |= 0x800; }    // O_NONBLOCK
+    if flags & 0x100   != 0 { l |= 0x40; }     // O_CREAT
+    if flags & 0x200   != 0 { l |= 0x200; }    // O_TRUNC
+    if flags & 0x400   != 0 { l |= 0x80; }     // O_EXCL
+    if flags & 0x800   != 0 { l |= 0x100; }    // O_NOCTTY
+    if flags & 0x20000 != 0 { l |= 0x20000; }  // O_NOFOLLOW
+    if flags & 0x1000000 != 0 { l |= 0x10000; }// O_DIRECTORY
+    l
+}
+
 #[cfg(feature="std")]
 fn errno() -> i32 {
     // Read errno directly (no std::io::Error). errno is a per-thread C int; the
@@ -310,6 +332,10 @@ fn errno() -> i32 {
 }
 
 /// The translation state: guest-fd table + console + fs backend.
+/// Counts illumos getsetcontext(SETUSTACK) calls; the base-linux backend reads it to
+/// arm one-shot single-stepping that pinpoints the first null-jump after TLS setup.
+pub static ILL_SETUSTACK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 pub struct Linuxulator<C: Console, F: FileSys> {
     pub console: C,
     pub fs: F,
@@ -503,6 +529,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let path_ptr = regs.a[0];
                 let mut flags = regs.a[1] as i32;
                 if self.guest.name().eq_ignore_ascii_case("freebsd") { flags = freebsd_open_flags_to_linux(flags); }
+                if self.guest.name().eq_ignore_ascii_case("illumos") { flags = illumos_open_flags_to_linux(flags); }
                 let path = Self::read_path(trap, path_ptr);
                 if trace_on!("UX_OPEN") { #[cfg(feature="std")] eprintln!("[open] ptr={:#x} fl={:#x} {}", path_ptr, flags, String::from_utf8_lossy(&path)); }
                 let r = self.fs.open(&path, flags);
@@ -516,6 +543,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let path_ptr = regs.a[1];
                 let mut flags = regs.a[2] as i32;
                 if self.guest.name().eq_ignore_ascii_case("freebsd") { flags = freebsd_open_flags_to_linux(flags); }
+                if self.guest.name().eq_ignore_ascii_case("illumos") { flags = illumos_open_flags_to_linux(flags); }
                 let path0 = Self::read_path(trap, path_ptr);
                 let path = self.reroot(&path0);
                 // Only absolute paths + AT_FDCWD are handled for now; relative dirfd
@@ -680,7 +708,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::IndirectSyscall => {
                 // BSD __syscall(nr, a1..a5): re-dispatch a[0] with args shifted down.
                 let real_nr = regs.a[0];
-                let mut r2 = Regs { nr: real_nr, a: [regs.a[1], regs.a[2], regs.a[3], regs.a[4], regs.a[5], 0], arg4_alt: regs.a[4], ret: 0, sp: regs.sp };
+                let mut r2 = Regs { nr: real_nr, a: [regs.a[1], regs.a[2], regs.a[3], regs.a[4], regs.a[5], 0], arg4_alt: regs.a[4], ret: 0, sp: regs.sp, rip: regs.rip };
                 // Only handle the case where the target is one we translate; recurse.
                 // Avoid infinite recursion if a[0]==198.
                 if real_nr == regs.nr { Action::Return((-38i64) as u64) }
@@ -720,7 +748,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // is a no-op (we never restore a context ourselves).
                 let flag = regs.a[0];
                 let arg = regs.a[1];
-                if trace_on!("UX_CTX") { #[cfg(feature="std")] eprintln!("[ctx] flag={} arg={:#x} sp={:#x}", flag, arg, regs.sp); }
+                if trace_on!("UX_CTX") { #[cfg(feature="std")] eprintln!("[ctx] flag={} arg={:#x} sp={:#x} rip={:#x}", flag, arg, regs.sp, regs.rip); }
                 match flag {
                     0 | 4 => { // GETCONTEXT / GETCONTEXT_EXTD
                         let sp = regs.sp;
@@ -730,7 +758,12 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         //   uc_sigmask @16  (4 x u32)
                         //   uc_stack   @32  {ss_sp, ss_size, ss_flags}
                         //   uc_mcontext@56  {gregs[28], fpregs}
-                        let mut uc = vec![0u8; 1024];
+                        // sizeof(ucontext_t) on illumos/amd64 is 0x348 (840): flags8+
+                        // link8+sigmask16+stack24+mcontext(gregs 224 + fpregs 520)+
+                        // filler 24+xsave8+filler1 8. Writing MORE than this overflows
+                        // the caller's stack ucontext_t and smashes saved return
+                        // addresses (was 1024 -> corrupted RIP to 0x134f6b).
+                        let mut uc = vec![0u8; 0x348];
                         uc[0..8].copy_from_slice(&(0x1u64 | 0x2u64).to_le_bytes()); // UC_SIGMASK|UC_STACK
                         // uc_stack: the main thread's stack is the Linux-provided
                         // [stack bottom, initial sp]. Report a window that stays inside it.
@@ -754,6 +787,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         Action::Return(0)
                     }
                     // SETCONTEXT(1) / SETUSTACK(3): success no-op.
+                    3 => { ILL_SETUSTACK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Action::Return(0) }
                     _ => Action::Return(0),
                 }
             }

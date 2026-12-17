@@ -37,7 +37,7 @@ pub fn setregs(tid: i32, r: &URegs) {
 
 /// Extract the syscall nr + args at an entry stop.
 pub fn extract(r: &URegs) -> Regs {
-    Regs { nr: r.orig_rax, a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9], arg4_alt: r.rcx, ret: 0, sp: r.rsp }
+    Regs { nr: r.orig_rax, a: [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9], arg4_alt: r.rcx, ret: 0, sp: r.rsp, rip: r.rip }
 }
 
 /// Rewrite the six arg registers (Action::Rewrite).

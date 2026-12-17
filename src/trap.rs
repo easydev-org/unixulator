@@ -29,6 +29,8 @@ pub struct Regs {
     pub ret: u64,
     /// Guest stack pointer (for scratch path writes when re-rooting in passthrough).
     pub sp: u64,
+    /// Guest instruction pointer (for diagnostics / context capture).
+    pub rip: u64,
 }
 
 /// What the supervisor decides to do at a syscall boundary.
