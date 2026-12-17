@@ -1154,6 +1154,32 @@ impl Trap for PtraceTrap {
                             // its exit stop.
                             st.suppress_ret = Some(0);
                         }
+                        Action::Umtx(addr, op, val, _t) => {
+                            // FreeBSD _umtx_op: WAIT_PRIVATE(0xf) / WAKE_PRIVATE(0x10).
+                            // base-linux guest shares its own address space with the
+                            // kernel, so a real Linux futex on `addr` works directly.
+                            // Linux futex op: WAIT=0 (FUTEX_WAIT), WAKE=1 (FUTEX_WAKE).
+                            const OP_WAIT: u64 = 0xf;
+                            const OP_WAKE: u64 = 0x10;
+                            if op == OP_WAKE {
+                                let n = if val == 0 { 1 } else { val };
+                                r.orig_rax = 202; r.rax = 202;
+                                crate::arch::cur::set_args(&mut r, [addr, 1, n, 0, 0, 0]);
+                                self.setregs(tid, &r);
+                                self.threads.entry(tid).or_default().in_syscall = false;
+                            } else if op == OP_WAIT {
+                                // futex(addr, FUTEX_WAIT, val, NULL) — blocks until woken.
+                                r.orig_rax = 202; r.rax = 202;
+                                crate::arch::cur::set_args(&mut r, [addr, 0, val, 0, 0, 0]);
+                                self.setregs(tid, &r);
+                                self.threads.entry(tid).or_default().in_syscall = false;
+                            } else {
+                                crate::arch::cur::suppress(&mut r, 0);
+                                self.setregs(tid, &r);
+                                let st = self.threads.entry(tid).or_default();
+                                st.suppress_ret = Some(0); st.in_syscall = false;
+                            }
+                        }
                         Action::Return(v) => {
                             crate::arch::cur::suppress(&mut r, v);
                             self.setregs(tid, &r);

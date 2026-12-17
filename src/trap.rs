@@ -89,6 +89,11 @@ pub enum Action {
     /// Like ThreadCreate but also sets RSP explicitly and R8/R9/R12 (NetBSD lwp_tramp
     /// reads mp=R8, g=R9, fn=R12). stack_top is ignored; rsp is used.
     ThreadCreateRegs { entry: u64, rsp: u64, r8: u64, r9: u64, r12: u64, tls: u64 },
+    /// FreeBSD _umtx_op(addr, op, val, ...) cooperative user-space futex. The easyos
+    /// backend maps WAIT to park-this-guest-thread (if *addr==val) or EAGAIN, and WAKE
+    /// to unpark waiters on the same addr. op: _UMTX_OP_WAIT_UINT_PRIVATE(0xf),
+    /// _UMTX_OP_WAKE_PRIVATE(0x10).
+    Umtx(u64, u64, u64, u64),
 }
 
 /// A backend that can trap a guest's syscalls and run its loop.

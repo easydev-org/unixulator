@@ -1343,3 +1343,28 @@ fault so arenas are reached.
 
 Net easyos: OpenBSD cat+ksh run+exit; FreeBSD Go and NetBSD Go load and run their Go
 runtime (GC-init spin remains).  base-linux 6/6 unchanged.
+
+## easyos: Go runtime advances far past loader (FP exc + BSD CF + threads + umtx) (2026-12)
+
+Four more real fixes moved FreeBSD Go from "NULL fault at _rt0" much deeper into its runtime
+(it now gets past runtime.checkfds and runtime.newosproc and into scheduler/umtx init):
+
+1. **#MF(16)/#XM(19) floating-point exception handlers.** Unset IDT vectors fell through to
+   the catch-all spurious gate (which iretq's back to the same instruction), so a stray
+   unmasked SSE exception re-trapped the faulting `addsd` in runtime.fastexprand forever
+   (RIP pinned). Added isr_mf/isr_xm that `clts; fnclex; ldmxcsr 0x1F80` and return.
+2. **BSD syscall CARRY-FLAG error convention in the easyos backend.** FreeBSD/NetBSD/OpenBSD
+   crt stubs branch on CF (`syscall; jb err`). The backend now sets CF + rax=+errno on error
+   and clears CF on success (set_ret_bsd). Without it, Go's runtime.checkfds saw CF set with
+   errno 0 and threw "cannot open standard fds".
+3. **Guest threads** (SYS_SUP_THREAD=137 + backend Action::ThreadCreate/ThreadCreateRegs):
+   a real thread created in the guest's address space (shared CR3), inheriting delegation and
+   %fs. FreeBSD thr_new now returns 0 (not the tid), satisfying newosproc.
+4. **Cooperative umtx** (Action::Umtx): FreeBSD _umtx_op WAIT/WAKE answered in the backend.
+   Go's semasleep treats only ret>=0/EINTR/ETIMEDOUT as success, so WAIT reports satisfied.
+
+Current easyos state: OpenBSD cat + ksh run and exit cleanly (PASS gate). FreeBSD Go and
+NetBSD Go load, run their runtime, pass checkfds/newosproc, and reach Go's scheduler/signal
+init (repeated sigprocmask(340)/sigaltstack(53) -> initsig). Finishing Go needs real signal
+semantics (sigaltstack/sigprocmask/sigreturn) and a true blocking futex scheduler; that is
+the next block. base-linux stays 6/6 (FreeBSD/OpenBSD/NetBSD/DragonFly/illumos).

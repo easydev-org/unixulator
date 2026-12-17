@@ -226,13 +226,29 @@
 +    sp
 +}
 
-# ----------------------------------------------------------------------------
-# src/arch/x86_64/user.rs (enter_user_iretq asm): also set %rdi = user RSP at task
-# entry.  ELF leaves %rdi undefined, but Go's _rt0_amd64_{freebsd,netbsd} does
-#   lea 0x8(%rdi),%rsi ; mov (%rdi),%rdi     (rdi = &argv, then argc)
-# i.e. it requires %rdi = the initial stack pointer.  Without it the guest faults
-# reading 0x0.  Standard SysV crt0 ignores %rdi at entry, so this is safe for all.
-# Result: a real FreeBSD Go binary now spawns AND executes FreeBSD's Go runtime on
-# easyos (previously it #PF'd at addr 0 in _rt0).  It then spins in Go's
-# runtime.fastexprand / GC init (deep Go-on-easyos runtime semantics, not the loader).
-# ----------------------------------------------------------------------------
+# ============================================================================
+# Additional easyos kernel additions (local fork /tmp/kbuild2) for real distro
+# guests. Summarised (full diffs are in idt.rs / interrupts.S / sched.rs /
+# syscall.rs; elf.rs + user.rs are above):
+#
+# * src/arch/x86_64/user.rs enter_user_iretq: `mov rdi, rdx` -- %rdi = initial
+#   stack pointer (Go _rt0 reads argc via `mov (%rdi),%rdi`).  [in diff above]
+#
+# * src/arch/x86_64/idt.rs + asm/interrupts.S: real #MF(16) / #XM(19) handlers
+#   (isr_mf/isr_xm) that do `clts; fnclex; ldmxcsr 0x1F80` and return. Without
+#   them a stray unmasked SSE exception hit the spurious gate and re-trapped the
+#   faulting `addsd` forever (FreeBSD Go spun in runtime.fastexprand).
+#
+# * src/sched.rs: Task.fs_base + SwitchMeta.fs_base; switch_context writes
+#   MSR_FS_BASE(0xC0000100) from meta[5] (preserving rcx/rdx = FPU ptrs). Per-task
+#   %fs TLS so a guest runtime (Go / BSD libc) can use %fs.
+#
+# * src/sched/ipc_block.rs sup_thread_create(guest,entry,stack_top,arg,tls):
+#   create a thread in the GUEST address space (shared CR3), inheriting the
+#   guest's unix_sup/unix_notif/sup_tid/sup_notif and %fs -- so guest thr_new /
+#   _lwp_create / clone become real supervised threads.
+#
+# * src/syscall.rs: SYS_SUP_MMAP=135 (map fresh zeroed RW frames at a VA in a
+#   supervised task; READ=PRESENT must be set); SYS_SUP_SETFS=136 (set %fs base);
+#   SYS_SUP_THREAD=137 (create a guest thread).
+# ============================================================================

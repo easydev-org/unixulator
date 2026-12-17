@@ -720,7 +720,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             // _umtx_op(obj, op, val, uaddr1, ut): translate WAIT/WAKE to Linux futex.
             // FreeBSD ops: WAIT_UINT_PRIVATE=2, WAKE_PRIVATE=3 (see os_freebsd.go).
-            crate::guest::Op::Umtx => Action::Return(0), // best-effort (see FINDINGS)
+            crate::guest::Op::Umtx => Action::Umtx(regs.a[0], regs.a[1], regs.a[2], regs.a[3]),
             crate::guest::Op::IndirectSyscall => {
                 // BSD __syscall(nr, a1..a5): re-dispatch a[0] with args shifted down.
                 let real_nr = regs.a[0];
@@ -1066,6 +1066,15 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // fcntl: file locks / flags. Executed by the supervisor on the host fd.
             // F_GETLK/F_SETLK/F_SETLKW carry a `struct flock*` in guest memory, which
             // we copy in/out (guest and supervisor are distinct processes).
+            // no_std (easyos backend, no host fds): Go's runtime.checkfds polls
+            // fcntl(0/1/2, F_GETFL); answer success so the runtime proceeds. Other
+            // commands are treated as benign success (locks are advisory).
+            #[cfg(not(feature="std"))]
+            crate::guest::Op::Fcntl => {
+                // no_std (easyos): no host fds; report success so Go's checkfds and
+                // advisory locks proceed. fd 0/1/2 are served by the Console.
+                Action::Return(0)
+            }
             #[cfg(feature="std")]
             crate::guest::Op::Fcntl => {
                 let gfd = regs.a[0];
