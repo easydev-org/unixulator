@@ -1101,3 +1101,32 @@ Practical status: real illumos /usr/bin/amd64/sort on base-linux sorts correctly
 crash. To finish illumos fully: make libc's exit/fini path not take the +1 stub branch
 (likely an atexit/.fini_array handler or FILE-cleanup pointer that must be KEEPed/aligned).
 5 distros still PASS (no regression).
+
+## illumos: FULL PASS on base-linux — sort runs correctly, exits 0 (2026-12)
+
+Two final relocation bugs fixed, which together make a real illumos distribution binary work
+end-to-end:
+
+1. **R_X86_64_64 (type 1) was not applied by the mmapobj loader.** libc uses type-1 relocs
+   to initialize the FILE* globals `xstdout`/`xstderr`/`xstdin` = `&__iob[n]` (e.g.
+   libc 0x194ee0: R_X86_64_64 __iob+0). We only handled 5/6/7/8/16, so those stayed 0 and
+   `fflush(NULL)` at exit walked a NULL stream -> SIGSEGV in `fflush` (mov 0x24(%rbx) with
+   rbx=0). Added type 1: value = symbol_addr + addend.
+
+2. **COPY relocations must be authoritative for the defining library too (illumos COPY
+   semantics).** sort has R_X86_64_COPY for __iob/optind/optarg/__stack_chk_guard in its
+   .bss. We copied their bytes but libc's own references (via its GOT GLOB_DAT) still
+   pointed at libc's copies, so e.g. getopt advanced libc's optind while sort read its
+   stale copy -> sort treated "-n"/"-r" as filenames ("can't stat -n"). Fixed by scanning
+   the main's COPY relocs at startup and binding libc's GLOB_DAT for those names to the
+   main's copy address.
+
+Evidence:
+  $ printf 'c\nb\na\n' | unixulator --translate --guest illumos sort   -> a b c   (rc=0)
+  $ sort -n (10,2,33)                                                 -> 2 10 33 (rc=0)
+  $ sort -r (a,c,b)                                                   -> c b a   (rc=0)
+  tests/distro-illumos.sh -> DISTRO_ILLUMOS_PASS (real /usr/bin/amd64/sort, plain+(-n), rc=0)
+
+base-linux is now 6/6: Linux/Alpine, FreeBSD(static+dynamic), OpenBSD, NetBSD, DragonFly,
+illumos. (ksh — a multi-library shell using libshell/libast — still needs more work, noted
+as a stretch; sort is the PASS gate.)

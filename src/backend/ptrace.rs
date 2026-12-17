@@ -75,6 +75,16 @@ pub struct PtraceTrap {
     /// ld.so exports registered eagerly at startup (dlopen/dlsym/_ld_libc/...), so the
     /// main executable's and any early object's dl* references bind to ld.so, not 0.
     ill_interp_exports: Option<HashMap<Vec<u8>, u64>>,
+    /// For illumos: re-apply main COPY/GLOB_DAT relocs for the first N syscalls so
+    /// a COPY like __iob (whose source libc._iob is only filled during libc init,
+    /// after our initial reloc pass) gets refreshed. Countdown; 0 = done.
+    reloc_reapply: u32,
+    /// Address of the main executable's __iob COPY (0 if none); illumos COPY semantics
+    /// bind libc's own __iob references to it.
+    ill_main_iob: u64,
+    /// All COPY relocations in the main executable: symbol name -> r_offset (destination).
+    /// illumos COPY semantics: libc's own references to these must bind to the main's copy.
+    ill_main_copies: HashMap<Vec<u8>, u64>,
 }
 
 
@@ -335,6 +345,126 @@ fn register_exports_at(path: &str, base: u64, map: &mut std::collections::HashMa
     }
 }
 
+
+/// Scan an ET_EXEC main executable's dynamic relocs for a COPY of `__iob`/`_iob`
+/// and return its r_offset (the main's .bss address). illumos COPY semantics make
+/// this address authoritative for ALL references to __iob, including libc's own.
+fn find_main_iob_copy(path: &str) -> u64 {
+    use std::os::unix::fs::FileExt;
+    let f = match std::fs::File::open(path) { Ok(f)=>f, Err(_)=>return 0 };
+    let mut eh=[0u8;64];
+    if f.read_at(&mut eh,0).unwrap_or(0)<64 || &eh[0..4]!=b"\x7fELF" || eh[4]!=2 { return 0; }
+    if u16::from_le_bytes([eh[16],eh[17]])!=2 { return 0; } // ET_EXEC only (the main is ET_EXEC)
+    let e_phoff=u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+    let e_phentsize=u16::from_le_bytes([eh[54],eh[55]]) as u64;
+    let e_phnum=u16::from_le_bytes([eh[56],eh[57]]) as u64;
+    let mut dyn_off=0u64; let mut dyn_sz=0u64;
+    let mut loads:Vec<(u64,u64,u64)>=Vec::new();
+    for i in 0..e_phnum {
+        let mut ph=[0u8;56];
+        if f.read_at(&mut ph, e_phoff+i*e_phentsize).unwrap_or(0)<56 { break; }
+        let t=u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]);
+        if t==1 { loads.push((u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]),
+                             u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]),
+                             u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]))); }
+        else if t==2 { dyn_off=u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+                       dyn_sz=u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]); }
+    }
+    if dyn_sz==0 { return 0; }
+    let va2off=|va:u64|->Option<u64>{ for &(pv,po,fs) in &loads { if va>=pv && va<pv+fs { return Some(po+(va-pv)); } } None };
+    let mut rela_va=0u64; let mut rela_sz=0u64; let mut symtab_va=0u64; let mut strtab_va=0u64;
+    let mut d=[0u8;16];
+    for i in 0..(dyn_sz/16) as usize {
+        if f.read_at(&mut d, dyn_off+(i as u64)*16).unwrap_or(0)<16 { break; }
+        let tag=u64::from_le_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]]);
+        let val=u64::from_le_bytes([d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]]);
+        if tag==0 { break; }
+        match tag { 7=>rela_va=val, 8=>rela_sz=val, 6=>symtab_va=val, 5=>strtab_va=val, _=>{} }
+    }
+    if rela_va==0||rela_sz==0||symtab_va==0 { return 0; }
+    let symtab_off=va2off(symtab_va).unwrap_or(0);
+    let strtab_off=va2off(strtab_va).unwrap_or(0);
+    let rela_off=va2off(rela_va).unwrap_or(0);
+    if symtab_off==0||rela_off==0 { return 0; }
+    let mut rb=[0u8;24];
+    for i in 0..(rela_sz/24) as usize {
+        if f.read_at(&mut rb, rela_off+(i as u64)*24).unwrap_or(0)<24 { break; }
+        let r_offset=u64::from_le_bytes([rb[0],rb[1],rb[2],rb[3],rb[4],rb[5],rb[6],rb[7]]);
+        let r_info=u64::from_le_bytes([rb[8],rb[9],rb[10],rb[11],rb[12],rb[13],rb[14],rb[15]]);
+        if (r_info & 0xffff_ffff)!=5 { continue; }
+        let r_sym=(r_info>>32) as u32;
+        let mut se=[0u8;24];
+        if f.read_at(&mut se, symtab_off+(r_sym as u64)*24).unwrap_or(0)<24 { continue; }
+        let st_name=u32::from_le_bytes([se[0],se[1],se[2],se[3]]) as u64;
+        if strtab_off==0||st_name==0 { continue; }
+        let mut nm=Vec::new(); let mut b=[0u8;1]; let mut o=strtab_off+st_name;
+        while f.read_at(&mut b,o).unwrap_or(0)==1 && b[0]!=0 && nm.len()<64 { nm.push(b[0]); o+=1; }
+        if nm==b"__iob" || nm==b"_iob" { return r_offset; }
+    }
+    0
+}
+
+
+/// Scan the main executable's dynamic relocs for ALL R_X86_64_COPY relocations and
+/// return (symbol_name, r_offset) for each. Needed because illumos COPY semantics make
+/// the main's copy authoritative for the defining library's own references too (e.g.
+/// __iob, optind, optarg, __stack_chk_guard), otherwise libc's getopt/fflush write to
+/// its own now-unused copy and the main's stays stale.
+fn find_main_copies(path: &str) -> Vec<(Vec<u8>, u64)> {
+    use std::os::unix::fs::FileExt;
+    let mut out = Vec::new();
+    let f = match std::fs::File::open(path) { Ok(f)=>f, Err(_)=>return out };
+    let mut eh=[0u8;64];
+    if f.read_at(&mut eh,0).unwrap_or(0)<64 || &eh[0..4]!=b"\x7fELF" || eh[4]!=2 { return out; }
+    let e_phoff=u64::from_le_bytes([eh[32],eh[33],eh[34],eh[35],eh[36],eh[37],eh[38],eh[39]]);
+    let e_phentsize=u16::from_le_bytes([eh[54],eh[55]]) as u64;
+    let e_phnum=u16::from_le_bytes([eh[56],eh[57]]) as u64;
+    let mut dyn_off=0u64; let mut dyn_sz=0u64;
+    let mut loads:Vec<(u64,u64,u64)>=Vec::new();
+    for i in 0..e_phnum {
+        let mut ph=[0u8;56];
+        if f.read_at(&mut ph, e_phoff+i*e_phentsize).unwrap_or(0)<56 { break; }
+        let t=u32::from_le_bytes([ph[0],ph[1],ph[2],ph[3]]);
+        if t==1 { loads.push((u64::from_le_bytes([ph[16],ph[17],ph[18],ph[19],ph[20],ph[21],ph[22],ph[23]]),
+                             u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]),
+                             u64::from_le_bytes([ph[32],ph[33],ph[34],ph[35],ph[36],ph[37],ph[38],ph[39]]))); }
+        else if t==2 { dyn_off=u64::from_le_bytes([ph[8],ph[9],ph[10],ph[11],ph[12],ph[13],ph[14],ph[15]]);
+                       dyn_sz=u64::from_le_bytes([ph[40],ph[41],ph[42],ph[43],ph[44],ph[45],ph[46],ph[47]]); }
+    }
+    if dyn_sz==0 { return out; }
+    let va2off=|va:u64|->Option<u64>{ for &(pv,po,fs) in &loads { if va>=pv && va<pv+fs { return Some(po+(va-pv)); } } None };
+    let mut rela_va=0u64; let mut rela_sz=0u64; let mut symtab_va=0u64; let mut strtab_va=0u64;
+    let mut d=[0u8;16];
+    for i in 0..(dyn_sz/16) as usize {
+        if f.read_at(&mut d, dyn_off+(i as u64)*16).unwrap_or(0)<16 { break; }
+        let tag=u64::from_le_bytes([d[0],d[1],d[2],d[3],d[4],d[5],d[6],d[7]]);
+        let val=u64::from_le_bytes([d[8],d[9],d[10],d[11],d[12],d[13],d[14],d[15]]);
+        if tag==0 { break; }
+        match tag { 7=>rela_va=val, 8=>rela_sz=val, 6=>symtab_va=val, 5=>strtab_va=val, _=>{} }
+    }
+    if rela_va==0||rela_sz==0||symtab_va==0 { return out; }
+    let symtab_off=va2off(symtab_va).unwrap_or(0);
+    let strtab_off=va2off(strtab_va).unwrap_or(0);
+    let rela_off=va2off(rela_va).unwrap_or(0);
+    if symtab_off==0||rela_off==0 { return out; }
+    let mut rb=[0u8;24];
+    for i in 0..(rela_sz/24) as usize {
+        if f.read_at(&mut rb, rela_off+(i as u64)*24).unwrap_or(0)<24 { break; }
+        let r_offset=u64::from_le_bytes([rb[0],rb[1],rb[2],rb[3],rb[4],rb[5],rb[6],rb[7]]);
+        let r_info=u64::from_le_bytes([rb[8],rb[9],rb[10],rb[11],rb[12],rb[13],rb[14],rb[15]]);
+        if (r_info & 0xffff_ffff)!=5 { continue; }
+        let r_sym=(r_info>>32) as u32;
+        let mut se=[0u8;24];
+        if f.read_at(&mut se, symtab_off+(r_sym as u64)*24).unwrap_or(0)<24 { continue; }
+        let st_name=u32::from_le_bytes([se[0],se[1],se[2],se[3]]) as u64;
+        if strtab_off==0||st_name==0 { continue; }
+        let mut nm=Vec::new(); let mut b=[0u8;1]; let mut o=strtab_off+st_name;
+        while f.read_at(&mut b,o).unwrap_or(0)==1 && b[0]!=0 && nm.len()<64 { nm.push(b[0]); o+=1; }
+        if !nm.is_empty() { out.push((nm, r_offset)); }
+    }
+    out
+}
+
 impl PtraceTrap {
     /// Spawn `prog args...` under a ptrace supervisor stopped at exec.
     pub fn spawn(prog: &str, args: &[String]) -> std::io::Result<Self> {
@@ -378,6 +508,10 @@ impl PtraceTrap {
         let mut status = 0i32;
         let mut ill_interp_info: Option<(String, u64)> = None;
         let mut ill_interp_exports_init: Option<HashMap<Vec<u8>, u64>> = None;
+        let ill_main_copies_init: HashMap<Vec<u8>, u64> = if guest.eq_ignore_ascii_case("illumos") {
+            let v = find_main_copies(&prog); v.into_iter().collect()
+        } else { HashMap::new() };
+        let ill_main_iob_init: u64 = *ill_main_copies_init.get(b"__iob".as_slice()).unwrap_or(&0);
         // SAFETY: valid tid, valid status pointer. First stop is the exec trap, at the
         // ELF entry point before the first instruction.
         unsafe {
@@ -527,7 +661,7 @@ impl PtraceTrap {
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0, last_nr: 0 });
         let mut ill_symtab_init: HashMap<Vec<u8>, u64> = HashMap::new();
         if let Some(m) = ill_interp_exports_init { for (k, v) in m { ill_symtab_init.entry(k).or_insert(v); } }
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: ill_symtab_init, ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: true, ill_interp_exports: None })
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: ill_symtab_init, ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: true, ill_interp_exports: None, reloc_reapply: if guest.eq_ignore_ascii_case("illumos") { 0 } else { 0 }, ill_main_iob: ill_main_iob_init, ill_main_copies: ill_main_copies_init })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -624,11 +758,13 @@ impl PtraceTrap {
                     let (_,_,sz)=sym_meta(r_sym);
                     let nm=sym_name(r_sym);
                     let src = if !nm.is_empty(){*self.ill_symtab.get(&nm).unwrap_or(&0)}else{0};
+                    if std::env::var_os("UX_COPY").is_some() { eprintln!("[copy] {} r_off={:#x} sz={} src={:#x}", String::from_utf8_lossy(&nm), r_offset, sz, src); }
                     if src!=0 {
                         let mut sz=sz; if sz==0||sz>65536 { sz=8; }
                         let mut cb=vec![0u8; sz as usize];
                         let n=self.read_mem(src,&mut cb);
-                        self.write_mem(r_offset,&cb[..n]);
+                        let w=self.write_mem(r_offset,&cb[..n]);
+                        if std::env::var_os("UX_COPY").is_some() { eprintln!("[copy] {} read={} wrote={} first={:#x}", String::from_utf8_lossy(&nm), n, w, u64::from_le_bytes(cb[0..8].try_into().unwrap_or([0;8]))); }
                     }
                 }
                 _=>{}
@@ -826,6 +962,34 @@ impl Trap for PtraceTrap {
                             unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
                             let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
                             let _ = unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) };
+                            let ib = unsafe { libc::ptrace(libc::PTRACE_PEEKTEXT, tid, q.rip as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                            eprintln!("[pt] instr@rip = {:016x}", ib);
+                            {
+                                let peek = |a:u64| unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, a as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                                eprintln!("[iob] sort _iob@0x418e80: +0~ {:#x} +8 {:#x} +0x20 {:#x} +0x28 {:#x} +0x80 {:#x}",
+                                    peek(0x418e80), peek(0x418e88), peek(0x418ea0), peek(0x418ea8), peek(0x418f00));
+                                if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                                    for line in maps.lines() {
+                                        if line.contains("rwxp") && line.contains("00:00 0") {
+                                            if let Some(rng)=line.split_whitespace().next() {
+                                                if let Some((lo,hi))=rng.split_once('-') {
+                                                    let lo=u64::from_str_radix(lo,16).unwrap_or(0);
+                                                    let hi=u64::from_str_radix(hi,16).unwrap_or(0);
+                                                    if hi-lo > 0x180000 {
+                                                        let libc = lo + 0x36000;
+                                                        eprintln!("[iob] libc base={:#x} _iob@+0x18ff20:", libc);
+                                                        for k in 0..8u64 { eprintln!("[iob]   +{:#x} = {:#x}", k*8, peek(libc+0x18ff20+k*8)); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                eprintln!("[iob] crash rbx={:#x} [rbx]={:#x} (rbx should be a FILE*)", q.rbx, peek(q.rbx));
+                                // libc _iob: base = anon_start + 0x36000; anon_start unknown here, but find via maps
+                            }
+                            eprintln!("[iob] ill_symtab __iob={:?} _iob={:?}",
+                                self.ill_symtab.get(&b"__iob".to_vec()), self.ill_symtab.get(&b"_iob".to_vec()));
                             let prev = self.threads.get(&tid).map(|t| t.prev_sstep_rip).unwrap_or(0);
                             let mut vm = String::from("?");
                             if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
@@ -1322,11 +1486,34 @@ impl Trap for PtraceTrap {
                                                     8 => {
                                                         self.write_mem(target, &base.wrapping_add(addend).to_le_bytes());
                                                     }
+                                                    // R_X86_64_64 (1): value = symbol_address + addend.
+                                                    // (libc uses these for e.g. the xstdout/xstderr FILE*
+                                                    // globals = &__iob[n]; missing them left fflush(NULL)
+                                                    // walking a NULL stream -> exit crash.)
+                                                    1 => {
+                                                        let v = resolve_sym(self, r_sym);
+                                                        let val = if v != 0 { v.wrapping_add(addend) } else { addend };
+                                                        self.write_mem(target, &val.to_le_bytes());
+                                                    }
                                                     // GLOB_DAT (6): value = resolved symbol
                                                     // address (defined -> base+st_value; external
                                                     // -> 0, lazily bound by the rtld).
                                                     6 => {
-                                                        let v = resolve_sym(self, r_sym);
+                                                        let mut v = resolve_sym(self, r_sym);
+                                                        {
+                                                            let nm = sym_name(r_sym);
+                                                            if !nm.is_empty() {
+                                                                if let Some(&cpy) = self.ill_main_copies.get(&nm) {
+                                                                    // illumos COPY semantics: the main executable's copy is
+                                                                    // authoritative; bind libc's references to it.
+                                                                    v = cpy;
+                                                                }
+                                                            }
+                                                        }
+                                                        if std::env::var_os("UX_GD").is_some() {
+                                                            let nm=sym_name(r_sym);
+                                                            if nm==b"__iob" || nm==b"_iob" { eprintln!("[gd] {} r_off={:#x} -> v={:#x}", String::from_utf8_lossy(&nm), r_offset, v); }
+                                                        }
                                                         if v != 0 { self.write_mem(target, &v.to_le_bytes()); }
                                                     }
                                                     // JUMP_SLOT (7): if the symbol is defined in
@@ -1419,11 +1606,25 @@ impl Trap for PtraceTrap {
                 }
             }
 
+            // illumos: libc fills its own _iob (etc.) during init, which runs AFTER our
+            // initial main-reloc pass. A COPY like the main's `__iob` was therefore
+            // copied as zeros. Re-apply the main's COPY/GLOB_DAT relocs for the first N
+            // syscalls so those copies refresh once libc has populated the source.
+            if self.reloc_reapply > 0 && self.guest_is_illumos && self.ill_main.is_some() {
+                self.reloc_reapply -= 1;
+                // Only re-run on syscall-EXIT stops (cheap enough; bounded to N).
+                self.apply_main_relocs();
+                if std::env::var_os("UX_COPYCHK").is_some() {
+                    let mut b=[0u8;8]; self.read_mem(0x418e80, &mut b);
+                    if u64::from_le_bytes(b) != 0 { eprintln!("[copychk] sort __iob[0]={:#x} at reloc_reapply={}", u64::from_le_bytes(b), self.reloc_reapply); }
+                }
+            }
+
             // UX_SSTEP: once we've serviced getsetcontext(SETUSTACK), single-step the
             // guest and log RIPs until it faults, to pinpoint the exact null-jump.
             if std::env::var_os("UX_SSTEP").is_some() && self.guest_is_illumos {
                 let hits = crate::translate::ILL_W1_HITS.load(std::sync::atomic::Ordering::Relaxed);
-                if hits > 0 && self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0) == 0 {
+                if hits >= 1 && self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0) == 0 {
                     let rq = self.getregs(tid);
                     let mut loc = String::from("?");
                     if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
@@ -1440,7 +1641,7 @@ impl Trap for PtraceTrap {
                         }
                     }
                     eprintln!("[sstep] arming after SETUSTACK hits={} cur_rip={:#x} in {}", hits, rq.rip, loc);
-                    self.threads.entry(tid).or_default().sstep_budget = 6000;
+                    self.threads.entry(tid).or_default().sstep_budget = 200000;
                 }
             }
 
@@ -1451,7 +1652,12 @@ impl Trap for PtraceTrap {
                 let q = self.getregs(tid);
                 let st = self.threads.entry(tid).or_default();
                 st.prev_sstep_rip = q.rip;
-                if std::env::var_os("UX_SSTEPV").is_some() { eprintln!("[sv] {:#x}", q.rip); }
+                if std::env::var_os("UX_SSTEPV").is_some() {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open("/tmp/sst.log") {
+                        let _ = writeln!(f, "{:#x}", q.rip);
+                    }
+                }
                 st.sstep_budget = sstep_budget - 1;
                 unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, tid, 0 as *mut libc::c_void, resume_sig as *mut libc::c_void); }
             } else {

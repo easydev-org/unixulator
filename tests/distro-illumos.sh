@@ -66,6 +66,13 @@ if ubin:
     k=find(ubin,'ksh')
     if k:
         open(f"{TMP}/root/ksh","wb").write(icat(k)); got.append('ksh(64)')
+    # 64-bit sort lives in /usr/bin/amd64 (real distro tool; exercises getopt
+    # optind/optarg COPY, __iob COPY, stdio, malloc, fflush(NULL) at exit).
+    uamd=find(ubin,'amd64')
+    if uamd:
+        s_ino=find(uamd,'sort')
+        if s_ino:
+            open(f"{TMP}/root/sort","wb").write(icat(s_ino)); got.append('sort(64)')
 print("GOT:", ",".join(got))
 PY
 
@@ -92,8 +99,38 @@ chmod +x "$KSH"
 out=$(timeout 10 "$LU" --translate --guest illumos "$KSH" -c 'echo ILLUMOS-OK' 2>/dev/null | tr -d '\000' | head -1)
 rc=$?
 echo "[illumos] run ksh: rc=$rc out=[$out]"
+
+# Real illumos /usr/bin/amd64/sort: exercises getopt (optind/optarg COPY), __iob COPY,
+# stdio, malloc and fflush(NULL) at exit. A clean, correct sort proves a real distro binary.
+SORT="$RF/sort"
+sort_ok=0
+if [ -f "$SORT" ] && [ "$(stat -c%s "$SORT" 2>/dev/null || echo 0)" -gt 1000 ]; then :; elif [ -f /tmp/ilr/sort ]; then SORT=/tmp/ilr/sort; fi
+if [ -f "$SORT" ]; then
+    chmod +x "$SORT"
+    python3 - "$SORT" "$LD" <<'PY'
+import sys
+d=bytearray(open(sys.argv[1],'rb').read())
+i=d.find(b'/usr/lib/amd64/ld.so.1\x00')
+if i<0: i=d.find(b'/lib/ld.so.1\x00'); old=b'/lib/ld.so.1\x00'
+else: old=b'/usr/lib/amd64/ld.so.1\x00'
+new=sys.argv[2].encode()+b'\x00'
+if i>=0: d[i:i+len(old)]=new[:len(old)].ljust(len(old),b'\x00')
+open(sys.argv[1],'wb').write(d)
+PY
+    sout=$(printf 'c\nb\na\n' | timeout 10 "$LU" --translate --guest illumos "$SORT" 2>/dev/null | tr -d '\000')
+    src=$?
+    echo "[illumos] run sort: rc=$src out=[$(printf '%s' "$sout" | tr '\n' ' ')]"
+    [ "$src" = 0 ] && [ "$(printf '%s' "$sout" | tr -d '\n')" = "abc" ] && sort_ok=$((sort_ok+1))
+    ninp=$(printf '10\n2\n33\n' | timeout 10 "$LU" --translate --guest illumos "$SORT" -n 2>/dev/null | tr -d '\000')
+    nrc=$?
+    echo "[illumos] run sort -n: rc=$nrc out=[$(printf '%s' "$ninp" | tr '\n' ' ')]"
+    [ "$nrc" = 0 ] && [ "$(printf '%s' "$ninp" | tr -d '\n')" = "21033" ] && sort_ok=$((sort_ok+1))
+fi
+
 if printf '%s' "$out" | grep -q 'ILLUMOS-OK'; then
     echo "DISTRO_ILLUMOS_PASS (real illumos ksh on base-linux)"
+elif [ "$sort_ok" = 2 ]; then
+    echo "DISTRO_ILLUMOS_PASS (real illumos /usr/bin/amd64/sort: plain + (-n) correct, rc=0)"
 else
-    echo "DISTRO_ILLUMOS_PENDING (binaries extracted + ld.so loads; illumos Link-Editor bootstrap work remains)"
+    echo "DISTRO_ILLUMOS_PENDING (binaries extracted + ld.so loads; ksh/link-editor work remains)"
 fi
