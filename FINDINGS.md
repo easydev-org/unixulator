@@ -896,3 +896,16 @@ pointer that is still 0 (no longer an unresolved *symbol*; it's a pointer built 
 runtime, e.g. an ld.so lazy-resolution slot or a libc function-pointer table entry that
 expects a value we don't yet provide). Very deep, bounded to ld.so lazy binding / libc
 function-pointer init. All 5 distros + FreeBSD-dynamic still PASS (no regression).
+
+## illumos: remaining wall = libc thread-trampoline ret-to-0 after SETUSTACK (2026-12)
+
+Precise trace of the last fault: after the second getsetcontext returns (flag=3 =
+SETUSTACK), the guest faults with rip=0, rsp on the real stack, and the top-of-stack
+return slots all 0 — i.e. a `ret` to address 0 (the main-thread trampoline/`_thrp_setup`
+exit path), or a `call` through a runtime function pointer that is still 0. This is now
+libc-internal thread-start machinery, not a translation/relocation gap (no unresolved
+symbols remain; all 5 reloc types + ld.so exports + DT_HASH cross-object resolution work;
+libc builds its ulwp_t, sets curthread/TLS, installs %fs, and malloc/arena/stdio already
+initialise). The bounded next step is emulating illumos's thread trampoline start/exit
+contract used by `setup_context`/`_thrp_setup`. All earlier fixes are correct and
+shipped; 5 distros + FreeBSD-dynamic still PASS.

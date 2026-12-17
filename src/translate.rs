@@ -720,6 +720,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // is a no-op (we never restore a context ourselves).
                 let flag = regs.a[0];
                 let arg = regs.a[1];
+                if trace_on!("UX_CTX") { #[cfg(feature="std")] eprintln!("[ctx] flag={} arg={:#x} sp={:#x}", flag, arg, regs.sp); }
                 match flag {
                     0 | 4 => { // GETCONTEXT / GETCONTEXT_EXTD
                         let sp = regs.sp;
