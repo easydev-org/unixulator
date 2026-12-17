@@ -71,6 +71,11 @@ pub struct EasyosFs {
     pub rootfs: Vec<(Vec<u8>, Vec<u8>)>,
     /// guest fd -> (path index, cursor)
     pub open: BTreeMap<u64, (usize, usize)>,
+    /// fd 0 stdin bytes and read cursor (fed to the guest; empty = EOF). The supervisor
+    /// can preload this (e.g. from the guest's argv/script) so real tools that read stdin
+    /// (cat, ed, sort, ...) work under easyos with no host kernel.
+    pub stdin: Vec<u8>,
+    pub stdin_pos: usize,
 }
 
 impl EasyosFs {
@@ -91,6 +96,12 @@ impl FileSys for EasyosFs {
         }
     }
     fn read(&mut self, fd: i32, buf: &mut [u8]) -> Result<usize, i64> {
+        if fd == 0 {
+            let n = core::cmp::min(buf.len(), self.stdin.len().saturating_sub(self.stdin_pos));
+            buf[..n].copy_from_slice(&self.stdin[self.stdin_pos..self.stdin_pos + n]);
+            self.stdin_pos += n;
+            return Ok(n);
+        }
         match self.open.get_mut(&(fd as u64)) {
             Some((idx, cur)) => {
                 let data = &self.rootfs[*idx].1;

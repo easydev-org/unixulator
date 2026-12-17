@@ -1513,3 +1513,28 @@ Two root causes fixed:
 Evidence: FreeBSD Go 2/2, NetBSD Go 2/2 run to completion on easyos. Baselines intact:
 OpenBSD ksh (KSH-EASYOS-OK -> task 1 exit), Alpine musl. base-linux 6/6 (Linux/Alpine 10/10 +
 FreeBSD static/dynamic + OpenBSD + NetBSD + DragonFly + illumos).
+
+## easyos: stdin (fd 0) data path + OpenBSD cat reads stdin→stdout (2026-12)
+
+Added fd-0 stdin support to the easyos backend's FileSys (reference impl in
+src/backend/easyos_no_std.rs and the pod backends): a supervisor-preloaded `stdin: Vec<u8>`
+with a cursor, read() on fd 0 returns its bytes. This is the missing data source that lets
+real tools which read stdin (cat, ed, sort, ...) work under easyos with no host kernel.
+
+Demonstrated: OpenBSD /bin/cat run on easyos with stdin preloaded to "CAT-STDIN-ON-EASYOS\n"
+echoes exactly that to the console and exits cleanly (task 1 exit):
+  [ez] guest spawned, running
+  CAT-STDIN-ON-EASYOS
+  [ez] guest exited ; [mk] task 1 exit
+This is a real userland tool doing stdin->stdout on easyos (previous cat run only read a
+served /etc/os-release file). Combined with OpenBSD ed loading+running (same static-PIE
+path) and FreeBSD/NetBSD Go completing, easyos now runs a growing set of real binaries.
+
+Also re-confirmed (this is a hard, re-verified blocker): FreeBSD's prebuilt static libc.a
+cannot be re-linked as static-PIE at USER_BASE — it contains R_X86_64_32/32S absolute
+relocations ("recompile with -fPIC"), so a self-relocating FreeBSD *libc* tool is impossible
+without a FreeBSD-shipped PIE build. illumos/DragonFly libc tools are similar (ET_EXEC+
+ld.so), so running those on easyos needs mmapobj + a real ld.so.
+
+State: easyos runs FreeBSD Go, NetBSD Go, OpenBSD cat (file + stdin), OpenBSD ksh (builtin),
+OpenBSD ed (loads/runs), Alpine musl. base-linux 6/6 fully green.
