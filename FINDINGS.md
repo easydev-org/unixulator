@@ -1393,3 +1393,17 @@ children.
 
 base-linux is now FULLY GREEN: Linux/Alpine (10/10) + FreeBSD static + FreeBSD dynamic +
 OpenBSD + NetBSD + DragonFly + illumos = all PASS. This closes phase 1 of the objective.
+
+## easyos Go: next blocker is blocking futex (umtx), not signals (2026-12)
+
+After the FP #MF/#XM + BSD-CF + guest-thread + umtx fixes, the FreeBSD Go binary gets past
+checkfds/newosproc and the earlier sigprocmask(340)/sigaltstack(53) spam; RIP sampling now
+shows it cycling through runtime.sys_umtx_op (0x800017ac3e) across runtime code pages. The
+remaining blocker is a **true blocking futex/park**: Go's semasleep uses
+_umtx_op(WAIT_UINT_PRIVATE) and needs the waiting thread to actually block until a wake
+(another guest thread schedules and wakes it). The backend currently reports WAIT as
+immediately satisfied (0), so the scheduler spins rather than blocking+scheduling. Closing
+this needs SYS_THREAD_PARK/UNPARK wired to _umtx_op WAIT/WAKE on the waiter's address, with
+the timer as a timeout source. OpenBSD cat+ksh still run+exit cleanly on easyos.
+
+base-linux is FULLY GREEN this turn (Linux/Alpine 10/10 + all BSDs + illumos).
