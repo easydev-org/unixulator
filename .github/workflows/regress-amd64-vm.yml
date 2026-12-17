@@ -74,6 +74,37 @@ jobs:
           rustup target add x86_64-unknown-none
           qemu-system-x86_64 --version | head -1
 
+      - name: Install Go (for the Go PIE guests on easyos)
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Install zig (for the Alpine musl guest on easyos)
+        run: |
+          set -eu
+          ZIGDIR=/opt/zig
+          sudo mkdir -p "$ZIGDIR"
+          curl -fsSL "https://ziglang.org/download/index.json" -o /tmp/zig-index.json || true
+          cat > /tmp/pick_zig.py <<'PYEOF'
+          import json
+          try:
+              d = json.load(open('/tmp/zig-index.json'))
+          except Exception:
+              raise SystemExit(0)
+          for k in ('0.17.1', '0.15.2', '0.14.1', 'master'):
+              if k in d and 'x86_64-linux' in d[k]:
+                  print(d[k]['x86_64-linux']['tarball']); break
+          PYEOF
+          URL=$(python3 /tmp/pick_zig.py || true)
+          if [ -n "${URL:-}" ]; then
+            curl -fsSL "$URL" -o /tmp/zig.tar.xz
+            sudo tar -xJf /tmp/zig.tar.xz -C "$ZIGDIR" --strip-components=1
+            echo "ZIG=$ZIGDIR/zig" >> "$GITHUB_ENV"
+            "$ZIGDIR/zig" version
+          else
+            echo "::warning::zig download URL not resolved; easyos-alpine-musl will SKIP"
+          fi
+
       - name: Build the easyos kernel (main + kernel-etdyn-poc.patch)
         run: |
           set -euo pipefail
@@ -96,7 +127,7 @@ jobs:
           sudo chmod 666 /dev/kvm
           fail=0
           for t in easyos-multi-os easyos-backend easyos-distro easyos-freebsd-abi \
-                   easyos-openbsd-ksh; do
+                   easyos-openbsd-ksh easyos-go-pie; do
             echo "===== $t ====="
             if bash "tests/$t.sh" 2>&1 | tee "$t.log"; then
               grep -qE "_PASS" "$t.log" || { echo "::error::$t did not report PASS"; fail=1; }

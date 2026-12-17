@@ -33,6 +33,11 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustc --version; cargo --version
 
+      - name: Install Go (heavy Go guests + multi-OS Go builds)
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
       - name: Install zig (for FreeBSD static/dynamic + musl guests)
         run: |
           set -eu
@@ -65,25 +70,23 @@ jobs:
           cargo build --release
           ./target/release/unixulator --version
 
-      - name: Run base-linux core + ABI suites
+      - name: Build heavy static guests (C sqlite, Go programs)
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          bash tests/build-heavy.sh
+
+      - name: Run the full base-linux regression suite
         run: |
           set -o pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
           export BUSYBOX="$(command -v busybox || echo /bin/busybox)"
-          bash tests/multi-os.sh 2>&1 | tee multi-os.log
-          bash tests/static-libc.sh 2>&1 | tee static-libc.log
-          bash tests/distro-linux.sh 2>&1 | tee distro-linux.log
+          bash tests/run.sh 2>&1 | tee base-linux.log
 
-      - name: Run real-distro suites
+      - name: Run real Debian trixie distro suite (Docker Hub rootfs)
         run: |
           set -o pipefail
           export PATH="$HOME/.cargo/bin:$PATH"
-          for t in distro-debian distro-freebsd-static distro-freebsd-dynamic \
-                   distro-openbsd distro-netbsd distro-dragonfly distro-illumos; do
-            echo "===== $t ====="
-            bash "tests/$t.sh" 2>&1 | tee "$t.log"
-            grep -qE "_PASS|PENDING" "$t.log" || { echo "::error::$t failed"; exit 1; }
-          done
+          bash tests/distro-debian.sh 2>&1 | tee distro-debian.log
 
       - name: Upload logs on failure
         if: failure()
