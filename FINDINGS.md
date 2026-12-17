@@ -1130,3 +1130,24 @@ Evidence:
 base-linux is now 6/6: Linux/Alpine, FreeBSD(static+dynamic), OpenBSD, NetBSD, DragonFly,
 illumos. (ksh — a multi-library shell using libshell/libast — still needs more work, noted
 as a stretch; sort is the PASS gate.)
+
+## easyos second stage: core synced; baselines pass; real OpenBSD cat reaches its code (2026-12)
+
+Synced the latest unixulator core (all illumos fixes: type-1 relocs, COPY authority,
+sysconfig, ucontext size, open-flags, getuid/setuid, unlink) into the easyos backend build
+(/tmp/uxrepo). Fixed the no_std build (gate `backend::ptrace` behind `feature=std`; move
+diagnostic atomics to `core::sync::atomic`) and added the new `Regs.rip` field to the
+easyos backend's Regs construction.
+
+easyos baselines still PASS with the new kernel+core:
+  - Alpine musl: ALPINE-MUSL-LIBC-ON-EASYOS (rc=0)
+  - FreeBSD-ABI: ID=freebsd (rc=0)
+
+Real OpenBSD /bin/cat (ET_DYN static-PIE) on easyos: loads at USER_BASE, self-relocates,
+and runs its OWN code (faults at cat 0x8000012787, i.e. cat's init reading a null pointer at
++0x38). On base-linux the same binary PASSES, so the remaining gap is easyos-specific
+(the kernel-built initial stack lacks envp/argv[0] richness cat expects, and/or the
+syscall-delegation coverage). This is the easyos second-stage work (kernel-side), separate
+from the now-complete base-linux result.
+
+base-linux: 6/6 (Linux/Alpine, FreeBSD static+dynamic, OpenBSD, NetBSD, DragonFly, illumos).
