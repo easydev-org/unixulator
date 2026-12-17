@@ -31,6 +31,18 @@ typedef unsigned long u64; typedef long i64; typedef unsigned short u16; typedef
 #ifndef G_EXIT
 #define G_EXIT 1
 #endif
+#ifndef G_MAPANON
+#define G_MAPANON 0x1002
+#endif
+#ifndef G_PBIAS
+#define G_PBIAS 0x10000000ull
+#endif
+#ifndef G_LBIAS
+#define G_LBIAS 0x40000000ull
+#endif
+#ifndef G_LINUX_AUXV
+#define G_LINUX_AUXV 0
+#endif
 
 static i64 sc(long n,long a,long b,long c,long d,long e,long f){
     i64 r; register long r10 __asm__("r10")=d; register long r8 __asm__("r8")=e; register long r9 __asm__("r9")=f;
@@ -60,7 +72,7 @@ static u64 map_elf(const char*path, u64 bias, u64*entry, u64*base_out, u64*phnum
         if(ph.type!=1) continue;
         u64 skew=ph.vaddr & 0xfffull, av=ph.vaddr-skew+bias, asz=ph.memsz+skew;
         int prot=7;
-        u64 m=sc(G_MMAP,av,asz,prot,0x12,-1,0);
+        u64 m=sc(G_MMAP,av,asz,prot,G_MAPANON | 0x10,-1,0);
         if(m!=av){ put2("gdyn: mmap LOAD fail\n"); die(""); }
         if(ph.filesz) sc(G_PREAD,gfd,(long)(ph.vaddr+bias),ph.filesz, ph.off,0,0);
     }
@@ -96,19 +108,19 @@ int main_proto(long argc, char**argv){
     const char* ldso = argc>=4 ? argv[3] : "/libexec/ld-elf.so.1";
     set_root(root);
     // main PIE at a modest bias.
-    u64 pbias=0x10000000ull; u64 pentry,pbase,p_phnum=0,p_phent=56;
+    u64 pbias=G_PBIAS; u64 pentry,pbase,p_phnum=0,p_phent=56;
     put2("gdyn: mapping prog...\n");
     map_elf(prog, pbias, &pentry, &pbase, &p_phnum, &p_phent);
     put2("gdyn: prog mapped\n");
     // ld.so (DYN) at its own bias.
     char ldpath[260]; join(ldpath, ldso);
-    u64 lbias=0x40000000ull; u64 lentry,lbase,ld_pn=0,ld_pe=0;
+    u64 lbias=G_LBIAS; u64 lentry,lbase,ld_pn=0,ld_pe=0;
     put2("gdyn: mapping ldso...\n");
     map_elf(ldpath, lbias, &lentry, &lbase, &ld_pn, &ld_pe);
     put2("gdyn: ldso mapped\n");
     put2("gdyn: mapped prog+ldso, jumping to ld.so\n");
     // Minimal stack: argv = [prog, args...], auxv with FreeBSD AT_* incl AT_PHDR (prog).
-    u64 stk=sc(G_MMAP,0,0x80000,3,0x1002,-1,0)+0x80000;
+    u64 stk=sc(G_MMAP,0,0x80000,3,G_MAPANON,-1,0)+0x80000;
     int na=argc-4; if(na<0)na=0; if(na>60)na=60;  // skip gdyn,prog,root,ldso
     u64 ap[64]; u64 cur=stk-1024;
     { unsigned long n=slen(prog)+1; cur-=n; for(unsigned long k=0;k<n;k++)((char*)cur)[k]=prog[k]; ap[0]=cur; }
@@ -122,6 +134,20 @@ int main_proto(long argc, char**argv){
     // init; without it esi=0 -> idiv crash. Provide a one-entry pagesizes array.
     u64 pagesizes[2] = { 4096, 0 };
     u64 canary[2] = { 0x243f6a8885a308d3ull, 0 }; // 16-byte SSP canary, arbitrary
+#if G_LINUX_AUXV
+    // Linux auxv (glibc ld.so): PHDR/PHENT/PHNUM/PAGESZ/BASE/FLAGS/ENTRY, UID/EUID/
+    // GID/EGID, PLATFORM, HWCAP, CLKTCK, SECURE, RANDOM, EXECFN.
+    static const char plat[] = "x86_64";
+    u64 randb[2] = { 0x243f6a8885a308d3ull, 0x13198a2e03707344ull };
+    u64 A[][2]={
+        {3,pbase},{4,p_phent},{5,p_phnum},{6,4096},{7,lbias},{8,0},{9,pentry},
+        {11,0},{12,0},{13,0},{14,0},
+        {15,(u64)plat},{16,0},{17,100},{23,0},
+        {25,(u64)randb},
+        {31,(u64)ap[0]},
+        {0,0}
+    };
+#else
     u64 A[][2]={
         {3,pbase},{4,p_phent},{5,p_phnum},{6,4096},{7,lbias},{9,pentry},
         {16,(u64)canary},{17,16},
@@ -131,12 +157,19 @@ int main_proto(long argc, char**argv){
         {25,0},{26,0},
         {0,0}
     };
+#endif
     int naux=sizeof(A)/sizeof(A[0]);
     u64 tot=naux*2 + (1+na)+1+1+1; // auxv + argc+argv + null + envnull + argc
     u64*q=(u64*)(p - tot*8); u64*w=q;
     *w++=(u64)(1+na); for(int i=0;i<1+na;i++)*w++=ap[i]; *w++=0; *w++=0;
     for(int i=0;i<naux;i++){*w++=A[i][0];*w++=A[i][1];}
+#if G_LINUX_AUXV
+    // Linux entry convention for ld.so: rsp points AT argc, rdx = rtld_fini (0),
+    // rdi = 0. (FreeBSD passes argc via rdi and rsp below it.)
+    __asm__ volatile("mov %0,%%rsp\n xor %%rdi,%%rdi\n xor %%rdx,%%rdx\n xor %%rbp,%%rbp\n jmp *%1\n"::"r"(q),"r"(lentry):"memory");
+#else
     __asm__ volatile("lea -8(%0),%%rsp\n mov %0,%%rdi\n xor %%rbp,%%rbp\n jmp *%1\n"::"r"(q),"r"(lentry):"memory");
+#endif
     __builtin_unreachable();
 }
 __asm__(".globl _start\n_start:\n xor %rbp,%rbp\n mov %rdi,%rax\n test %rax,%rax\n jnz 1f\n mov %rsp,%rax\n1: mov (%rax),%rdi\n lea 8(%rax),%rsi\n and $-16,%rsp\n call main_proto\n mov %eax,%edi\n mov $1,%eax\n syscall\n");

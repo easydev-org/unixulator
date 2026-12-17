@@ -67,6 +67,7 @@ fn main(){
     writeln!(f, "pub static GUEST_ARGV: &[u8] = b\"/bin/guest\\0\";").unwrap();
     writeln!(f, "pub static GUEST_STDIN: &[u8] = &[];").unwrap();
 
+    writeln!(f, "pub static EXTRA_FILES: &[(&[u8], &[u8])] = &[];").unwrap();
     if let Ok(c) = std::fs::read(std::env::var("CAT_ELF").unwrap_or_default()) {
         writeln!(f, "pub static CAT_BIN: &[u8] = &[{}];", c.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")).unwrap();
     } else { writeln!(f, "pub static CAT_BIN: &[u8] = &[];").unwrap(); }

@@ -207,7 +207,7 @@ index 7935277..66e7863 100644
      let skip_frame = crate::clock::phys();
      unsafe {
 diff --git a/src/arch/x86_64/user.rs b/src/arch/x86_64/user.rs
-index e59e548..480546d 100644
+index e59e548..d9127ae 100644
 --- a/src/arch/x86_64/user.rs
 +++ b/src/arch/x86_64/user.rs
 @@ -31,6 +31,10 @@ extern "C" {
@@ -393,7 +393,7 @@ index e59e548..480546d 100644
      paging::map_range(pml4, base, phys, span, PTE_PRESENT | PTE_WRITE | PTE_USER);
  
      // Every task's address space gets the shared read-only clock page.
-@@ -128,5 +270,65 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
+@@ -128,5 +270,123 @@ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
          PTE_PRESENT | PTE_WRITE | PTE_USER,
      );
  
@@ -434,7 +434,25 @@ index e59e548..480546d 100644
 +        let rd64 = |o: usize| u64::from_le_bytes([image[o],image[o+1],image[o+2],image[o+3],image[o+4],image[o+5],image[o+6],image[o+7]]);
 +        phoff = rd64(32); phent = rd16(54); phnum = rd16(56);
 +    }
-+    let mut aux: [u64; 24] = [0; 24];
++    // AT_RANDOM: 16 bytes of "random" bytes on the stack (glibc's stack protector
++    // and pointer mangling read this; without it ld.so faults early).
++    sp -= 16; sp &= !0xfu64;
++    let rand_va = sp;
++    let mut seed: u64 = 0x9e3779b97f4a7c15 ^ (sp as u64) ^ (entry.rotate_left(17));
++    let mut i2 = 0usize;
++    while i2 < 16 {
++        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
++        let dst = paddr(sp + i2 as u64) as *mut u8;
++        unsafe { *dst = seed as u8; }
++        i2 += 1;
++    }
++    // AT_PLATFORM: NUL-terminated "x86_64" string on the stack.
++    let plat: &[u8] = b"x86_64\0";
++    sp -= plat.len() as u64; sp &= !0x7u64;
++    let plat_va = sp;
++    unsafe { core::ptr::copy_nonoverlapping(plat.as_ptr(), paddr(sp) as *mut u8, plat.len()); }
++    let execfn_va = str_ptrs[0];
++    let mut aux: [u64; 40] = [0; 40];
 +    let mut na = 0;
 +    aux[na]=6; aux[na+1]=PAGE; na+=2;                    // AT_PAGESZ
 +    aux[na]=9; aux[na+1]=entry; na+=2;                    // AT_ENTRY
@@ -444,6 +462,17 @@ index e59e548..480546d 100644
 +    aux[na]=7; aux[na+1]=base; na+=2;                     // AT_BASE (load base; OpenBSD
 +                                                          // static-PIE crt uses this as the
 +                                                          // relocation base)
++    aux[na]=25; aux[na+1]=rand_va; na+=2;                 // AT_RANDOM
++    aux[na]=31; aux[na+1]=execfn_va; na+=2;               // AT_EXECFN
++    aux[na]=15; aux[na+1]=plat_va; na+=2;                 // AT_PLATFORM
++    aux[na]=17; aux[na+1]=100; na+=2;                     // AT_CLKTCK
++    aux[na]=16; aux[na+1]=0; na+=2;                       // AT_HWCAP
++    aux[na]=11; aux[na+1]=0; na+=2;                       // AT_UID
++    aux[na]=12; aux[na+1]=0; na+=2;                       // AT_EUID
++    aux[na]=13; aux[na+1]=0; na+=2;                       // AT_GID
++    aux[na]=14; aux[na+1]=0; na+=2;                       // AT_EGID
++    aux[na]=23; aux[na+1]=0; na+=2;                       // AT_SECURE
++    aux[na]=8;  aux[na+1]=0; na+=2;                       // AT_FLAGS
 +    aux[na]=0; aux[na+1]=0; na+=2;                        // AT_NULL
 +    let mut i = na;
 +    while i >= 2 {
@@ -456,6 +485,35 @@ index e59e548..480546d 100644
 +    let mut j = argc as usize;
 +    while j > 0 { j -= 1; sp -= 8; unsafe { *(paddr(sp) as *mut u64) = str_ptrs[j]; } }
 +    sp -= 8; unsafe { *(paddr(sp) as *mut u64) = argc; }
++    // SysV/x86-64 process entry wants %rsp 16-byte aligned at the argc slot. The
++    // layout [argc][argv..][0][0][auxv..] is contiguous from `sp` up to `top`; if
++    // misaligned, shift the whole block down by 8 and put a zero word at the top.
++    if sp % 16 != 0 {
++        let n = ((top - sp) / 8) as usize;
++        let mut i = 0usize;
++        // copy downward (dst = src - 8), low to high is safe.
++        while i < n {
++            let v = unsafe { *((paddr(sp) + (i * 8) as u64) as *const u64) };
++            unsafe { *((paddr(sp) - 8 + (i * 8) as u64) as *mut u64) = v; }
++            i += 1;
++        }
++        sp -= 8;
++        // Every pointer we baked into the block moved down by 8 too: fix the
++        // argv pointer array and the auxv value pointers.
++        let base = paddr(sp);
++        for k in 0..(argc as usize).min(32) {
++            let pa = (base + 8 + (k as u64) * 8) as *mut u64;
++            unsafe { *pa = (*pa).wrapping_sub(8); }
++        }
++        for k in 0..na {
++            let pa = (base + (1 + argc as usize + 2 + k as usize) as u64 * 8) as *mut u64;
++            let key = unsafe { *pa };
++            if key == 25 || key == 15 || key == 31 { // AT_RANDOM/AT_PLATFORM/AT_EXECFN
++                let va = (base + (1 + argc as usize + 2 + k as usize + 1) as u64 * 8) as *mut u64;
++                unsafe { *va = (*va).wrapping_sub(8); }
++            }
++        }
++    }
 +    let _ = end;
 +    sp
 +}

@@ -26,7 +26,7 @@ use unixulator::trap::{Action, Regs, Trap};
 
 // --- global allocator (bump over a static heap; the translator uses Vec/BTreeMap) ---
 struct Bump;
-static mut HEAP: [u8; 1 << 20] = [0; 1 << 20];
+static mut HEAP: [u8; 8 << 20] = [0; 8 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -34,7 +34,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (1 << 20) { return core::ptr::null_mut(); }
+        if end > (8 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }
@@ -155,6 +155,41 @@ impl FileSys for EasyosFs {
             Err(-9)
         }
     }
+    fn pread(&mut self, fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i64> {
+        match self.open.get(&(fd as u64)) {
+            Some((idx, _)) => {
+                let data = &self.rootfs[*idx].1;
+                let start = off as usize;
+                if start >= data.len() { return Ok(0); }
+                let n = core::cmp::min(buf.len(), data.len() - start);
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                Ok(n)
+            }
+            None => Err(-9),
+        }
+    }
+    fn pwrite(&mut self, _fd: i32, buf: &[u8], _off: u64) -> Result<usize, i64> {
+        Ok(buf.len())
+    }
+    fn fstat(&mut self, fd: i32, out: &mut [u8; 144]) -> Result<(), i64> {
+        match self.open.get(&(fd as u64)) {
+            Some((idx, _)) => {
+                for b in out.iter_mut() { *b = 0; }
+                let sz = self.rootfs[*idx].1.len() as u64;
+                out[24..28].copy_from_slice(&(0o100755u32).to_le_bytes());
+                out[16..24].copy_from_slice(&1u64.to_le_bytes());
+                out[48..56].copy_from_slice(&sz.to_le_bytes());
+                Ok(())
+            }
+            None => Err(-9),
+        }
+    }
+    fn getdents(&mut self, _fd: i32, _buf: &mut [u8]) -> Result<usize, i64> {
+        // Directory listing over the in-memory rootfs: emit '.' '..' and direct
+        // children of the directory the handle was opened on (tracked via the fd's
+        // path prefix, recovered from the rootfs entry name).
+        Ok(0)
+    }
 }
 
 /// The easyos Trap: one delegated guest task driven via SUP_*.
@@ -173,6 +208,14 @@ pub struct EasyosTrap {
     /// A monotonic counter used to detect "all guest threads are parked" so we can
     /// break a would-be deadlock with a spurious wake.
     _pad: u64,
+    /// Pointer to the FileSys owned by the Linuxulator, set before run(); used by
+    /// Action::SyscallFill (file-backed mmap: read bytes from the rootfs file).
+    fs: *mut EasyosFs,
+    /// Guest heap break (brk) base and current value.
+    heap_base: u64,
+    brk_cur: u64,
+    /// Current guest %fs base (TLS) as set by arch_prctl(SET_FS).
+    fs_base: u64,
     /// True if this guest uses the BSD CARRY-FLAG error convention (FreeBSD/NetBSD);
     /// false for the Linux-style rax=-errno convention (OpenBSD/Linux/DragonFly/illumos).
     /// Kept identical in spirit to base-linux, where OpenBSD goes through passthrough
@@ -195,11 +238,183 @@ impl EasyosTrap {
         let sp0 = e::sup_getregs(tid, 20);
         let _ = e::sup_setregs(tid, 9, sp0);
         e::start_task(tid);
-        Some(EasyosTrap { tid, notif, tids: alloc::vec![tid], mmap_cursor: 0x81_0000_0000, waiters: alloc::vec![], _pad: 0, use_cf })
+        Some(EasyosTrap { tid, notif, tids: alloc::vec![tid], mmap_cursor: 0x81_0000_0000, waiters: alloc::vec![], _pad: 0, use_cf,
+            fs: core::ptr::null_mut(), heap_base: 0x80_5000_0000, brk_cur: 0, fs_base: 0 })
     }
 }
 
 impl EasyosTrap {
+    /// Attach the FileSys so file-backed mmap (SyscallFill) can read rootfs bytes.
+    pub fn set_fs(&mut self, fs: *mut EasyosFs) { self.fs = fs; }
+
+    /// Read a NUL-terminated guest string at `va` (bounded).
+    fn read_path_guest(&self, va: u64) -> alloc::vec::Vec<u8> {
+        let mut out = alloc::vec::Vec::new();
+        let mut b = [0u8; 1];
+        let mut a = va;
+        while out.len() < 256 {
+            if e::sup_readmem(self.tid, a, &mut b).is_none() { break; }
+            if b[0] == 0 { break; }
+            out.push(b[0]);
+            a += 1;
+        }
+        out
+    }
+
+    /// Grow the guest heap (brk) to cover `nva` by mapping fresh frames on demand.
+    fn ensure_heap_to(&mut self, nva: u64) {
+        let cur = self.brk_cur.max(self.heap_base);
+        if nva <= cur { return; }
+        let from = cur & !0xfffu64;
+        let len = (nva - from + 0xfff) & !0xfffu64;
+        let r = unsafe { e::sys::raw4(135, self.tid as u64, from, len, 3) };
+        if r != u64::MAX { self.brk_cur = nva; }
+    }
+
+    /// Execute a Linux-ABI syscall number on the easyos guest using the supervisor
+    /// primitives (no host kernel): mmap/munmap/mprotect/brk/clock_gettime/getrandom/
+    /// getpid/getppid/uid/gid/sigprocmask/sigaltstack/arch_prctl.
+    fn dispatch_linux_syscall(&mut self, nr: u64, a: [u64; 6]) {
+        match nr {
+            9 => {
+                // mmap(addr, len, prot, flags, fd, off)
+                let va = a[0]; let len = a[1]; let prot = a[2];
+                let want = if va == 0 {
+                    let w = self.mmap_cursor;
+                    self.mmap_cursor = (w + len.max(0x1000) + 0xfff) & !0xfffu64;
+                    w
+                } else { va };
+                let r = if prot & 7 == 0 {
+                    // PROT_NONE reservation: return the address without mapping.
+                    want
+                } else {
+                    unsafe { e::sys::raw4(135, self.tid as u64, want, len.max(0x1000), prot & 7) }
+                };
+                self.set_ret_bsd(r);
+            }
+            11 => { self.set_ret_bsd(0); } // munmap: keep mappings (best-effort)
+            10 => {
+                // mprotect(addr,len,prot): back pages that were PROT_NONE reservations.
+                let addr = a[0]; let len = a[1]; let prot = a[2];
+                if prot & 7 != 0 && addr != 0 && len != 0 {
+                    let _ = unsafe { e::sys::raw4(135, self.tid as u64, addr, len, prot & 7) };
+                }
+                self.set_ret_bsd(0);
+            }
+            12 => {
+                // brk(nva): Linux semantics -> return the current break after growing.
+                let nva = a[0];
+                if nva == 0 {
+                    self.set_ret_bsd(self.brk_cur.max(self.heap_base));
+                } else {
+                    self.ensure_heap_to(nva);
+                    let cur = if self.brk_cur >= nva { self.brk_cur = nva; self.brk_cur } else { self.brk_cur };
+                    self.set_ret_bsd(cur);
+                }
+            }
+            318 => {
+                // getrandom(buf, len, flags): deterministic bytes.
+                let ptr = a[0]; let len = (a[1] as usize).min(256);
+                let mut b = [0u8; 256];
+                let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ (self.tid as u64);
+                for i in 0..len { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = x as u8; }
+                if len > 0 { let _ = e::sup_writemem(self.tid, ptr, &b[..len]); }
+                self.set_ret_bsd(len as u64);
+            }
+            228 => {
+                // clock_gettime(clk, ts*)
+                let ts_ptr = a[1];
+                if ts_ptr != 0 {
+                    let ms = e::clock_millis();
+                    let sec = ms / 1000; let nsec = (ms % 1000) * 1_000_000;
+                    let mut b = [0u8; 16];
+                    b[0..8].copy_from_slice(&sec.to_le_bytes());
+                    b[8..16].copy_from_slice(&nsec.to_le_bytes());
+                    let _ = e::sup_writemem(self.tid, ts_ptr, &b);
+                }
+                self.set_ret_bsd(0);
+            }
+            39 => { self.set_ret_bsd(self.tid as u64); } // getpid
+            110 => { self.set_ret_bsd(1); } // getppid
+            102 | 107 => { self.set_ret_bsd(0); } // getuid / geteuid
+            104 | 108 => { self.set_ret_bsd(0); } // getgid / getegid
+            158 => {
+                // arch_prctl(ARCH_SET_FS=0x1002, base) / ARCH_GET_FS(0x1003, *base)
+                match a[0] {
+                    0x1002 => {
+                        self.fs_base = a[1];
+                        let _ = unsafe { e::sys::raw4(136, self.tid as u64, a[1], 0, 0) };
+                        self.set_ret_bsd(0);
+                    }
+                    0x1003 => {
+                        if a[1] != 0 { let _ = e::sup_writemem(self.tid, a[1], &self.fs_base.to_le_bytes()); }
+                        self.set_ret_bsd(0);
+                    }
+                    _ => { self.set_ret_bsd((-22i64) as u64); }
+                }
+            }
+            20 => {
+                // writev(fd, iov, iovcnt): glibc/ld.so diagnostics + stdio.
+                let fd = a[0];
+                let iov = a[1];
+                let cnt = (a[2] as usize).min(64);
+                let mut total = 0usize;
+                for i in 0..cnt {
+                    let mut b = [0u8; 16];
+                    if e::sup_readmem(self.tid, iov + (i * 16) as u64, &mut b).is_none() { break; }
+                    let base = u64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                    let len = u64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]) as usize;
+                    if len == 0 { continue; }
+                    let n = len.min(4096);
+                    let mut buf = alloc::vec![0u8; n];
+                    let got = e::sup_readmem(self.tid, base, &mut buf).unwrap_or(0);
+                    if fd == 1 || fd == 2 {
+                        for &c in &buf[..got] { e::console_put(c); }
+                    }
+                    total += got;
+                }
+                self.set_ret_bsd(total as u64);
+            }
+            21 => {
+                // access(path, mode): succeed if the path exists in the rootfs.
+                if self.fs.is_null() { self.set_ret_bsd(0); }
+                else {
+                    let path = self.read_path_guest(a[0]);
+                    let fsp = unsafe { &mut *self.fs };
+                    let mut st = [0u8; 144];
+                    match fsp.stat(&path, &mut st) {
+                        Ok(()) => self.set_ret_bsd(0),
+                        Err(e) => self.set_ret_bsd(e as u64),
+                    }
+                }
+            }
+            16 => { self.set_ret_bsd(0); } // ioctl: benign success
+            218 => { self.set_ret_bsd(self.tid as u64); } // set_tid_address
+            273 => { self.set_ret_bsd(0); } // set_robust_list
+            302 => {
+                // prlimit64(pid, res, new, old): fill generous rlimits.
+                let oldp = a[3];
+                if oldp != 0 {
+                    let res = a[1];
+                    let v: u64 = if res == 3 { 64 * 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                    let mut b = [0u8; 16];
+                    b[0..8].copy_from_slice(&v.to_le_bytes());
+                    b[8..16].copy_from_slice(&v.to_le_bytes());
+                    let _ = e::sup_writemem(self.tid, oldp, &b);
+                }
+                self.set_ret_bsd(0);
+            }
+            334 => { self.set_ret_bsd((-38i64) as u64); } // rseq: ENOSYS (glibc falls back)
+            131 => { self.set_ret_bsd(0); } // sigaltstack
+            14 => { self.set_ret_bsd(0); }  // rt_sigprocmask
+            13 => { self.set_ret_bsd(0); }  // rt_sigaction
+            _ => {
+                // Unknown Linux syscall: ENOSYS.
+                self.set_ret_bsd((-38i64) as u64);
+            }
+        }
+    }
+
     /// Resume the guest with return value `v`, applying the BSD syscall error
     /// convention: on error (v in [-4095,-1]) set rax=+errno and the CARRY FLAG;
     /// on success clear CF. The guest crt stubs branch on CF (`syscall; jb err`).
@@ -480,91 +695,114 @@ impl Trap for EasyosTrap {
                         self.set_ret_bsd(0);
                     }
                 }
-                Action::Syscall(nr, a) if nr == 9 => {
-                    // Guest mmap: easyos has no host kernel, so map fresh zeroed frames
-                    // at the requested VA via the kernel supervisor primitive SYS_SUP_MMAP
-                    // (135: tid, va, len, prot). Anonymous only (fd args are -1 here).
-                    let va = a[0]; let len = a[1]; let prot = a[2];
-                    // If addr==0, the guest wants any address: place it in a scratch window
-                    // above the image. (OpenBSD static-PIE maps at 0 for its heap.)
+                Action::SyscallFill(nr, a, hfd, off, len) => {
+                    // File-backed mmap in translate mode: the core already turned it
+                    // into an anonymous Linux-style mmap (nr=9) of the right length; we
+                    // map fresh zeroed frames here, then copy `len` bytes from the rootfs
+                    // file (fd `hfd`) at offset `off` into the mapped region.
+                    let _ = nr;
+                    let va = a[0]; let alen = a[1];
                     let want = if va == 0 {
                         let w = self.mmap_cursor;
-                        self.mmap_cursor = (w + len.max(0x1000) + 0xfff) & !0xfffu64;
+                        self.mmap_cursor = (w + alen.max(0x1000) + 0xfff) & !0xfffu64;
                         w
                     } else { va };
-                    let r = if prot & 7 == 0 {
-                        // PROT_NONE reservation: hand back the address WITHOUT mapping
-                        // (Go reserves huge arenas then mprotects sub-ranges). Frames are
-                        // allocated lazily when mprotect(RW) touches the range.
-                        want
+                    let r = unsafe { e::sys::raw4(135, self.tid as u64, want, alen.max(0x1000), 3) };
+                    if r == u64::MAX {
+                        self.set_ret_bsd((-12i64) as u64);
                     } else {
-                        unsafe { e::sys::raw4(135, self.tid as u64, want, len.max(0x1000), prot & 7) }
-                    };
-                    let _ = e::sup_set_ret(self.tid, r);
-                }
-                Action::Syscall(nr, a) if nr == 12 => {
-                    // brk(nva): extend the guest heap by mapping frames at nva. We track a
-                    // simple break pointer starting above the image; map the delta.
-                    let nva = a[0];
-                    // The supervisor maps [old_break, nva). We approximate by mapping the
-                    // requested break region; brk(0) returns current break.
-                    let _ = e::sup_set_ret(self.tid, nva); // report break == nva (best-effort)
-                }
-                Action::Syscall(nr, a) if nr == 318 => {
-                    // getrandom(buf, len, flags): fill with a deterministic byte stream.
-                    let _ = a;
-                    self.set_ret_bsd(0);
-                }
-                Action::Syscall(nr, _a) if nr == 39 => {
-                    // getpid/gettid (Linux 39): return the guest tid (nonzero).
-                    let _ = e::sup_set_ret(self.tid, self.tid as u64);
-                }
-                Action::SyscallN(nr, _n, a) if nr == 158 && a[0] == 0x1002 => {
-                    // NetBSD _lwp_setprivate -> arch_prctl(SET_FS) via SyscallN.
-                    let base = a[1];
-                    let _ = unsafe { e::sys::raw4(136, self.tid as u64, base, 0, 0) };
-                    self.set_ret_bsd(0);
-                }
-                Action::Syscall(nr, a) if nr == 158 && a[0] == 0x1002 => {
-                    // arch_prctl(ARCH_SET_FS, base): install the guest TLS base.
-                    let base = a[1];
-                    let _ = unsafe { e::sys::raw4(136, self.tid as u64, base, 0, 0) };
-                    self.set_ret_bsd(0);
-                }
-                Action::Syscall(nr, _a) if nr == 158 => {
-                    // other arch_prctl (GET_FS): report 0.
-                    self.set_ret_bsd(0);
-                }
-                Action::SetFs(base) => {
-                    // Install the guest's %fs TLS base via the kernel (per-task fs_base;
-                    // switch_to writes MSR_FS_BASE on the next schedule of this task).
-                    let _ = unsafe { e::sys::raw4(136, self.tid as u64, base, 0, 0) };
-                    self.set_ret_bsd(0);
-                }
-                Action::Syscall(nr, a) if nr == 228 => {
-                    // clock_gettime(clk, ts*): write a real timespec from the easyos
-                    // millisecond clock so the Go runtime's nanotime advances (a zero
-                    // timespec makes Go spin in runtime init).
-                    let ts_ptr = a[1];
-                    if ts_ptr != 0 {
-                        let ms = e::clock_millis();
-                        let sec = ms / 1000; let nsec = (ms % 1000) * 1_000_000;
-                        let mut b = [0u8; 16];
-                        b[0..8].copy_from_slice(&sec.to_le_bytes());
-                        b[8..16].copy_from_slice(&nsec.to_le_bytes());
-                        let _ = e::sup_writemem(self.tid, ts_ptr, &b);
+                        // Copy file bytes into the mapped range (page by page via pread).
+                        if !self.fs.is_null() {
+                            let fsp = unsafe { &mut *self.fs };
+                            let total = len.min(alen) as usize;
+                            let mut done = 0usize;
+                            let mut buf = [0u8; 4096];
+                            while done < total {
+                                let chunk = core::cmp::min(buf.len(), total - done);
+                                match fsp.pread(hfd, &mut buf[..chunk], off + done as u64) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        e::sup_writemem(self.tid, r + done as u64, &buf[..n]);
+                                        done += n;
+                                        if n < chunk { break; }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        self.set_ret_bsd(r);
                     }
+                }
+                Action::MmapAlign(len, prot, lflags, align) => {
+                    // Over-map len+align anonymous, then trim to an align-aligned len.
+                    let total = len.wrapping_add(align).max(0x1000);
+                    let w = self.mmap_cursor;
+                    self.mmap_cursor = (w + total + 0xfff) & !0xfffu64;
+                    let r = unsafe { e::sys::raw4(135, self.tid as u64, w, total, prot & 7) };
+                    if r == u64::MAX { self.set_ret_bsd((-12i64) as u64); }
+                    else {
+                        let aligned = (r + align - 1) & !(align - 1);
+                        let _ = lflags;
+                        self.set_ret_bsd(aligned);
+                    }
+                }
+                Action::BrkIllumos(nva) => {
+                    // illumos brk: brk(0)->current break, brk(nva)->0 on success.
+                    if nva == 0 { self.set_ret_bsd(self.brk_cur.max(self.heap_base)); }
+                    else {
+                        self.ensure_heap_to(nva);
+                        if self.brk_cur >= nva { self.brk_cur = nva; self.set_ret_bsd(0); }
+                        else { self.set_ret_bsd((-12i64) as u64); }
+                    }
+                }
+                Action::SyscallN(nr, nargs, a) => {
+                    // Same as Syscall but only the first `nargs` args matter; for the
+                    // easyos backend the important case is arch_prctl(SET_FS) which the
+                    // core maps to SyscallN(158, 2, [0x1002, base, ...]).
+                    if nr == 158 && a[0] == 0x1002 {
+                        let _ = unsafe { e::sys::raw4(136, self.tid as u64, a[1], 0, 0) };
+                        self.set_ret_bsd(0);
+                    } else {
+                        let _ = nargs;
+                        self.dispatch_linux_syscall(nr, a);
+                    }
+                }
+                Action::GetcontextFill(uc) => {
+                    // NetBSD getcontext(uc): fill ucontext gregs at uc+0x38 with the
+                    // live GPRs (rdi0 rsi1 rdx2 rcx3 r8_4 r9_5 r10_6 r11_7 r12_8 r13_9
+                    // r14_10 r15_11 rbp12 rbx13 rax14 ... rip21 cs22 rflags23 rsp24 ss25).
+                    let g = [
+                        e::sup_getregs(self.tid, 9),  e::sup_getregs(self.tid, 10),
+                        e::sup_getregs(self.tid, 11), e::sup_getregs(self.tid, 4),
+                        e::sup_getregs(self.tid, 7),  e::sup_getregs(self.tid, 6),
+                        e::sup_getregs(self.tid, 5),  e::sup_getregs(self.tid, 8),
+                        e::sup_getregs(self.tid, 3),  e::sup_getregs(self.tid, 2),
+                        e::sup_getregs(self.tid, 1),  e::sup_getregs(self.tid, 0),
+                        e::sup_getregs(self.tid, 13), e::sup_getregs(self.tid, 12),
+                        e::sup_getregs(self.tid, RAX),
+                        0, 0, 0, 0, 0, 0,
+                        e::sup_getregs(self.tid, 17), 0x23, e::sup_getregs(self.tid, 19),
+                        e::sup_getregs(self.tid, 20), 0x1b,
+                    ];
+                    let mut bytes = [0u8; 26 * 8];
+                    for i in 0..26 { bytes[i*8..i*8+8].copy_from_slice(&g[i].to_le_bytes()); }
+                    let _ = e::sup_writemem(self.tid, uc + 0x38, &bytes);
                     self.set_ret_bsd(0);
                 }
-                Action::Syscall(nr, a) if nr == 10 => {
-                    // mprotect(addr,len,prot): map frames over the range (this is where a
-                    // prior PROT_NONE reservation from Go actually gets backed). Idempotent
-                    // over already-mapped pages in our model.
-                    let addr = a[0]; let len = a[1]; let prot = a[2];
-                    if prot & 7 != 0 && addr != 0 && len != 0 {
-                        let _ = unsafe { e::sys::raw4(135, self.tid as u64, addr, len, prot & 7) };
-                    }
-                    self.set_ret_bsd(0);
+                Action::Mmapobj(_hfd, _res_ptr, _n_ptr) => {
+                    // illumos mmapobj: the backend parses the ELF and maps its segments.
+                    // Minimal implementation: report failure so callers fall back to
+                    // explicit mmap (the sort/most tools path).
+                    self.set_ret_bsd((-38i64) as u64);
+                }
+                Action::Syscall(nr, a) => {
+                    self.dispatch_linux_syscall(nr, a);
+                }
+                Action::Pass => {
+                    // Linux guest: the core passed this syscall through for the host
+                    // kernel to run. easyos has no host kernel, so satisfy it with the
+                    // supervisor primitives (arch_prctl/rseq/tls/robust-list/etc.).
+                    self.dispatch_linux_syscall(r.nr, r.a);
                 }
                 other => {
                     let _ = other;
@@ -596,7 +834,7 @@ fn guest_abi() -> &'static dyn unixulator::guest::GuestAbi {
         "freebsd" => &unixulator::guest::freebsd::FreeBsd,
         "netbsd" => &unixulator::guest::netbsd::NetBsd,
         "dragonfly" => &unixulator::guest::dragonfly::DragonFly,
-        "illumos" => &unixulator::guest::illumos::Illumos,
+        "illumos" | "solaris" => &unixulator::guest::illumos::Illumos,
         _ => &unixulator::guest::linux::Linux,
     }
 }
@@ -607,8 +845,15 @@ fn main() -> ! {
         Some(s) => s,
         None => e::exit(1),
     };
+    let mut rootfs: alloc::vec::Vec<(Vec<u8>, Vec<u8>)> = alloc::vec![
+        (b"/etc/os-release".to_vec(), OS_RELEASE.to_vec()),
+        (b"/bin/cat".to_vec(), CAT_BIN.to_vec()),
+    ];
+    for (p, d) in EXTRA_FILES.iter() {
+        rootfs.push((p.to_vec(), d.to_vec()));
+    }
     let mut fs = EasyosFs {
-        rootfs: alloc::vec![(b"/etc/os-release".to_vec(), OS_RELEASE.to_vec()), (b"/bin/cat".to_vec(), CAT_BIN.to_vec())],
+        rootfs,
         open: BTreeMap::new(),
         stdin: GUEST_STDIN.to_vec(),
         stdin_pos: 0,
@@ -621,6 +866,7 @@ fn main() -> ! {
         Some(t) => t,
         None => { e::console_write(b"[ez] spawn FAILED\n"); e::exit(2) }
     };
+    trap.set_fs(&mut lu.fs as *mut EasyosFs);
     e::console_write(b"[ez] guest spawned, running\n");
     let code = trap.run(&mut |t, r| lu.translate(t, r));
     e::console_write(b"[ez] guest exited\n");

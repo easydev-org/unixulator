@@ -165,6 +165,74 @@ impl FileSys for HostFs {
     }
 }
 
+
+/// Rewrite a rootfs ELF's PT_INTERP so the HOST kernel loads the rootfs's own ld.so
+/// (not the host's glibc loader). Returns a cached patched copy path inside
+/// /tmp/.uxld. Used for both the initial program and execve() targets when running a
+/// distribution rootfs under `--translate --fd-passthrough`.
+#[cfg(feature="std")]
+pub fn patched_rootfs_exe(prog: &str, rootfs: &str) -> Option<String> {
+    use std::os::unix::fs::symlink;
+    let data = std::fs::read(prog).ok()?;
+    if data.len() < 64 || &data[0..4] != b"\x7fELF" || data[4] != 2 { return None; }
+    let e_phoff = u64::from_le_bytes(data[32..40].try_into().ok()?) as usize;
+    let e_phentsize = u16::from_le_bytes(data[54..56].try_into().ok()?) as usize;
+    let e_phnum = u16::from_le_bytes(data[56..58].try_into().ok()?) as usize;
+    let mut interp_off = 0usize; let mut interp_sz = 0usize;
+    for i in 0..e_phnum {
+        let o = e_phoff + i * e_phentsize;
+        if o + 56 > data.len() { break; }
+        if u32::from_le_bytes(data[o..o+4].try_into().ok()?) == 3 { // PT_INTERP
+            interp_off = u64::from_le_bytes(data[o+8..o+16].try_into().ok()?) as usize;
+            interp_sz = u64::from_le_bytes(data[o+32..o+40].try_into().ok()?) as usize;
+            break;
+        }
+    }
+    if interp_off == 0 || interp_sz == 0 || interp_off + interp_sz > data.len() { return None; }
+    let interp = String::from_utf8_lossy(&data[interp_off..interp_off+interp_sz]).trim_end_matches('\0').to_string();
+    if interp.is_empty() { return None; }
+    // Resolve the interp inside the rootfs, following absolute symlinks relative to
+    // the rootfs (not escaping to the host).
+    let rf = rootfs.trim_end_matches('/');
+    let mut rel = interp.clone();
+    for _ in 0..8 {
+        let cand = format!("{}{}", rf, rel);
+        match std::fs::read_link(&cand) {
+            Ok(t) => {
+                let ts = t.to_string_lossy().to_string();
+                rel = if ts.starts_with('/') { ts } else {
+                    let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+                    format!("{}/{}", dir, ts)
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    let cand = format!("{}{}", rf, rel);
+    if !std::path::Path::new(&cand).exists() { return None; }
+    let alias_dir = "/tmp/.uxld";
+    let _ = std::fs::create_dir_all(alias_dir);
+    let alias = format!("{}/ld.so", alias_dir);
+    let _ = std::fs::remove_file(&alias);
+    symlink(&cand, &alias).ok()?;
+    let bytes = alias.as_bytes();
+    if bytes.len() + 1 > interp_sz { return None; }
+    // Cache patched copy by a simple FNV hash of the program path.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in prog.as_bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    let tmp = format!("{}/exe-{:016x}", alias_dir, h);
+    if let Ok(meta) = std::fs::metadata(&tmp) {
+        if meta.len() == data.len() as u64 { return Some(tmp); }
+    }
+    let mut d = data.clone();
+    for b in d[interp_off..interp_off+interp_sz].iter_mut() { *b = 0; }
+    d[interp_off..interp_off+bytes.len()].copy_from_slice(bytes);
+    std::fs::write(&tmp, &d).ok()?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    Some(tmp)
+}
+
 /// Re-root an absolute guest path under `rootfs`, normalising `..` so a guest
 /// cannot escape the rootfs. This is a userspace chroot done in the translator
 /// (no kernel chroot, no namespaces). Relative paths and paths already inside the
@@ -455,11 +523,27 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         // (writing the re-rooted path into guest stack scratch and rewriting the arg).
         if self.fd_passthrough {
             let op = self.guest.op(regs.nr);
+            if trace_on!("UX_FDP") { #[cfg(feature="std")] eprintln!("[fdp] nr={:#x} op={:?} a0={:#x} a1={:#x} sp={:#x}", regs.nr, op, regs.a[0], regs.a[1], regs.sp); }
             let reroot_arg = |trap: &mut T, regs: &mut Regs, argi: usize| {
                 let ptr = regs.a[argi];
                 let p = Self::read_path(trap, ptr);
                 if p.first() == Some(&b'/') {
-                    let m = self.reroot(&p);
+                    let mut m = self.reroot(&p);
+                    // Execve of a rootfs binary: point at a copy whose PT_INTERP is the
+                    // rootfs's own ld.so (the host kernel would otherwise load the
+                    // host glibc loader for a foreign distro's libc).
+                    #[cfg(feature="std")]
+                    if op == Some(Op::Execve) {
+                        if let Some(ref rf) = self.rootfs {
+                            let ps = String::from_utf8_lossy(&p).to_string();
+                            let real = if ps.starts_with(rf.as_str()) { ps } else {
+                                format!("{}{}", rf.trim_end_matches('/'), ps)
+                            };
+                            if let Some(patched) = patched_rootfs_exe(&real, rf) {
+                                m = patched.into_bytes();
+                            }
+                        }
+                    }
                     if trace_on!("UX_RR") { #[cfg(feature="std")] eprintln!("[rr] op arg{} path={} -> {}", argi, String::from_utf8_lossy(&p), String::from_utf8_lossy(&m)); }
                     // Scratch below guest sp. Try progressively lower offsets: a freshly
                     // exec'd child may have a shallower stack where sp-0x800 is still above
@@ -561,6 +645,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if self.guest.name().eq_ignore_ascii_case("illumos") { flags = illumos_open_flags_to_linux(flags); }
                 let path0 = Self::read_path(trap, path_ptr);
                 let path = self.reroot(&path0);
+                if trace_on!("UX_OPEN") { #[cfg(feature="std")] eprintln!("[openat] dirfd={} {} -> {}", dirfd, String::from_utf8_lossy(&path0), String::from_utf8_lossy(&path)); }
                 // Only absolute paths + AT_FDCWD are handled for now; relative dirfd
                 // resolution is a later step.
                 let _ = dirfd;
@@ -949,7 +1034,31 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             // Exit: terminate the guest and return its code. For foreign guests the
             // backend SIGKILLs the tracee (no Linux exit_group nr to rely on).
             crate::guest::Op::Fork => Action::Fork,
-            crate::guest::Op::Execve => Action::Execve,
+            crate::guest::Op::Execve => {
+                // Translate mode with a rootfs (base-linux --translate, no fd-passthrough):
+                // execve() must resolve the path INSIDE the rootfs, and for a Linux guest
+                // the PT_INTERP must be the rootfs's own ld.so. Rewrite arg0 to a scratch
+                // copy of the rerooted (and patched) path, then let the guest kernel exec
+                // it. easyos (no rootfs string) keeps Action::Execve for its supervisor.
+                #[cfg(feature="std")]
+                if let Some(ref rf) = self.rootfs {
+                    let path0 = Self::read_path(trap, regs.a[0]);
+                    if path0.first() == Some(&b'/') {
+                        let real = self.reroot(&path0);
+                        let ps = String::from_utf8_lossy(&real).to_string();
+                        let exe = if self.guest.name().eq_ignore_ascii_case("linux") {
+                            patched_rootfs_exe(&ps, rf).unwrap_or(ps)
+                        } else { ps };
+                        let mut z = exe.into_bytes(); z.push(0);
+                        let scratch = regs.sp.wrapping_sub(0x800) & !0xf;
+                        if trap.write_mem(scratch, &z) == z.len() {
+                            regs.a[0] = scratch;
+                            return Action::Rewrite(regs.a);
+                        }
+                    }
+                }
+                Action::Execve
+            }
             crate::guest::Op::Exit | crate::guest::Op::ExitGroup => Action::Exit(regs.a[0] as i32),
             // --- fd-consuming path syscalls: perform with the mapped host fd ---
             crate::guest::Op::Getdents64 => {
@@ -1055,6 +1164,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 }
             }
             crate::guest::Op::Newfstatat => {
+                if trace_on!("UX_OPEN") { #[cfg(feature="std")] {
+                    let pv = Self::read_path(trap, regs.a[1]);
+                    eprintln!("[newfstatat] dirfd={} flags={:#x} path={}", regs.a[0] as u32 as i32, regs.a[3], String::from_utf8_lossy(&pv));
+                } }
                 // newfstatat(dirfd, path, statbuf, flags): resolve dirfd through the
                 // map, then perform it ourselves so struct stat matches.
                 // NB: dirfd is an `int`; the guest puts it in rdi zero-extended, so
@@ -1072,11 +1185,21 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         None => return Action::Return((-9i64) as u64), // -EBADF
                     }
                 };
-                let _ = (hdirfd, flags);
                 let mut st = [0u8; 144];
-                match self.fs.stat(&path, &mut st) {
-                    Ok(()) => { let out = self.stat_bytes(&st); trap.write_mem(stat_ptr, &out); Action::Return(0) }
-                    Err(e) => Action::Return(e as u64),
+                // AT_EMPTY_PATH (0x1000) with an empty path: stat the dirfd itself (glibc's
+                // ld.so does fstatat(fd, "", &st, AT_EMPTY_PATH) to size the opened lib).
+                const AT_EMPTY_PATH: i32 = 0x1000;
+                if flags & AT_EMPTY_PATH != 0 && path.is_empty() && gdirfd != AT_FDCWD as i32 {
+                    match self.fs.fstat(hdirfd, &mut st) {
+                        Ok(()) => { let out = self.stat_bytes(&st); trap.write_mem(stat_ptr, &out); Action::Return(0) }
+                        Err(e) => Action::Return(e as u64),
+                    }
+                } else {
+                    let _ = hdirfd;
+                    match self.fs.stat(&path, &mut st) {
+                        Ok(()) => { let out = self.stat_bytes(&st); trap.write_mem(stat_ptr, &out); Action::Return(0) }
+                        Err(e) => Action::Return(e as u64),
+                    }
                 }
             }
             // fcntl: file locks / flags. Executed by the supervisor on the host fd.
@@ -1214,6 +1337,11 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                             let addr = if illumos && (flags & 0x10 == 0) { 0 } else { regs.a[0] };
                             Action::Syscall(9, [addr, regs.a[1], regs.a[2], lflags, u64::MAX, regs.a[5]])
                         }
+                    } else if !self.fd_passthrough {
+                        // Translator-owned address space (easyos / pure --translate):
+                        // there is no host kernel to run the guest's mmap, so emit the
+                        // Linux mmap(9) for the backend to satisfy with its own frames.
+                        Action::Syscall(9, [regs.a[0], regs.a[1], regs.a[2], flags | MAP_ANONYMOUS, u64::MAX, regs.a[5]])
                     } else {
                         Action::Pass
                     }
@@ -1221,12 +1349,23 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     let gfd = regs.a[4];
                     match self.host_fd(gfd) {
                         Some(hfd) => {
-                            if foreign {
-                                // The guest has no fd for the file (translate mode owns it),
-                                // so a real file-backed mmap in the guest would fail
-                                // (-EBADF). Instead map anonymous PRIVATE in the guest, then
-                                // have the backend fill it from our fd at syscall-exit.
-                                let lf = 0x20u64 /*MAP_ANONYMOUS*/ | 0x2u64 /*MAP_PRIVATE*/ | (flags & 0x10); // keep FIXED
+                            // In translate mode (no fd-passthrough) the guest does NOT
+                            // have a kernel fd for the file — the supervisor owns the host
+                            // fd — so a real file-backed mmap in the guest would fail
+                            // (-EBADF). Map anonymous PRIVATE in the guest, then have the
+                            // backend fill it from our fd at syscall-exit. This applies to
+                            // Linux guests too when the translator owns the fd table (the
+                            // easyos backend has no host kernel at all).
+                            let needs_fill = foreign || !self.fd_passthrough;
+                            if needs_fill {
+                                let lf = if foreign {
+                                    // Guest's own flags need converting to Linux mmap flags.
+                                    0x20u64 /*MAP_ANONYMOUS*/ | 0x2u64 /*MAP_PRIVATE*/ | (flags & 0x10)
+                                } else {
+                                    // Linux guest: keep its flags (incl MAP_FIXED 0x10),
+                                    // add MAP_ANONYMOUS; the fd is dropped (we fill).
+                                    flags | 0x20u64
+                                };
                                 let a = [regs.a[0], regs.a[1], regs.a[2], lf, u64::MAX, 0u64];
                                 Action::SyscallFill(9, a, hfd, regs.a[5], regs.a[1])
                             } else {

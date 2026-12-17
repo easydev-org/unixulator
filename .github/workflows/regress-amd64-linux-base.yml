@@ -1,0 +1,95 @@
+name: regress-amd64-linux-base
+
+# x86_64 base-linux regression: run REAL distribution binaries under the ptrace
+# supervisor on a standard ubuntu-latest runner (no KVM, no QEMU, no VM).
+# Covers all 7 guest ABIs (linux/freebsd/netbsd/openbsd/dragonfly/illumos/solaris)
+# plus the real distro suites (Alpine, Debian trixie, FreeBSD static+dynamic,
+# NetBSD rescue, OpenBSD cat+ksh, DragonFly bash, illumos sort).
+#
+# MANUAL ONLY (project convention): no push/PR auto-trigger.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: regress-amd64-linux-base
+  cancel-in-progress: false
+
+jobs:
+  regress:
+    name: base-linux (x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout unixulator
+        uses: actions/checkout@v4
+
+      - name: Install toolchain + test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc libsqlite3-dev python3 busybox-static git perl coreutils \
+            curl wget xz-utils p7zip-full sleuthkit
+          rustup toolchain install stable --profile minimal
+          rustc --version; cargo --version
+
+      - name: Install zig (for FreeBSD static/dynamic + musl guests)
+        run: |
+          set -eu
+          ZIGDIR=/opt/zig
+          sudo mkdir -p "$ZIGDIR"
+          curl -fsSL "https://ziglang.org/download/index.json" -o /tmp/zig-index.json || true
+          cat > /tmp/pick_zig.py <<'PYEOF'
+          import json
+          try:
+              d = json.load(open('/tmp/zig-index.json'))
+          except Exception:
+              raise SystemExit(0)
+          for k in ('0.17.1', '0.15.2', '0.14.1', 'master'):
+              if k in d and 'x86_64-linux' in d[k]:
+                  print(d[k]['x86_64-linux']['tarball']); break
+          PYEOF
+          URL=$(python3 /tmp/pick_zig.py || true)
+          if [ -n "${URL:-}" ]; then
+            curl -fsSL "$URL" -o /tmp/zig.tar.xz
+            sudo tar -xJf /tmp/zig.tar.xz -C "$ZIGDIR" --strip-components=1
+            echo "ZIG=$ZIGDIR/zig" >> "$GITHUB_ENV"
+            "$ZIGDIR/zig" version
+          else
+            echo "::warning::zig download URL not resolved; zig-dependent tests will SKIP"
+          fi
+
+      - name: Build unixulator
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --release
+          ./target/release/unixulator --version
+
+      - name: Run base-linux core + ABI suites
+        run: |
+          set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          export BUSYBOX="$(command -v busybox || echo /bin/busybox)"
+          bash tests/multi-os.sh 2>&1 | tee multi-os.log
+          bash tests/static-libc.sh 2>&1 | tee static-libc.log
+          bash tests/distro-linux.sh 2>&1 | tee distro-linux.log
+
+      - name: Run real-distro suites
+        run: |
+          set -o pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          for t in distro-debian distro-freebsd-static distro-freebsd-dynamic \
+                   distro-openbsd distro-netbsd distro-dragonfly distro-illumos; do
+            echo "===== $t ====="
+            bash "tests/$t.sh" 2>&1 | tee "$t.log"
+            grep -qE "_PASS|PENDING" "$t.log" || { echo "::error::$t failed"; exit 1; }
+          done
+
+      - name: Upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regress-amd64-linux-base-logs
+          path: |
+            *.log
+          if-no-files-found: ignore

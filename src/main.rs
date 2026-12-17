@@ -93,7 +93,33 @@ fn main() {
     };
 
     let foreign = !guest_abi.name().eq_ignore_ascii_case("linux");
-    let mut trap = match PtraceTrap::spawn_guest_named(&prog, &args, foreign, guest_abi.name()) {
+    // A distro rootfs's own ld.so needs to find the rootfs's libs first (otherwise
+    // the host's /etc/ld.so.cache / default dirs point at the host glibc).
+    if let Some(ref rf) = rootfs {
+        if translate_mode {
+            let rf = rf.trim_end_matches('/');
+            let dirs = [
+                format!("{}/lib/x86_64-linux-gnu", rf),
+                format!("{}/usr/lib/x86_64-linux-gnu", rf),
+                format!("{}/lib64", rf),
+                format!("{}/usr/lib64", rf),
+                format!("{}/lib", rf),
+                format!("{}/usr/lib", rf),
+            ];
+            let lp = dirs.join(":");
+            std::env::set_var("LD_LIBRARY_PATH", lp);
+        }
+    }
+    // Translate-mode Linux guest from a --rootfs: the host kernel loads the ELF's
+    // PT_INTERP by absolute host path, so a distro binary would pick up the HOST's
+    // ld.so (wrong glibc version -> stack smashing). Point PT_INTERP at the rootfs's
+    // own ld.so via a short host-visible alias, in a copy of the binary.
+    let spawn_prog: String = if translate_mode && guest_abi.name().eq_ignore_ascii_case("linux") {
+        if let Some(ref rf) = rootfs {
+            translate::patched_rootfs_exe(&prog, rf).unwrap_or_else(|| prog.clone())
+        } else { prog.clone() }
+    } else { prog.clone() };
+    let mut trap = match PtraceTrap::spawn_guest_named(&spawn_prog, &args, foreign, guest_abi.name()) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("unixulator: spawn {prog}: {e}");

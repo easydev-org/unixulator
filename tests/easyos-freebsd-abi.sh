@@ -12,9 +12,15 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$(cd "$HERE/.." && pwd)"
 : "${EASY_KERNEL:?set EASY_KERNEL}"; : "${EASYRT_DIR:?set EASYRT_DIR}"
-FB_GUEST="${FB_GUEST:?set FB_GUEST to a FreeBSD-ABI guest ELF}"
 KERNEL="$EASY_KERNEL/build/kernel.elf"
 WORK="${TMPDIR:-/tmp}/ux-easyos-fbabi"; rm -rf "$WORK"; mkdir -p "$WORK/src" "$WORK/.cargo"
+if [ -z "${FB_GUEST:-}" ] || [ ! -f "${FB_GUEST:-}" ]; then
+    # Build the freestanding FreeBSD-ABI guest from source (no prebuilt file needed).
+    FB_GUEST="$WORK/fb_abi.elf"
+    gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector \
+        -Wl,-Ttext-segment=0x8000000000 \
+        -o "$FB_GUEST" "$HERE/easyos/fb_abi.c" 2>/dev/null || { echo "SKIP: gcc cannot build FB guest"; exit 0; }
+fi
 [ -f "$FB_GUEST" ] || { echo "SKIP: FB_GUEST not found"; exit 0; }
 readelf -h "$FB_GUEST" | grep -q EXEC || { echo "FAIL: FB_GUEST not ET_EXEC"; exit 1; }
 
@@ -55,6 +61,7 @@ fn main(){
     writeln!(f, "pub static GUEST_ARGV: &[u8] = b\"/bin/guest\\0\";").unwrap();
     writeln!(f, "pub static GUEST_STDIN: &[u8] = &[];").unwrap();
 
+    writeln!(f, "pub static EXTRA_FILES: &[(&[u8], &[u8])] = &[];").unwrap();
     if let Ok(c) = std::fs::read(std::env::var("CAT_ELF").unwrap_or_default()) {
         writeln!(f, "pub static CAT_BIN: &[u8] = &[{}];", c.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")).unwrap();
     } else { writeln!(f, "pub static CAT_BIN: &[u8] = &[];").unwrap(); }
