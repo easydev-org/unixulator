@@ -1176,3 +1176,32 @@ BSD/illumos syscall-translation work, and pre-dates this work.
 
 Net base-linux: FreeBSD(static+dynamic), OpenBSD, NetBSD, DragonFly, illumos all PASS;
 Linux/Alpine 9/10 (this fork+reroot case).
+
+## easyos: real guest mmap primitive (SYS_SUP_MMAP) — OpenBSD cat advances 0x12787→0x22865 (2026-12)
+
+Implemented real guest memory mapping for the easyos backend, since it has no host kernel
+to run a guest's mmap/brk:
+
+Kernel (local fork /tmp/kbuild2, docs/kernel-etdyn-poc.patch):
+  new SYS_SUP_MMAP = 135: (tid, guest_va, len, prot) -> allocates fresh frames (pmm),
+  zeroes them, and maps them at [va,va+len) in the target task's cr3 with
+  flags = arch::map::READ(PRESENT) | USER (|WRITE if prot&2); returns va.
+Backend (/tmp/ux-easyos-obsd): on Action::Syscall(9 mmap) call SYS_SUP_MMAP with a
+bump cursor at canonical 0x8100000000 for mmap(NULL); on brk return the requested break.
+
+Two concrete bugs found+fixed en route:
+  - arch::map::READ doubles as PTE_PRESENT on x86; omitting it mapped NON-PRESENT pages
+    -> user #GP/#PF. Must OR READ.
+  - the mmap scratch VA must be CANONICAL (< 0x0000800000000000). Using 0x900000000000
+    gave a non-canonical address -> user #GP. Now 0x8100000000 (between image and stack).
+
+Result: OpenBSD /bin/cat on easyos advanced from faulting at cat+0x12787 (r14=r12=0,
+unmapped heap) to running to cat+0x22865. It now faults on a NULL read after three
+unhandled syscalls: getthrid(299), set_tcb(329), mprotect(74). Next blockers:
+  - OpenBSD set_tcb sets the %fs TLS base; the easyos kernel has NO per-guest FS-base
+    support (only kernel GS), so cat's TLS bootstrap can't complete — needs a kernel
+    feature (per-task %fs) or an in-backend TLS shim.
+  - mprotect(RX) must make mapped pages executable (sup_mmap currently maps RW, not X);
+    needs a sup_mprotect or exec flag.
+Baselines musl (ALPINE-MUSL-LIBC-ON-EASYOS) and FreeBSD-ABI (ID=freebsd) still PASS with
+the new kernel.

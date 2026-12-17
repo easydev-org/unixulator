@@ -204,16 +204,14 @@
 +}
 
 # ----------------------------------------------------------------------------
-# asm/interrupts.S: syscall_entry (fastpath, used by OpenBSD `syscall` 0f05)
-# only saved caller-saved regs (rax,rdi,rsi,rdx,r8,r9,r10) + rip/rflags/rsp.
-# The unixulator supervisor reads the FULL register file via trapwords (22 u64
-# words: r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax,...). The
-# callee-saved r15/r14/r13/r12/rbp/rbx (TrapFrame offsets 0,8,16,24,64,104) were
-# left as stale kernel stack zeros, so the translator saw r12-r15=0. Fixed by
-# saving/restoring those six in syscall_entry:
-#   subq $176,%rsp
-#   movq %r15,0(%rsp); movq %r14,8(%rsp); movq %r13,16(%rsp)
-#   movq %r12,24(%rsp); movq %rbp,64(%rsp); movq %rbx,104(%rsp)
-#   ...existing saves...
-# and the matching restores before sysretq.
+# src/syscall.rs: new supervisor memory-map primitive (for the easyos backend,
+# which has no host kernel to service guest mmap/brk):
+#   pub const SYS_SUP_MMAP: u64 = 135;  // (tid, guest_va, len, prot) -> va | u64::MAX
+#   SYS_SUP_MMAP => { alloc fresh frames via pmm::alloc_frame(), zero them, map them
+#     at [va, va+len) in target task cr3 with flags = arch::map::READ(PRESENT)|USER
+#     (|WRITE if prot&2), return va. }
+# NOTE: arch::map::READ doubles as PTE_PRESENT on x86; it MUST be set or the page
+# is non-present (was a #GP/#PF when omitted). Also: the guest-side scratch VA for
+# mmap(NULL) must be CANONICAL (< 0x0000800000000000); 0x900000000000 is non-canonical
+# and faults with #GP. The easyos backend now uses 0x8100000000 (below stack top).
 # ----------------------------------------------------------------------------
