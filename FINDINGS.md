@@ -1597,3 +1597,31 @@ Remaining to make `ksh -c '/bin/cat file'` fully run on easyos: ksh resolves the
 still fails "cannot execute - Permission denied" before forking (its access/stat/execve
 resolution path); needs the exec image plumbed by-path from the FileSys (currently the backend
 only embeds one target) plus matching argv. base-linux stays 6/6 fully green (verified).
+
+## easyos: real nginx serves HTTP (2026-12) — socketpair, uid/gid, rt_sigsuspend
+
+nginx on easyos now serves a real HTTP/1.1 200 through the supervisor-hosted
+smoltcp/virtio-net stack (master forks a worker, worker accepts on the listening fd):
+
+- `socketpair(53)`: the nginx master creates an AF_UNIX socketpair for its worker
+  channel (`ngx_event_process_init`). The supervisor now implements it as paired
+  in-memory stream endpoints (`NetFd::Unix` + `Net::unix` queues), wired into
+  read/write/readv/writev/close and epoll readiness (EPOLLIN on pending bytes,
+  EPOLLHUP|EPOLLRDHUP when the peer closes). Previously it was ENOSYS, so nginx
+  logged `socketpair() failed (38: Function not implemented)` and the worker died.
+- uid/gid: `getuid/getgid/geteuid/getegid` -> 0, `setuid/setgid/setgroups/getgroups`
+  -> 0, `getppid` -> 1. The worker calls `setgid(65534)` before opening its config
+  and previously exited on -ENOSYS (this was the last blocker after socketpair).
+- `rt_sigsuspend(130)`: sleep 5ms and return -EINTR instead of a tight busy loop in
+  the nginx master (no signal delivery yet).
+- `time(201)` + `gettimeofday(96)` + `clock_gettime(228)`: epoch base 1704067200
+  (2024-01-01) + easyos clock millis. nginx's `ngx_time_update` early-returns when
+  `sec == 0` (its cached time starts at 0), leaving `ngx_cached_err_log_time.data`
+  NULL and crashing `ngx_log_error_core`'s memcpy (rsi=0) — a nonzero epoch fixes it.
+
+tests/easyos-nginx.sh now runs two phases: (1) `nginx -t` (config test + listen
+socket) and (2) a `daemon off;` serving image booted with
+`hostfwd=tcp:127.0.0.1:18081-:18080`, requiring `HTTP/1.1 200` and the
+`NGINX-ON-EASYOS-SERVING` body. Verified on pod qemu+KVM:
+`HTTP_RESPONSE: HTTP/1.1 200 OK | Server: nginx/1.26.3 | ...` and
+`EASYOS_NGINX_PASS`. easyos-debian-dash and easyos-backend still PASS.
