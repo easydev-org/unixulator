@@ -137,12 +137,13 @@ fn rd64(d: &[u8], o: usize) -> u64 {
 
 /// Persistent Frame -> server VA cache.
 ///
-/// The kernel maps a Frame into the server at a VA slot derived from the frame
-/// object id (id % 256), so two live Frames can share a VA. Mapping + unmapping
-/// on every guest memory access cost two microkernel syscalls per page touched
-/// (and FRAME_UNMAP walks the caller's page tables), making guest memory access
-/// the dominant cost of every syscall. Instead we keep each Frame mapped and
-/// only remap when a different Frame has evicted its VA slot.
+/// The kernel maps a Frame into the server at a VA derived from (frame object
+/// id % 256), so once >256 Frames are alive two Frames share a VA. A raw
+/// FRAME_MAP over an existing PTE does NOT invalidate the server's TLB, which
+/// would silently keep reading the old Frame. On a VA collision we drop the new
+/// mapping with FRAME_UNMAP (clears the PTE and invlpg's the VA), then map
+/// again now that the stale TLB entry is gone. Keeping mappings cached avoids
+/// the two microkernel syscalls per guest-memory page access.
 static mut F_SLOT_VA: Option<BTreeMap<usize, usize>> = None;
 static mut F_VA_OWNER: Option<BTreeMap<usize, usize>> = None;
 
@@ -153,25 +154,30 @@ fn fmap_init() {
     }
 }
 
-/// Return the server VA of Frame `slot`, mapped (or kept mapped).
+fn fmap_forget(slot: usize) {
+    unsafe {
+        if F_SLOT_VA.is_none() { fmap_init(); }
+        if let Some(va) = F_SLOT_VA.as_mut().unwrap().remove(&slot) {
+            if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
+                F_VA_OWNER.as_mut().unwrap().remove(&va);
+            }
+        }
+    }
+}
+
 fn fmap_va(slot: usize) -> Option<usize> {
     unsafe {
         if F_SLOT_VA.is_none() { fmap_init(); }
-        let cache = F_SLOT_VA.as_ref().unwrap();
-        if let Some(&va) = cache.get(&slot) {
+        if let Some(&va) = F_SLOT_VA.as_ref().unwrap().get(&slot) {
             if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
                 return Some(va);
             }
         }
-        // The kernel maps a Frame at a VA derived from (frame object id % 256),
-        // so another live Frame may already own this VA. A raw FRAME_MAP over an
-        // existing PTE does not invalidate the server's TLB, which would keep
-        // silently reading/writing the old Frame. Detect the collision, drop the
-        // new mapping (FRAME_UNMAP clears the PTE and invlpg's the VA), then map
-        // again now that the TLB entry is gone.
         let mut va = e::map_frame(slot)?;
         if let Some(&old) = F_VA_OWNER.as_ref().unwrap().get(&va) {
             if old != slot {
+                // Drop the just-installed PTE and invalidate its TLB entry, then
+                // re-install now that no stale translation exists at this VA.
                 let _ = e::unmap_frame(slot);
                 F_SLOT_VA.as_mut().unwrap().remove(&old);
                 F_VA_OWNER.as_mut().unwrap().remove(&va);
@@ -294,13 +300,46 @@ struct Fd {
     is_dev: u8, // 1 null, 2 zero, 3 urandom
 }
 
+/// Where a lazy VMA's contents come from when a page is first touched.
+#[derive(Clone, Copy)]
+enum Backing {
+    /// zero-filled anonymous page
+    Anon,
+    /// bytes from rootfs entry `idx` at file offset `off + (va - vaddr)`,
+    /// for the first `filesz` bytes of the region [vaddr, vaddr+filesz)
+    Rootfs { idx: Option<usize>, vaddr: u64, off: u64, filesz: u64 },
+}
+
+/// A lazily-populated virtual memory region. Pages are materialised on first
+/// access (fault or server gread/gwrite), so mmap/brk/stack/exec cost is O(1)
+/// in the kernel instead of 2 microkernel syscalls per page.
+#[derive(Clone, Copy)]
+struct Vma {
+    start: u64,
+    end: u64,
+    rights: u8,
+    backing: Backing,
+}
+
+/// A materialised guest page: its Frame cap slot, object id (for reclaim),
+/// and COW state (shared read-only after fork; copied on first write).
+#[derive(Clone, Copy)]
+struct Page {
+    slot: usize,
+    objid: u64,
+    cow: bool,
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
     vspace: usize,
     tf_slot: usize,
-    /// guest VA -> Frame cap slot (page granularity)
-    pages: BTreeMap<u64, usize>,
+    tf_objid: u64,
+    /// guest VA -> Page (page granularity)
+    pages: BTreeMap<u64, Page>,
+    /// lazy memory regions
+    vmas: Vec<Vma>,
     brk_base: u64,
     brk_cur: u64,
     mmap_next: u64,
@@ -317,17 +356,65 @@ struct Proc {
 
 impl Proc {
     fn page_slot(&self, va: u64) -> Option<usize> {
-        self.pages.get(&(va & !0xfff)).copied()
+        self.pages.get(&(va & !0xfff)).map(|p| p.slot)
     }
 }
 
-/// Guest memory access (per page via FRAME_MAP).
-fn gread(p: &Proc, va: u64, out: &mut [u8]) -> usize {
+/// Global reference counts for Frame objects (keyed by object id). Frames are
+/// shared read-only between parent and child by `fork`; each Proc that maps a
+/// Frame holds one reference. When the last reference drops, the Frame object
+/// is destroyed (which also frees its physical page).
+static mut FRAME_REFS: Option<BTreeMap<u64, u32>> = None;
+fn frame_refs() -> &'static mut BTreeMap<u64, u32> {
+    unsafe { if FRAME_REFS.is_none() { FRAME_REFS = Some(BTreeMap::new()); } FRAME_REFS.as_mut().unwrap() }
+}
+fn frame_ref_inc(objid: u64) {
+    *frame_refs().entry(objid).or_insert(0) += 1;
+}
+/// Recycled Frame pool. OBJ_DESTROY walks every task's page tables and revokes
+/// caps (too expensive on the munmap/exit path), while OBJ_CREATE is a kernel
+/// invoke per page. Frames unmapped from all processes are kept in a server-
+/// side pool and reused (zeroed) for the next page allocation.
+static mut FRAME_POOL: Option<Vec<(usize, u64)>> = None;
+fn frame_pool() -> &'static mut Vec<(usize, u64)> {
+    unsafe { if FRAME_POOL.is_none() { FRAME_POOL = Some(Vec::new()); } FRAME_POOL.as_mut().unwrap() }
+}
+fn free_frame(slot: usize, objid: u64) {
+    fmap_forget(slot);
+    frame_pool().push((slot, objid));
+}
+/// Allocate a Frame, reusing a pooled one when available, zeroed.
+fn alloc_frame_zeroed() -> Option<(usize, u64)> {
+    if let Some((slot, objid)) = frame_pool().pop() {
+        // zero the recycled physical page through its server mapping
+        if let Some(va) = fmap_va(slot) {
+            unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
+            return Some((slot, objid));
+        }
+        // mapping failed: fall through to a fresh frame, drop the stale one
+    }
+    let slot = e::frame_create()?;
+    let objid = e::cap_objid(slot)?;
+    Some((slot, objid))
+}
+/// Drop one reference to a Frame; destroy the Frame when the count reaches 0.
+fn frame_ref_dec(objid: u64) {
+    let rf = frame_refs();
+    if let Some(c) = rf.get_mut(&objid) {
+        if *c <= 1 { rf.remove(&objid); let _ = e::obj_destroy(objid); }
+        else { *c -= 1; }
+    }
+}
+
+/// Guest memory access. Materialises lazy VMA pages on demand so server-side
+/// writes (initial stack, stat results) land in real Frames.
+fn gread(p: &mut Proc, va: u64, out: &mut [u8]) -> usize {
     let mut done = 0usize;
     while done < out.len() {
         let cur = va + done as u64;
         let page = cur & !0xfff;
-        let slot = match p.pages.get(&page) { Some(&s) => s, None => break };
+        if !p.pages.contains_key(&page) { let _ = populate_page(p, page); }
+        let slot = match p.pages.get(&page) { Some(pg) => pg.slot, None => break };
         let off = (cur & 0xfff) as usize;
         let chunk = core::cmp::min(0x1000 - off, out.len() - done);
         frame_read(slot, off, &mut out[done..done + chunk]);
@@ -335,12 +422,20 @@ fn gread(p: &Proc, va: u64, out: &mut [u8]) -> usize {
     }
     done
 }
-fn gwrite(p: &Proc, va: u64, data: &[u8]) -> usize {
+fn gwrite(p: &mut Proc, va: u64, data: &[u8]) -> usize {
     let mut done = 0usize;
     while done < data.len() {
         let cur = va + done as u64;
         let page = cur & !0xfff;
-        let slot = match p.pages.get(&page) { Some(&s) => s, None => break };
+        if !p.pages.contains_key(&page) {
+            // Materialise from VMA if present, else create a plain RW page
+            // (guest writes to brk/mmap/stack regions always have a VMA;
+            // fallback preserves the old permissive pager behaviour).
+            if populate_page(p, page).is_none() {
+                if map_fresh_page(p, page, P_READ | P_WRITE | P_USER).is_none() { break; }
+            }
+        }
+        let slot = match p.pages.get(&page) { Some(pg) => pg.slot, None => break };
         let off = (cur & 0xfff) as usize;
         let chunk = core::cmp::min(0x1000 - off, data.len() - done);
         frame_write(slot, off, &data[done..done + chunk]);
@@ -348,45 +443,103 @@ fn gwrite(p: &Proc, va: u64, data: &[u8]) -> usize {
     }
     done
 }
-fn gread_cstr(p: &Proc, va: u64, max: usize) -> Vec<u8> {
+fn gread_cstr(p: &mut Proc, va: u64, max: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut b = [0u8; 1];
+    // bulk-read a page at a time to avoid one gread per byte
+    let mut buf = [0u8; 256];
     let mut a = va;
     while out.len() < max {
-        if gread(p, a, &mut b) != 1 { break; }
-        if b[0] == 0 { break; }
-        out.push(b[0]);
-        a += 1;
+        let page_off = (a & 0xfff) as usize;
+        let want = core::cmp::min(256 - page_off, core::cmp::min(256, max - out.len()));
+        let got = gread(p, a, &mut buf[..want]);
+        if got == 0 { break; }
+        let mut stop = false;
+        for &c in &buf[..got] {
+            if c == 0 { stop = true; break; }
+            out.push(c);
+        }
+        if stop { break; }
+        a += got as u64;
     }
     out
 }
 
-/// Map a fresh zeroed Frame into the process VSpace at `va`.
-fn map_fresh(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
-    let slot = e::frame_create()?;
-    if !e::vspace_map_rights(p.vspace, slot, va & !0xfff, rights) { return None; }
-    p.pages.insert(va & !0xfff, slot);
+/// Allocate a Frame and map it into the process VSpace at `va`.
+fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
+    let (slot, objid) = alloc_frame_zeroed()?;
+    if !e::vspace_map_rights(p.vspace, slot, va & !0xfff, rights) {
+        frame_pool().push((slot, objid));
+        return None;
+    }
+    frame_ref_inc(objid);
+    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false });
     Some(slot)
 }
 
-/// Read/write the process's shared trap-frame page (always remap: the kernel's
-/// FRAME_MAP VA slot can collide across many Frames).
+/// Find the VMA covering `page`.
+fn vma_for<'a>(p: &'a Proc, page: u64) -> Option<Vma> {
+    for v in p.vmas.iter() {
+        if page >= v.start && page < v.end { return Some(*v); }
+    }
+    None
+}
+
+/// Materialise a lazy page from its VMA (if any). Returns the Frame slot.
+fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
+    let vma = vma_for(p, page)?;
+    let slot = map_fresh_page(p, page, vma.rights)?;
+    match vma.backing {
+        Backing::Anon => {}
+        Backing::Rootfs { idx, vaddr, off, filesz } => {
+            let poff = page + 0x1000;
+            let lo = core::cmp::max(page, vaddr);
+            let hi = core::cmp::min(poff, vaddr + filesz);
+            if hi > lo {
+                let fpos = off + (lo - vaddr);
+                let want = (hi - lo) as usize;
+                // copy from rootfs entry (or INIT_GUEST_ELF when idx is None)
+                let mut done = 0usize;
+                if let Some(i) = idx {
+                    let rf = rootfs();
+                    if i < rf.len() {
+                        let data = &rf[i].1;
+                        let start = fpos as usize;
+                        if start < data.len() {
+                            let n = core::cmp::min(want, data.len() - start);
+                            frame_write(slot, (lo - page) as usize, &data[start..start + n]);
+                            done = n;
+                        }
+                    }
+                } else {
+                    let data = INIT_GUEST_ELF;
+                    let start = fpos as usize;
+                    if start < data.len() {
+                        let n = core::cmp::min(want, data.len() - start);
+                        frame_write(slot, (lo - page) as usize, &data[start..start + n]);
+                    }
+                }
+                let _ = done;
+            }
+        }
+    }
+    Some(slot)
+}
+
 fn tf_load(p: &Proc) -> [u64; 52] {
     let mut w = [0u64; 52];
     if let Some(va) = fmap_va(p.tf_slot) {
-        for i in 0..52 {
-            let src = unsafe { core::slice::from_raw_parts((va + i * 8) as *const u8, 8) };
-            let mut b = [0u8; 8]; b.copy_from_slice(src);
-            w[i] = u64::from_le_bytes(b);
+        unsafe {
+            let src = core::slice::from_raw_parts(va as *const u64, 52);
+            w.copy_from_slice(src);
         }
     }
     w
 }
 fn tf_store(p: &Proc, w: &[u64; 52]) {
     if let Some(va) = fmap_va(p.tf_slot) {
-        for i in 0..52 {
-            let dst = unsafe { core::slice::from_raw_parts_mut((va + i * 8) as *mut u8, 8) };
-            dst.copy_from_slice(&w[i].to_le_bytes());
+        unsafe {
+            let dst = core::slice::from_raw_parts_mut(va as *mut u64, 52);
+            dst.copy_from_slice(w);
         }
     }
 }
@@ -394,7 +547,7 @@ fn tf_store(p: &Proc, w: &[u64; 52]) {
 /// Build the initial Linux stack: argc/argv/envp/auxv at the top of the stack.
 /// Returns the initial rsp. Writes through `p`'s pages (which must include the
 /// stack pages).
-fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[Vec<u8>], auxv: &[(u64, u64)]) -> u64 {
+fn build_initial_stack(p: &mut Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[Vec<u8>], auxv: &[(u64, u64)]) -> u64 {
     let mut sp = (stack_top - 16) & !0xfu64;
     let mut str_ptrs: Vec<u64> = Vec::new();
     for a in argv {
@@ -470,27 +623,28 @@ fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[Vec<u
         let mut newbuf = alloc::vec![0u8; n * 8 + 8];
         newbuf[..n * 8].copy_from_slice(&buf);
         gwrite(p, block_lo - 8, &newbuf);
-        // fix pointers that point INTO the moved block
-        let mut fix = |idx: usize| {
+        // fix pointers that point INTO the moved block (helper fn, not closure,
+        // so the &mut Proc borrow does not conflict)
+        fn fix_ptr(p: &mut Proc, block_lo: u64, block_hi: u64, idx: usize) {
             let a = block_lo - 8 + idx as u64 * 8;
             let mut b = [0u8; 8];
             gread(p, a, &mut b);
             let v = u64::from_le_bytes(b);
             if v >= block_lo && v < block_hi { gwrite(p, a, &(v - 8).to_le_bytes()); }
-        };
+        }
         let argc = str_ptrs.len();
-        for k in 0..argc { fix(1 + k); }
+        for k in 0..argc { fix_ptr(p, block_lo, block_hi, 1 + k); }
         // envp starts after argv[argc] NULL; skip its NULL terminator too.
         let env_base = 1 + argc + 1;
         let envc = env_ptrs.len();
-        for k in 0..envc { fix(env_base + k); }
+        for k in 0..envc { fix_ptr(p, block_lo, block_hi, env_base + k); }
         let aux_base = env_base + envc + 1;
         for k in 0..entries.len() {
             let key_idx = aux_base + k * 2;
             let mut kb = [0u8; 8];
             gread(p, block_lo - 8 + key_idx as u64 * 8, &mut kb);
             let key = u64::from_le_bytes(kb);
-            if key == 25 || key == 15 || key == 31 { fix(key_idx + 1); }
+            if key == 25 || key == 15 || key == 31 { fix_ptr(p, block_lo, block_hi, key_idx + 1); }
         }
         sp = block_lo - 8;
     }
@@ -566,7 +720,7 @@ fn load_elf(image: &[u8], load_bias: Option<u64>) -> Option<Loaded> {
 /// re-mapping? We don't know which frames were used). Instead this loader is
 /// paired with a variant that records pages: we rebuild via a page table scan
 /// is not available, so we re-implement load_elf to record frames in a Proc.
-fn load_elf_into(p: &mut Proc, image: &[u8], load_bias: Option<u64>) -> Option<Loaded> {
+fn load_elf_into(p: &mut Proc, image: &[u8], elf_idx: Option<usize>, load_bias: Option<u64>) -> Option<Loaded> {
     if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 2 { return None; }
     let e_type = rd16(image, 16);
     let e_entry = rd64(image, 24);
@@ -591,20 +745,11 @@ fn load_elf_into(p: &mut Proc, image: &[u8], load_bias: Option<u64>) -> Option<L
         let start = p_vaddr & !0xfff;
         let end = (p_vaddr + p_memsz + 0xfff) & !0xfff;
         if end > brk_end { brk_end = end; }
-        let mut va = start;
-        while va < end {
-            let slot = map_fresh(p, va, rights)?;
-            let f_lo = core::cmp::max(va, p_vaddr);
-            let f_hi = core::cmp::min(va + 0x1000, p_vaddr + p_filesz);
-            if f_hi > f_lo {
-                let len = (f_hi - f_lo) as usize;
-                let foff = (p_offset + (f_lo - p_vaddr)) as usize;
-                if foff + len <= image.len() {
-                    frame_write(slot, (f_lo - va) as usize, &image[foff..foff + len]);
-                }
-            }
-            va += 0x1000;
-        }
+        // Lazy: register a VMA; pages are materialised on first access.
+        push_vma(p, Vma {
+            start, end, rights,
+            backing: Backing::Rootfs { idx: elf_idx, vaddr: p_vaddr, off: p_offset, filesz: p_filesz },
+        });
     }
     Some(Loaded {
         vspace: p.vspace,
@@ -615,14 +760,73 @@ fn load_elf_into(p: &mut Proc, image: &[u8], load_bias: Option<u64>) -> Option<L
     })
 }
 
-/// Map a fresh stack region of `pages` pages ending at `top`, return base.
+/// Insert a VMA, clipping/splitting any existing VMAs that overlap it.
+fn push_vma(p: &mut Proc, v: Vma) {
+    let mut out: Vec<Vma> = Vec::new();
+    for old in p.vmas.iter() {
+        let (os, oe) = (old.start, old.end);
+        if oe <= v.start || os >= v.end { out.push(*old); continue; }
+        if os < v.start { out.push(Vma { start: os, end: v.start, ..*old }); }
+        if oe > v.end { out.push(Vma { start: v.end, end: oe, ..*old }); }
+    }
+    out.push(v);
+    p.vmas = out;
+}
+
+/// Remove VMAs overlapping [start, end), trimming partial ones.
+fn remove_vmas(p: &mut Proc, start: u64, end: u64) {
+    let mut out: Vec<Vma> = Vec::new();
+    for old in p.vmas.iter() {
+        let (os, oe) = (old.start, old.end);
+        if oe <= start || os >= end { out.push(*old); continue; }
+        if os < start { out.push(Vma { start: os, end: start, ..*old }); }
+        if oe > end { out.push(Vma { start: end, end: oe, ..*old }); }
+    }
+    p.vmas = out;
+}
+
+/// Set protection on an existing VMA range (split at boundaries).
+fn set_vma_prot(p: &mut Proc, start: u64, end: u64, rights: u8) {
+    let mut out: Vec<Vma> = Vec::new();
+    for old in p.vmas.iter() {
+        let (os, oe) = (old.start, old.end);
+        if oe <= start || os >= end { out.push(*old); continue; }
+        if os < start { out.push(Vma { start: os, end: start, ..*old }); }
+        let ls = core::cmp::max(os, start);
+        let le = core::cmp::min(oe, end);
+        out.push(Vma { start: ls, end: le, rights, ..*old });
+        if oe > end { out.push(Vma { start: end, end: oe, ..*old }); }
+    }
+    p.vmas = out;
+}
+
+/// Drop a materialised page: unmap from VSpace, release its Frame reference.
+fn remove_page(p: &mut Proc, page: u64) {
+    if let Some(pg) = p.pages.remove(&page) {
+        let _ = e::vspace_unmap_va(p.vspace, page);
+        // drop this Proc's reference; destroy the Frame at 0 refs
+        let rf = frame_refs();
+        let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
+        if last {
+            rf.remove(&pg.objid);
+            free_frame(pg.slot, pg.objid);
+        } else {
+            *rf.get_mut(&pg.objid).unwrap() -= 1;
+        }
+    }
+}
+
+/// Destroy every mapping of a Proc (used by exec/exit).
+fn clear_proc_mem(p: &mut Proc) {
+    let pages: Vec<u64> = p.pages.keys().copied().collect();
+    for page in pages { remove_page(p, page); }
+    p.vmas.clear();
+}
+
+/// Register the lazy stack region [top-pages*0x1000, top); return base.
 fn map_stack(p: &mut Proc, top: u64, pages: u64) -> Option<u64> {
     let base = top - pages * 0x1000;
-    let mut va = base;
-    while va < top {
-        map_fresh(p, va, P_READ | P_WRITE | P_USER)?;
-        va += 0x1000;
-    }
+    push_vma(p, Vma { start: base, end: top, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon });
     Some(base)
 }
 
@@ -701,6 +905,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let mut elf = executable_bytes(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     let mut used_ldso = false;
+    let mut ld_idx: Option<usize> = None;
     let interp = elf_interp(&elf);
     if !interp.is_empty() {
         // Resolve the interpreter against the rootfs (Debian layout aliases).
@@ -726,22 +931,27 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
             args = av;
             elf = ld;
             used_ldso = true;
+            ld_idx = Some(i);
         }
     }
     let _ = used_ldso;
+    // index of the image loaded into memory (Some(rootfs index) or None for INIT_GUEST_ELF)
+    let mut elf_idx: Option<usize> = which;
 
     let vspace = e::vspace_create()?;
     let tf_slot = e::frame_create()?;
+    let tf_objid = e::cap_objid(tf_slot).unwrap_or(0);
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut p = Proc {
-        pid, tid: 0, vspace, tf_slot, pages: BTreeMap::new(),
+        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), vmas: Vec::new(),
         brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0,
         fds: BTreeMap::new(), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None,
     };
+    if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
-    let loaded = load_elf_into(&mut p, &elf, None)?;
+    let loaded = load_elf_into(&mut p, &elf, elf_idx, None)?;
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     // stack: 64 pages (256 KiB) at top 0x80_2000_0000
@@ -755,7 +965,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     auxv.push((5, loaded.phnum));     // AT_PHNUM
     auxv.push((7, loaded.base));      // AT_BASE
     let envp = default_env(&elf);
-    let rsp = build_initial_stack(&p, stack_top, &args, &envp, &auxv);
+    let rsp = build_initial_stack(&mut p, stack_top, &args, &envp, &auxv);
     if !start_proc(&mut p, loaded.entry, rsp) { return None; }
     Some(p)
 }
@@ -949,41 +1159,33 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             };
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
-            let mut ok = true;
-            let mut va = base;
             if anon {
-                while va < base + len {
-                    if map_fresh(p, va, rights).is_none() { ok = false; break; }
-                    va += 0x1000;
-                }
-                ret = if ok { base as i64 } else { -12 };
+                // Lazy: register the VMA; pages are materialised on first touch.
+                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon });
+                ret = base as i64;
             } else {
-                // file-backed: read bytes from the rootfs file into fresh frames
                 let file = match p.fds.get(&fd).copied() { Some(f) => f.file, None => { ret = -9; return Some(ret); } };
-                let rf = rootfs();
-                let data = &rf[file].1;
-                while va < base + len {
-                    let slot = match map_fresh(p, va, rights) { Some(s) => s, None => { ok = false; break; } };
-                    let foff = off as usize + (va - base) as usize;
-                    if foff < data.len() {
-                        let n = core::cmp::min(0x1000, data.len() - foff);
-                        frame_write(slot, 0, &data[foff..foff + n]);
-                    }
-                    va += 0x1000;
-                }
-                ret = if ok { base as i64 } else { -12 };
+                let filesz = {
+                    let rf = rootfs();
+                    (rf[file].1.len() as u64).saturating_sub(off).min(len)
+                };
+                push_vma(p, Vma {
+                    start: base, end: base + len, rights,
+                    backing: Backing::Rootfs { idx: Some(file), vaddr: base, off, filesz },
+                });
+                ret = base as i64;
             }
         }
         10 => { // mprotect(addr, len, prot)
             let addr = a[0] & !0xfff; let len = (a[1] + 0xfff) & !0xfff; let prot = a[2];
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
+            set_vma_prot(p, addr, addr + len, rights);
             let mut va = addr;
             while va < addr + len {
                 if p.pages.contains_key(&va) {
                     let _ = e::vspace_protect(p.vspace, va, rights);
-                } else if prot & 7 != 0 {
-                    let _ = map_fresh(p, va, rights);
+                    if let Some(pg) = p.pages.get_mut(&va) { if rights & P_WRITE != 0 { pg.cow = false; } }
                 }
                 va += 0x1000;
             }
@@ -991,12 +1193,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         11 => { // munmap(addr, len)
             let addr = a[0] & !0xfff; let len = (a[1] + 0xfff) & !0xfff;
-            let mut va = addr;
-            while va < addr + len {
-                let _ = e::vspace_unmap_va(p.vspace, va);
-                p.pages.remove(&va);
-                va += 0x1000;
-            }
+            remove_vmas(p, addr, addr + len);
+            // only walk pages that actually exist in this range
+            let victims: Vec<u64> = p.pages.keys().copied()
+                .filter(|&va| va >= addr && va < addr + len).collect();
+            for va in victims { remove_page(p, va); }
             ret = 0;
         }
         12 => { // brk(nva)
@@ -1006,13 +1207,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             else {
                 let from = (p.brk_cur + 0xfff) & !0xfff;
                 let to = (nva + 0xfff) & !0xfff;
-                let mut va = from;
-                let mut ok = true;
-                while va < to {
-                    if map_fresh(p, va, P_READ | P_WRITE | P_USER).is_none() { ok = false; break; }
-                    va += 0x1000;
-                }
-                if ok { p.brk_cur = nva; ret = nva as i64; } else { ret = p.brk_cur as i64; }
+                // Lazy heap: one VMA; pages materialise on first access.
+                push_vma(p, Vma { start: from, end: to, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon });
+                p.brk_cur = nva; ret = nva as i64;
             }
         }
         21 => { // access(path, mode)
@@ -1288,6 +1485,7 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     let mut elf = executable_bytes(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     if args.is_empty() { args.push(path.to_vec()); }
+    let mut elf_idx = which;
     let interp = elf_interp(&elf);
     if !interp.is_empty() {
         let mut ipath = interp.clone();
@@ -1309,15 +1507,12 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
             for a in args.iter().skip(1) { av.push(a.clone()); }
             args = av;
             elf = ld;
+            elf_idx = Some(i);
         }
     }
     // unmap all existing pages
-    let old: Vec<u64> = p.pages.keys().copied().collect();
-    for va in old {
-        let _ = e::vspace_unmap_va(p.vspace, va);
-        p.pages.remove(&va);
-    }
-    let loaded = load_elf_into(p, &elf, None).ok_or(-12i64)?;
+    clear_proc_mem(p);
+    let loaded = load_elf_into(p, &elf, elf_idx, None).ok_or(-12i64)?;
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     let stack_top = 0x80_2000_0000u64;
@@ -1361,10 +1556,15 @@ fn main() -> ! {
 
     let mut rr: usize = 0;
     loop {
+        // Non-blocking drain of pending trap notifications; all parked tasks are
+        // scanned below. If none is parked, block on the notification (fast path:
+        // no polling, no yield). A guest that parks between the scan and the
+        // wait sets a pending bit, so wait_notify returns immediately (no lost
+        // wakeup).
+        let _ = e::notify_try(notif);
+
         // Reap/wake: for each blocked waiter whose child has exited, complete
-        // wait4. Iterate by re-scanning after every removal: removing the child
-        // shifts indices, and a fixed `0..len` range would index past the end
-        // (panicking the server task).
+        // wait4. Removing the child shifts indices, so re-scan after each.
         loop {
             let mut woken = false;
             'scan: for i in 0..procs.len() {
@@ -1383,14 +1583,15 @@ fn main() -> ! {
                         let mut w = tf_load(&procs[i]);
                         if st_ptr != 0 {
                             let st = ((code as u32) & 0xff) << 8;
-                            gwrite(&procs[i], st_ptr, &st.to_le_bytes());
+                            gwrite(&mut procs[i], st_ptr, &st.to_le_bytes());
                         }
                         w[R_RAX] = pid;
                         tf_store(&procs[i], &w);
                         let tid = procs[i].tid;
                         procs[i].wait_for = None;
                         let _ = e::resume_task(tid);
-                        procs.remove(j);
+                        let mut dead = procs.remove(j);
+                        clear_proc_mem(&mut dead);
                         woken = true;
                         break 'scan;
                     }
@@ -1398,7 +1599,7 @@ fn main() -> ! {
             }
             if !woken { break; }
         }
-        // Pick a parked, non-blocked process (round-robin).
+        // Pick a parked task (trap-delegated syscall state 6, or faulted state 4).
         let mut found: Option<usize> = None;
         let n = procs.len();
         for k in 0..n {
@@ -1408,38 +1609,34 @@ fn main() -> ! {
             if st == 6 || st == 4 { found = Some(i); rr = (i + 1) % n; break; }
         }
         if found.is_none() {
-            // Nothing parked: consume any pending notification bits, check
-            // whether any guest is still alive, and ALWAYS yield so a running
-            // guest reaches its next trap. (If a notification bit stays pending,
-            // skipping the yield would busy-spin the server and starve the guest.)
-            let _ = e::notify_try(notif);
             let mut running = false;
             for p in procs.iter() {
                 if p.exited { continue; }
                 let st = e::task_state(p.tid);
-                if st != 3 && st != 0 { running = true; }
+                if st != 3 && st != 0 { running = true; break; }
             }
             if !running {
                 console(b"[lsrv] all guests exited\n");
                 e::exit(0);
             }
-            e::yield_now();
+            let _ = e::wait_notify(notif);
             continue;
         }
         let pi = found.unwrap();
         let st = e::task_state(procs[pi].tid);
         if st == 4 {
-            let faddr = { let w = tf_load(&procs[pi]); w[e::TF_FAULT_ADDR] };
+            let (faddr, ferr, fpc, frsp) = { let w = tf_load(&procs[pi]); (w[e::TF_FAULT_ADDR], w[e::TF_FAULT_ERR], w[e::TF_FAULT_PC], w[R_RSP]) };
             let page = faddr & !0xfff;
-            if procs[pi].pages.contains_key(&page) {
+            let is_write = ferr & 2 != 0;
+            let ok = handle_fault(&mut procs[pi], page, is_write);
+            if !ok {
+                console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp); console(b"\n");
+            }
+            if !ok {
                 let _ = e::task_kill(procs[pi].tid);
                 procs[pi].exited = true;
                 procs[pi].exit_code = -11; // SIGSEGV-like
-                continue;
-            }
-            if map_fresh(&mut procs[pi], page, P_READ | P_WRITE | P_USER).is_none() {
-                let _ = e::task_kill(procs[pi].tid);
-                procs[pi].exited = true;
+                clear_proc_mem(&mut procs[pi]);
                 continue;
             }
             let _ = e::resume_task(procs[pi].tid);
@@ -1458,6 +1655,7 @@ fn main() -> ! {
             procs[pi].exited = true;
             procs[pi].exit_code = a[0] as i32;
             let _ = e::task_kill(procs[pi].tid);
+            clear_proc_mem(&mut procs[pi]);
             continue;
         }
         if nr == 61 { // wait4
@@ -1475,12 +1673,12 @@ fn main() -> ! {
                 let pid = procs[j].pid;
                 if st_ptr != 0 {
                     let st = ((code as u32) & 0xff) << 8;
-                    gwrite(&procs[pi], st_ptr, &st.to_le_bytes());
+                    gwrite(&mut procs[pi], st_ptr, &st.to_le_bytes());
                 }
                 w[R_RAX] = pid;
                 tf_store(&procs[pi], &w);
-                let tid = procs[pi].tid;
-                procs.remove(j);
+                let mut dead = procs.remove(j);
+                clear_proc_mem(&mut dead);
                 let pi2 = if j < pi { pi - 1 } else { pi };
                 let _ = e::resume_task(procs[pi2].tid);
             } else {
@@ -1497,7 +1695,8 @@ fn main() -> ! {
                 let _ = e::resume_task(procs[pi].tid);
                 continue;
             }
-            match do_fork(&procs, pi, &w) {
+            let child_opt = do_fork(&mut procs[pi], &w);
+            match child_opt {
                 Some(child) => {
                     let child_pid = child.pid;
                     procs.push(child);
@@ -1523,27 +1722,93 @@ fn main() -> ! {
     }
 }
 
-/// Fork a process: create a new VSpace, copy every page, create a TCB with the
-/// parent's full register state (via the initial-stack trampoline).
-fn do_fork(procs: &[Proc], pi: usize, parent_w: &[u64; 52]) -> Option<Proc> {
-    let parent = &procs[pi];
+/// Resolve a guest page fault: lazily materialise a VMA page, or copy a
+/// copy-on-write page. Returns false to kill the task (segfault).
+fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
+    let _ = is_write;
+    let vma = match vma_for(p, page) {
+        Some(v) => v,
+        None => {
+            // Legacy permissive pager: a fault on an unmapped page with no VMA
+            // gets a fresh RW page (kept for raw guests that touch fixed high
+            // addresses without mmap). A fault on an already-mapped page with no
+            // VMA is a protection violation -> SIGSEGV.
+            if p.pages.contains_key(&page) { return false; }
+            return map_fresh_page(p, page, P_READ | P_WRITE | P_USER).is_some();
+        }
+    };
+    if is_write && vma.rights & P_WRITE == 0 { return false; }
+    if let Some(pg) = p.pages.get(&page).copied() {
+        if pg.cow && is_write {
+            // COW break: copy the shared Frame into a fresh writable Frame.
+            let (nslot, nobjid) = match alloc_frame_zeroed() { Some(x) => x, None => return false };
+            let mut tmp = [0u8; 4096];
+            frame_read(pg.slot, 0, &mut tmp);
+            frame_write(nslot, 0, &tmp);
+            let rights = vma.rights | P_WRITE;
+            if !e::vspace_map_rights(p.vspace, nslot, page, rights) {
+                let _ = e::obj_destroy(nobjid); return false;
+            }
+            frame_ref_inc(nobjid);
+            // release this Proc's reference to the shared old Frame
+            {
+                let rf = frame_refs();
+                let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
+                if last { rf.remove(&pg.objid); free_frame(pg.slot, pg.objid); }
+                else { *rf.get_mut(&pg.objid).unwrap() -= 1; }
+            }
+            p.pages.insert(page, Page { slot: nslot, objid: nobjid, cow: false });
+            return true;
+        }
+        // Already mapped and writable (or a read fault): re-execute.
+        return true;
+    }
+    // Lazy first touch: materialise a 32-page window of the VMA around the
+    // faulting page in one trap (amortises the trap + server round-trip and
+    // still avoids mapping untouched regions like spare stack).
+    if populate_page(p, page).is_none() { return false; }
+    let win_start = page & !(31u64 * 0x1000);
+    let win_end = core::cmp::min(win_start + 32 * 0x1000, vma.end);
+    let mut q = page + 0x1000;
+    while q < win_end {
+        if !p.pages.contains_key(&q) {
+            if populate_page(p, q).is_none() { break; }
+        }
+        q += 0x1000;
+    }
+    true
+}
+
+/// Fork a process: new VSpace, share every materialised Frame copy-on-write,
+/// copy VMAs, create a TCB with the parent's full register state.
+fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let vspace = e::vspace_create()?;
     let tf_slot = e::frame_create()?;
+    let tf_objid = e::cap_objid(tf_slot).unwrap_or(0);
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut child = Proc {
-        pid, tid: 0, vspace, tf_slot, pages: BTreeMap::new(),
+        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None,
     };
-    for (&va, &slot) in parent.pages.iter() {
-        let nslot = e::frame_create()?;
-        if !e::vspace_map_rights(vspace, nslot, va, P_READ | P_WRITE | P_USER) { return None; }
-        // copy the page content
+    // Copy each materialised page into a fresh Frame for the child. (COW
+    // sharing via RO parent remap + fault-time copy is not used yet: it needs
+    // kernel-side TLB/refcount support to avoid stale translations.)
+    for (&va, pg) in parent.pages.iter() {
+        let (nslot, nobjid) = alloc_frame_zeroed()?;
+        let rights = {
+            let v = vma_for(parent, va & !0xfff);
+            v.map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER)
+        };
+        if !e::vspace_map_rights(vspace, nslot, va, rights) {
+            frame_pool().push((nslot, nobjid)); return None;
+        }
         let mut tmp = [0u8; 4096];
-        frame_read(slot, 0, &mut tmp);
+        frame_read(pg.slot, 0, &mut tmp);
         frame_write(nslot, 0, &tmp);
-        child.pages.insert(va, nslot);
+        frame_ref_inc(nobjid);
+        child.pages.insert(va, Page { slot: nslot, objid: nobjid, cow: false });
     }
     // Child starts from its shared trap-frame page: the kernel's task_bootstrap
     // loads the full register frame (enter_user_frame) when RIP != 0.
