@@ -7,7 +7,7 @@ name = "linuxserver"
 path = "src/main.rs"
 
 [dependencies]
-easyrt = { path = "/root/easy-os-userland/build/deps/easy-os-easyrt" }
+easyrt = { path = "../../../easyrt" }
 
 [profile.release]
 opt-level = 2
