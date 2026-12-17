@@ -1041,3 +1041,21 @@ Next: dump the exact caller of 0x11e1e1 (the +1 branch) to find which libc stub 
 target that must be rounded/aligned, or which of our Rewrite/SetRet paths advances RIP by 1.
 Diagnostics: Regs.rip, UX_SSTEP one-shot single-stepper, UX_CHAIN/UX_STK/UX_MAPS crash dumps.
 5 distros still PASS (no regression).
+
+## illumos: residual crash precisely = execute at setegid+1 (libc 0x11e1e1) (2026-12)
+
+Further narrowed with a one-shot single-stepper + VMA-relative RIP logging: the crash is a
+transfer of control to **libc+0x11e1e1 == setegid(0x11e1e0)+1**. The immediately preceding
+instructions that single-step shows are the tiny illumos syscall stubs packed at
+libc 0x11e140..0x11e1f0 (profil 0x11e1a0, resolvepath 0x11e1c0, setegid 0x11e1e0), i.e. a
+computed branch/call lands one byte into a stub. last_nr at crash = 0x0a (unlink), so it is
+reached on the cleanup path after the temp-file sort. Repro also with unlink forced to a
+no-op Return(0), so the unlink op itself is not the cause.
+
+This is a lazy-binding / stub-address off-by-one inside illumos libc/ld.so (the stub table
+and any PLT that targets it). It is BELOW the syscall-translation seam: everything we
+translate (open/stat/read/write/mmap/brk/getsetcontext/lwp_private/malloc/stdio) now runs;
+sort reads input, mallocs, creates+writes its /var/tmp temp file, sorts, and unlinks. The
+last gap is how the linker computes/targets those syscall-stub addresses.
+Also filled GETCONTEXT's gregs with the real RIP/arg regs (correctness; not the crash).
+5 distros still PASS (no regression).

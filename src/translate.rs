@@ -779,7 +779,13 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                             b[56 + i*8 .. 56 + i*8 + 8].copy_from_slice(&v.to_le_bytes());
                         };
                         greg(20, sp, &mut uc);                 // REG_RSP
-                        greg(17, 0, &mut uc);                  // REG_RIP (unused at init)
+                        greg(17, regs.rip, &mut uc);           // REG_RIP (the instruction after syscall)
+                        greg(8, regs.a[0], &mut uc);           // REG_RDI
+                        greg(9, regs.a[1], &mut uc);           // REG_RSI
+                        greg(12, regs.a[2], &mut uc);          // REG_RDX
+                        greg(5, regs.a[3], &mut uc);           // REG_R10
+                        greg(7, regs.a[4], &mut uc);           // REG_R8
+                        greg(6, regs.a[5], &mut uc);           // REG_R9
                         if arg != 0 { trap.write_mem(arg, &uc); }
                         Action::Return(0)
                     }

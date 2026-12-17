@@ -34,6 +34,7 @@ struct Thread {
     /// One-shot single-step budget for tracing the exact crash RIP (UX_SSTEP).
     sstep_budget: i32,
     prev_sstep_rip: u64,
+    last_nr: u64,
 }
 
 static STORE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -523,7 +524,7 @@ impl PtraceTrap {
             );
         }
         let mut threads = HashMap::new();
-        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0 });
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0, last_nr: 0 });
         let mut ill_symtab_init: HashMap<Vec<u8>, u64> = HashMap::new();
         if let Some(m) = ill_interp_exports_init { for (k, v) in m { ill_symtab_init.entry(k).or_insert(v); } }
         Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: ill_symtab_init, ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: true, ill_interp_exports: None })
@@ -685,7 +686,7 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0 });
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None, sstep_budget: 0, prev_sstep_rip: 0, last_nr: 0 });
                     // If this clone came from an Action::ThreadCreate, point the new
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
@@ -838,7 +839,8 @@ impl Trap for PtraceTrap {
                                     }
                                 }
                             }
-                            eprintln!("[pt] sig={} rip={:#x} (in {}) prev={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, vm, prev, q.rsp, q.rax, unsafe { si.si_addr() });
+                            let lnr = self.threads.get(&tid).map(|t| t.last_nr).unwrap_or(0);
+                            eprintln!("[pt] sig={} rip={:#x} (in {}) last_nr={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, vm, lnr, q.rsp, q.rax, unsafe { si.si_addr() });
                             eprintln!("[pt] rbx={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rdi={:#x} rsi={:#x}", q.rbx, q.r12, q.r13, q.r14, q.r15, q.rdi, q.rsi);
                             if std::env::var_os("UX_MAPS").is_some() {
                                 if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
@@ -898,6 +900,7 @@ impl Trap for PtraceTrap {
                 let in_syscall = self.threads.entry(tid).or_default().in_syscall;
                 if in_syscall {
                     let mut regs = crate::arch::cur::extract(&r);
+                    self.threads.entry(tid).or_default().last_nr = regs.nr;
                     match on_entry(self, &mut regs) {
                         Action::Pass => {
                             self.threads.entry(tid).or_default().in_syscall = false;
@@ -1291,6 +1294,10 @@ impl Trap for PtraceTrap {
                                         if shn != 0 && shn != 0xfff1 { return base.wrapping_add(st_value); }
                                         // undefined: cross-object lookup
                                         let nm = sym_name(symidx);
+                                        if std::env::var_os("UX_RS").is_some() && (nm==b"setegid"||nm==b"resolvepath"||nm==b"profil") {
+                                            let def = if shn!=0 && shn!=0xfff1 { base.wrapping_add(st_value) } else { 0 };
+                                            eprintln!("[rs] {} st_value={:#x} shn={} -> def={:#x}", String::from_utf8_lossy(&nm), st_value, shn, def);
+                                        }
                                         if !nm.is_empty() { if let Some(&a) = this.ill_symtab.get(&nm) { return a; } }
                                         if std::env::var_os("UX_NULLSYM").is_some() {
                                             eprintln!("[nullsym] unresolved {}", String::from_utf8_lossy(&nm));
