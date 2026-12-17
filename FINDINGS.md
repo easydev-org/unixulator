@@ -1083,3 +1083,21 @@ correct; only the process exit code is wrong (139 instead of 0). This is libc's 
 finalization walking state we translated, one level below the syscall seam. Next: make the
 exit/fini path clean (likely an atexit handler or a FILE cleanup dereferencing a stub/GOT
 that is one byte off). 5 distros still PASS (no regression).
+
+## illumos: exit-path diagnosis (final barrier) (2026-12)
+
+sort produces correct output, then faults in the PROCESS-FINALIZATION path *before* it
+calls the exit(2) syscall (no Op::Exit is seen). The last user code is sort's own
+`cxwrite` (sort+0xe1b5) buffered-write loop, which calls `write@plt` (fd 1) successfully.
+After it returns, libc's `exit()`/`_fini`/`__cleanup` runs and control lands at
+libc+0x11e1e1 == setegid(0x11e1e0)+1 (a syscall-stub boundary), fault=0x24. At that point
+%fs (curthread, fs_base) is still valid, so TLS is not the issue — it is a computed
+branch/call inside libc's finalization that resolves one byte into a stub. Same +1
+signature as the earlier crash; it is now isolated to the exit/fini path only (the actual
+sort computation and output are correct).
+
+Practical status: real illumos /usr/bin/amd64/sort on base-linux sorts correctly
+(ascending) and writes correct output; process exit code is 139 due to this finalization
+crash. To finish illumos fully: make libc's exit/fini path not take the +1 stub branch
+(likely an atexit/.fini_array handler or FILE-cleanup pointer that must be KEEPed/aligned).
+5 distros still PASS (no regression).
