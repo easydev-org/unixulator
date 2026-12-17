@@ -66,8 +66,19 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 04:07:44.802031893 +0000
-@@ -75,7 +75,11 @@
++++ src/arch/x86_64/user.rs	2026-12-17 04:21:04.072560448 +0000
+@@ -39,6 +39,10 @@
+     .global enter_user_iretq
+ enter_user_iretq:
+     mov rdi, rcx
++    // ELF leaves %rdi undefined at entry. Go's _rt0_amd64_* reads argc via
++    // `mov (%rdi),%rdi`, i.e. it expects %rdi = the initial stack pointer.
++    // Set it from the user RSP (rdx) for every task; standard crt0 ignores it.
++    mov rdi, rdx
+     // CR3 is already loaded (with its PCID tag) by the scheduler / caller before
+     // this point. Writing it again here would flush the TLB and drop the PCID,
+     // re-introducing the per-switch page-walk cost. rdi (pml4) is kept only for
+@@ -75,7 +79,11 @@
      let pml4 = paging::new_kernel_space();
      let span = end - base;
      let frames = ((span + PAGE - 1) / PAGE) as usize;
@@ -80,7 +91,7 @@
      unsafe { core::ptr::write_bytes(phys as *mut u8, 0, frames * PAGE as usize) };
      for s in segs {
          let dst = (phys + (s.vaddr - base)) as *mut u8;
-@@ -99,25 +103,41 @@
+@@ -99,25 +107,41 @@
  }
  
  pub fn build(image: &[u8]) -> Option<(u64, u64)> {
@@ -129,7 +140,7 @@
      let stack_frames = USER_STACK_PAGES as usize;
      let stack_phys = pmm::alloc_contiguous(stack_frames)?;
      paging::map_range(
-@@ -128,5 +148,84 @@
+@@ -128,5 +152,84 @@
          PTE_PRESENT | PTE_WRITE | PTE_USER,
      );
  
@@ -214,3 +225,14 @@
 +    let _ = end;
 +    sp
 +}
+
+# ----------------------------------------------------------------------------
+# src/arch/x86_64/user.rs (enter_user_iretq asm): also set %rdi = user RSP at task
+# entry.  ELF leaves %rdi undefined, but Go's _rt0_amd64_{freebsd,netbsd} does
+#   lea 0x8(%rdi),%rsi ; mov (%rdi),%rdi     (rdi = &argv, then argc)
+# i.e. it requires %rdi = the initial stack pointer.  Without it the guest faults
+# reading 0x0.  Standard SysV crt0 ignores %rdi at entry, so this is safe for all.
+# Result: a real FreeBSD Go binary now spawns AND executes FreeBSD's Go runtime on
+# easyos (previously it #PF'd at addr 0 in _rt0).  It then spins in Go's
+# runtime.fastexprand / GC init (deep Go-on-easyos runtime semantics, not the loader).
+# ----------------------------------------------------------------------------

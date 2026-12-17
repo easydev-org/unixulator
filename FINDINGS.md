@@ -1319,3 +1319,27 @@ New this turn:
 
 easyos status: OpenBSD cat+ksh run+exit; NetBSD Go + FreeBSD Go load and run Go runtime (not
 finished). base-linux 6/6 unchanged. Linux/Alpine redirection pre-existing (see above).
+
+## easyos: FreeBSD Go runs its runtime (fix %rdi=initial-sp at entry) (2026-12)
+
+Root cause of the earlier FreeBSD/NETBSD Go "fault addr=0 at _rt0" was that the kernel's
+`enter_user_iretq` only set %rsp/%rip.  Go's `_rt0_amd64_{freebsd,netbsd}` entry does
+`lea 0x8(%rdi),%rsi; mov (%rdi),%rdi` — it needs **%rdi = the initial stack pointer** (to
+read argc/argv).  The base-linux backend already does this for foreign guests; the easyos
+kernel didn't.  Fix (kernel fork, docs/kernel-etdyn-poc.patch): in enter_user_iretq,
+`mov rdi, rdx` (rdx = user RSP) before iretq.  Safe for all guests (crt0 ignores %rdi).
+
+Result: a real **FreeBSD Go binary** now spawns, loads at USER_BASE, and executes FreeBSD's
+Go runtime (RIP samples land in runtime.asyncPreempt / runtime.fastexprand, i.e. real Go
+runtime code) — no more NULL fault.  It then spins in Go's runtime.fastexprand / GC init
+(SSE fastlog2 table loop) and does not finish; that is deep Go-runtime-on-easyos semantics
+(GC/scheduler/FP path), not the loader.  Same for the NetBSD Go binary (also now reaches
+runtime code, then spins in Go init).
+
+easyos backend additions: register as fault supervisor (set_supervisor) + a fault-in path
+(page fault in a lazily-reserved arena -> map a fresh page -> resume) is in place for when a
+Go binary touches its reserved arenas; the %rdi fix moves the guest past the earlier NULL
+fault so arenas are reached.
+
+Net easyos: OpenBSD cat+ksh run+exit; FreeBSD Go and NetBSD Go load and run their Go
+runtime (GC-init spin remains).  base-linux 6/6 unchanged.
