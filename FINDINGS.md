@@ -1297,3 +1297,25 @@ used ["/bin/cat","/etc/os-release"]. A proper easyos backend should pass argv pe
 
 So on easyos we now have THREE real distro binaries running: OpenBSD cat (ID=openbsd),
 OpenBSD ksh (KSH-EASYOS-OK, a real shell), and NetBSD Go hello (runs Go runtime).
+
+## easyos: real FreeBSD Go binary loads+runs its runtime; PC32 blocks FreeBSD/illumos static ELF (2026-12)
+
+New this turn:
+- Built a real FreeBSD Go binary at USER_BASE (`GOOS=freebsd go build -ldflags "-T 0x8000100000"`,
+  first LOAD 0x80000ff000 >= USER_BASE) and ran it on easyos: it SPAWNS and executes FreeBSD's
+  Go runtime (`rip=0x800017ab84`, then faults reading NULL in early runtime init). Previously
+  easyos only had the FreeBSD-ABI probe (ID=freebsd); now a real FreeBSD binary's code runs.
+- Confirmed the hard constraint that blocks statically-linked FreeBSD/illumos *libc* binaries
+  from easyos: they use R_X86_64_32/32S absolute relocations. Relinking a FreeBSD static libc
+  program at 0x8000000000 fails with "relocation truncated to fit: R_X86_64_32". So the only
+  FreeBSD/illumos binaries that can run at USER_BASE are self-relocating ET_DYN (PIE) — which
+  need ld.so (mmapobj/rtld), not yet implemented on easyos. That is the architectural reason
+  FreeBSD/illumos base tools are not yet runnable on easyos while OpenBSD (static-PIE, no PC32)
+  works.
+- Go binaries (NetBSD/FreeBSD) also need fault-in mmap (Go reserves big PROT_NONE arenas then
+  touches them). easyos has fault delegation (set_supervisor/FAULT_INFO/TASK_RESUME), but wiring
+  the supervisor to wait on the fault notification AND map pages is the next block; the current
+  backend only waits on the syscall notification.
+
+easyos status: OpenBSD cat+ksh run+exit; NetBSD Go + FreeBSD Go load and run Go runtime (not
+finished). base-linux 6/6 unchanged. Linux/Alpine redirection pre-existing (see above).
