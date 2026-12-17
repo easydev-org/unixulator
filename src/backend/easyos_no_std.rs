@@ -592,7 +592,7 @@ mod netstack {
             }
             0
         }
-        fn ready_events(&mut self, fd: u64, interest: u32) -> u32 {
+        pub fn ready_events(&mut self, fd: u64, interest: u32) -> u32 {
             let mut ev = 0u32;
             match self.fds.get(&fd).copied() {
                 Some(NetFd::Listen { handle, .. }) => {
@@ -1455,6 +1455,74 @@ impl EasyosTrap {
                         Err(e) => self.set_ret_bsd(e as u64),
                     }
                 }
+            }
+            7 | 271 => {
+                // poll / ppoll(fds*, nfds, timeout_ms, ...): report readiness for
+                // network fds (via the supervisor netstack), stdin, and regular
+                // file fds. Without this Rust's std startup sees ENOSYS and aborts.
+                let fds_ptr = a[0]; let nfds = (a[1] as usize).min(256);
+                let timeout = if nr == 271 {
+                    // ppoll timeout is a timespec*; 0 = infinite, NULL = infinite
+                    let tsp = a[2];
+                    if tsp == 0 { -1i64 } else {
+                        let mut b = [0u8; 16];
+                        let _ = e::sup_readmem(self.tid, tsp, &mut b);
+                        let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+                        let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+                        sec.saturating_mul(1000) + nsec / 1_000_000
+                    }
+                } else { a[2] as i64 };
+                let mut out = alloc::vec![0u8; nfds * 8];
+                let _ = e::sup_readmem(self.tid, fds_ptr, &mut out);
+                let mut ready = 0i64;
+                for i in 0..nfds {
+                    let o = i * 8;
+                    let fd = i32::from_le_bytes([out[o],out[o+1],out[o+2],out[o+3]]) as i64;
+                    if fd < 0 { continue; }
+                    let events = u16::from_le_bytes([out[o+4],out[o+5]]);
+                    let mut rev = 0u16;
+                    if let Some(ref mut n) = self.net {
+                        if n.is_net_fd(fd as u64) {
+                            n.poll();
+                            rev = (n.ready_events(fd as u64, events as u32) & 0xffff) as u16;
+                        }
+                    }
+                    if rev == 0 {
+                        if fd == 0 {
+                            // stdin: readable when the rootfs stdin buffer has bytes
+                            let has = if !self.fs.is_null() {
+                                let fsp = unsafe { &mut *self.fs };
+                                fsp.stdin_pos < fsp.stdin.len()
+                            } else { false };
+                            if has && (events & 0x001 != 0) { rev = 0x001; }
+                        } else if events & 0x001 != 0 || events & 0x004 != 0 {
+                            // regular file/console fds: always ready for read/write
+                            rev = (events & 0x005) | 0x010; // POLLIN/POLLOUT + POLLHUP? no
+                            rev = events & 0x005;
+                        }
+                    }
+                    out[o+6..o+8].copy_from_slice(&rev.to_le_bytes());
+                    if rev != 0 { ready += 1; }
+                }
+                if ready == 0 && timeout != 0 {
+                    // no events yet: wait a little, then re-check once
+                    e::sleep(2);
+                    let _ = e::sup_readmem(self.tid, fds_ptr, &mut out);
+                    for i in 0..nfds {
+                        let o = i * 8;
+                        let fd = i32::from_le_bytes([out[o],out[o+1],out[o+2],out[o+3]]) as i64;
+                        if fd < 0 { continue; }
+                        let events = u16::from_le_bytes([out[o+4],out[o+5]]);
+                        let mut rev = 0u16;
+                        if let Some(ref mut n) = self.net {
+                            if n.is_net_fd(fd as u64) { n.poll(); rev = (n.ready_events(fd as u64, events as u32) & 0xffff) as u16; }
+                        }
+                        out[o+6..o+8].copy_from_slice(&rev.to_le_bytes());
+                        if rev != 0 { ready += 1; }
+                    }
+                }
+                let _ = e::sup_writemem(self.tid, fds_ptr, &out);
+                self.set_ret_bsd(ready as u64);
             }
             16 => { self.set_ret_bsd(0); } // ioctl: benign success
             202 => {

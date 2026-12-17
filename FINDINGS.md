@@ -1646,3 +1646,48 @@ AT_PAGESIZES pointer validation) or TLS setup to finish FreeBSD dynamic /bin/sh 
 easyos.
 
 No regressions: easyos-freebsd-abi and easyos-multi-os (7/7) still PASS.
+
+## Route B: user-space Linux ABI kernel server on easyos (2026-12)
+
+Started the route-B Linux server: a pure user-space, MIT, no_std Linux ABI
+kernel server (`tests/easyos/linuxserver/src/main.rs`) running on the new
+kernel ABI v2 mechanisms (issue #8 implemented upstream as commit 44cf3f5:
+
+- shared trap-frame page: `TCB_SET_TRAP_FRAME` / `TCB_SET_HANDLER` /
+  `TCB_RESUME`; kernel writes the arch TrapFrame + event header into a Frame
+  page the handler maps;
+- `TCB_CREATE(vspace, entry, stack, arg)` + `TCB_SET_SPACE` + `TCB_SET_TLS`
+  (no in-kernel ELF loader policy needed for new guests);
+- `VSPACE_MAP(frame, va, rights)` / `VSPACE_UNMAP(va)` /
+  `VSPACE_PROTECT(va, rights)` / `VSPACE_UNMAP_FRAME(frame)`;
+- `OBJ_CREATE` type 6 = Frame, type 7 = VSpace; delegated faults go through the
+  same shared trap page (pager model).
+
+The server parses a static Linux ELF itself (no libc, raw `syscall` guest),
+builds a VSpace from Frame objects, maps PT_LOAD segments + stack, creates a
+TCB in that VSpace, binds the trap-frame page + handler notification, and
+serves Linux syscalls by editing the shared trap-frame page directly (no SUP_*
+debugger syscalls, no cross-address-space copies: guest frames are mapped into
+the server via FRAME_MAP and into the guest via VSPACE_MAP).
+
+Implemented syscalls in the prototype: write(1), mmap(9) with MAP_FIXED and
+anonymous allocation, brk(12), getpid(39), exit(60)/exit_group(231), plus a
+demand pager for fault events (allocates a frame, maps it at the fault VA,
+resumes). Verified end to end on pod qemu+KVM:
+
+```
+[lsrv] linux server up
+HELLO-FROM-LINUX-GUEST
+MMAP-OK
+[mk]   #PF addr=0x9100000000 (user) -> delegate/kill task
+PAGER-OK
+BYE-FROM-LINUX-GUEST
+[lsrv] guest exit
+EASYOS_LINUX_SERVER_PASS
+```
+
+Note: existing `src/backend/easyos_no_std.rs` still targets the old kernel
+(kernel PoC patch with SUP_MMAP/SUP_FORK/SETFS/SET_BOOT_ARGV); the new kernel
+ABI v2 removed those, so the old easyos backend needs migration to the new
+mechanisms (or a rebased patch). The new `tests/easyos-linux-server.sh` is the
+first server on the new ABI.

@@ -1,0 +1,13 @@
+[package]
+name = "linuxserver"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "linuxserver"
+path = "src/main.rs"
+
+[dependencies]
+easyrt = { path = "/root/easy-os-userland/build/deps/easy-os-easyrt" }
+
+[profile.release]
+opt-level = 2

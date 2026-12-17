@@ -1,0 +1,15 @@
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = [
+  "-C","panic=abort",
+  "-C","relocation-model=pic",
+  "-C","opt-level=2",
+  "-C","debuginfo=0",
+  "-C","link-arg=-nostdlib",
+  "-C","link-arg=-static",
+  "-C","link-arg=-no-pie",
+  "-C","link-arg=--image-base=0x8000000000",
+  "-C","link-arg=--build-id=none",
+]
