@@ -118,7 +118,10 @@ fn putn(v: u64) {
 /// (CLOCK_VA: magic, ticks, hz, seconds, millis). easyrt::clock_millis() reads
 /// only the sub-second `millis` field, which wraps every second; use ticks/hz.
 fn mono_ms() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    // On easyos the kernel maps its read-only clock page at 0x80_2000_0000.
+    // On base-linux there is no clock page; easyrt::clock_millis() already
+    // returns monotonic milliseconds via clock_gettime.
+    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
     unsafe {
         let base = 0x80_2000_0000u64;
         let hz = core::ptr::read_volatile((base + 16) as *const u64);
@@ -821,6 +824,15 @@ fn clear_proc_mem(p: &mut Proc) {
     let pages: Vec<u64> = p.pages.keys().copied().collect();
     for page in pages { remove_page(p, page); }
     p.vmas.clear();
+}
+
+/// Release a dead process's VSpace (page tables / mapping tables).
+fn destroy_proc_space(p: &mut Proc) {
+    clear_proc_mem(p);
+    if p.vspace != 0 {
+        if let Some(objid) = e::cap_objid(p.vspace) { let _ = e::obj_destroy(objid); }
+        p.vspace = 0;
+    }
 }
 
 /// Register the lazy stack region [top-pages*0x1000, top); return base.
@@ -1591,7 +1603,7 @@ fn main() -> ! {
                         procs[i].wait_for = None;
                         let _ = e::resume_task(tid);
                         let mut dead = procs.remove(j);
-                        clear_proc_mem(&mut dead);
+                        destroy_proc_space(&mut dead);
                         woken = true;
                         break 'scan;
                     }
@@ -1636,7 +1648,7 @@ fn main() -> ! {
                 let _ = e::task_kill(procs[pi].tid);
                 procs[pi].exited = true;
                 procs[pi].exit_code = -11; // SIGSEGV-like
-                clear_proc_mem(&mut procs[pi]);
+                destroy_proc_space(&mut procs[pi]);
                 continue;
             }
             let _ = e::resume_task(procs[pi].tid);
@@ -1655,7 +1667,7 @@ fn main() -> ! {
             procs[pi].exited = true;
             procs[pi].exit_code = a[0] as i32;
             let _ = e::task_kill(procs[pi].tid);
-            clear_proc_mem(&mut procs[pi]);
+            destroy_proc_space(&mut procs[pi]);
             continue;
         }
         if nr == 61 { // wait4
@@ -1678,7 +1690,7 @@ fn main() -> ! {
                 w[R_RAX] = pid;
                 tf_store(&procs[pi], &w);
                 let mut dead = procs.remove(j);
-                clear_proc_mem(&mut dead);
+                destroy_proc_space(&mut dead);
                 let pi2 = if j < pi { pi - 1 } else { pi };
                 let _ = e::resume_task(procs[pi2].tid);
             } else {

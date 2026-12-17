@@ -1809,3 +1809,43 @@ Optimizations in 0a20da3:
 Still syscall-bound (~2-3.5 us/syscall vs 0.12 us native); next gains need
 kernel mechanisms: batch VSpace map/unmap, cheap Frame reclaim / VSpace clone,
 kernel-side syscall fast path, higher-resolution clock page.
+
+## Section 4: base-linux + the SAME linuxserver, no ptrace (easyrt 85763b7)
+
+easyrt `src/linux.rs` now emulates the ABI v2 mechanism primitives on plain
+Linux:
+
+- Frames = offsets in a shared backing memfd (mapped once in the server; guest
+  processes map slices with MAP_SHARED|MAP_FIXED). `FRAME_MAP` returns a host
+  pointer, so gread/gwrite is a plain memory access.
+- VSpaces = server-side VA->frame mapping tables; `TCB_CREATE` records
+  entry/rsp; `TCB_TASK_START` forks a guest process that installs the mappings
+  and enters the image; `TCB_SET_TLS`/`GET_TLS`, `TCB_RESUME`, `TASK_STATE`,
+  `TASK_KILL`, `VSPACE_MAP/UNMAP/PROTECT`, `NOTIFY_TRY/WAIT_NOTIFY` (futex
+  event page) are implemented.
+- Guest syscalls are trapped **in-process** with Syscall User Dispatch
+  (`PR_SET_SYSCALL_USER_DISPATCH` + SIGSYS handler on an alt stack):
+  the handler writes the TrapFrame into the shared page, parks on a futex;
+  the server (a different Linux process) services it and wakes the handler.
+  Guest faults arrive as SIGSEGV with the same park/resume path. No ptrace.
+- linuxserver gained `#[cfg(target_os = "linux")]` conditionals only (clock
+  source); the same `main.rs` builds for `x86_64-unknown-none` (easyos) and
+  `x86_64-unknown-linux-gnu` (base-linux).
+
+4-way benchmark (same guest, same checksum, run-bench.sh, 1 iteration shown;
+easyos guest clock is 100 Hz so its phases quantise to 10 ms):
+
+| arm | syscall | write | file | forkexec | mmap | cpu | total |
+|---|---|---|---|---|---|---|---|
+| native | 12.2 ms | 7.5 ms | 3.8 ms | 6.5 ms | 1.8 ms | 358 ms | 390 ms |
+| QEMU/KVM Linux VM | 13.0 ms | 7.9 ms | 1.9 ms | 2.5 ms | 5.0 ms | 362 ms | 394 ms |
+| base-linux + linuxserver (SUD/SIGSYS) | 1.16 s | 572 ms | 51 ms | 22 ms | 245 ms | 360 ms | 2.41 s |
+| QEMU/KVM easyos + linuxserver | 390 ms | 200 ms | 10 ms | 20 ms | 140 ms | 370 ms | 1.13 s |
+
+The base-linux arm is slower than easyos because each guest syscall goes
+process->process (SIGSYS/futex wakeup of the server + wakeup of the guest)
+on one host CPU; easyos spends less per trap. Both share the same server code
+and both are dominated by the trap round-trip (pure CPU is identical to native).
+
+Verified on base-linux too: Debian trixie `/bin/dash -c 'echo ...; cat /etc/os-release'`
+runs through linuxserver (prints PRETTY_NAME/ID/VERSION_ID).

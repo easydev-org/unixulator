@@ -43,6 +43,38 @@ if [ -f "$LINUX_BZIMAGE" ]; then
     done
 fi
 
+# ---------- arm2: base-linux + the SAME linuxserver (easyrt linux.rs) ----------
+EASYRT_REPO="${EASYRT_REPO:-$ROOT/../easy-os-userland/build/deps/easy-os-easyrt}"
+if [ -d "$EASYRT_REPO" ]; then
+    echo "== arm2: base-linux + linuxserver (no ptrace, SUD/SIGSYS traps) =="
+    mkdir -p "$W/lin/src"
+    cp "$ROOT/tests/easyos/linuxserver/src/main.rs" "$W/lin/src/main.rs"
+    cp "$ROOT/tests/easyos/linuxserver/build.rs" "$W/lin/build.rs"
+    cat > "$W/lin/Cargo.toml" <<CEOF
+[package]
+name = "linuxserver"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+[[bin]]
+name = "linuxserver"
+path = "src/main.rs"
+[dependencies]
+easyrt = { path = "$EASYRT_REPO" }
+[profile.release]
+opt-level = 2
+panic = "abort"
+CEOF
+    printf '/bin/bench\0/bin/benchchild\0/bench.dat\0' > "$W/lin/argv.bin"
+    ( cd "$W/lin" && RUSTFLAGS="-C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie -C panic=abort -C opt-level=2" \
+        LSRV_PROG=/bin/bench LSRV_ARGV="$W/lin/argv.bin" LSRV_GUEST_ELF="$W/bench" \
+        LSRV_DIRS="/bin" LSRV_FILES="/bin/benchchild=$W/benchchild;/bench.dat=$W/bench.dat;" \
+        cargo build --release --target x86_64-unknown-linux-gnu --offline 2>&1 | grep -E '^error|Finished' | tail -2 )
+    for i in $(seq 1 "$REPEAT"); do
+        timeout 120 "$W/lin/target/x86_64-unknown-linux-gnu/release/linuxserver" 2>&1 | grep -a '^BENCH' | head -1
+    done
+fi
+
 if [ -f "$KERNEL" ] && [ -d "$EASYRT_DIR" ]; then
     echo "== arm4: QEMU/KVM easyos + linuxserver =="
     mkdir -p "$W/src" "$W/.cargo"
