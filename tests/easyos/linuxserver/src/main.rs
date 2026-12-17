@@ -1043,8 +1043,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let _ = e::set_tls(p.tid, a[1]);
                     ret = 0;
                 }
-                0x1003 => { // GET_FS
-                    if a[1] != 0 { gwrite(p, a[1], &p.fs_base.to_le_bytes()); }
+                0x1003 => { // GET_FS: read the live TLS base from the kernel
+                    let base = e::get_tls(p.tid).unwrap_or(p.fs_base);
+                    if a[1] != 0 { gwrite(p, a[1], &base.to_le_bytes()); }
                     ret = 0;
                 }
                 _ => { ret = -22; }
@@ -1324,6 +1325,7 @@ fn main() -> ! {
             if procs[pi].pages.contains_key(&page) {
                 let _ = e::task_kill(procs[pi].tid);
                 procs[pi].exited = true;
+                procs[pi].exit_code = -11; // SIGSEGV-like
                 continue;
             }
             if map_fresh(&mut procs[pi], page, P_READ | P_WRITE | P_USER).is_none() {
@@ -1434,32 +1436,23 @@ fn do_fork(procs: &[Proc], pi: usize, parent_w: &[u64; 52]) -> Option<Proc> {
         frame_write(nslot, 0, &tmp);
         child.pages.insert(va, nslot);
     }
-    // Child starts at a small trampoline that loads the saved registers from a
-    // dedicated page. We place the trampoline + regs page in the child VSpace at
-    // a fixed high address.
-    const TRAMP_VA: u64 = 0x7fff_fff0_0000u64;
-    const REGS_VA: u64 = 0x7fff_fff0_1000u64;
-    // trampoline machine code (from asm): loads regs from [rdi] and jumps to rip
-    const TRAMP: [u8; 79] = [72,139,167,136,0,0,0,255,119,120,72,139,135,128,0,0,0,80,157,72,139,71,112,72,139,95,104,72,139,79,96,72,139,87,88,72,139,119,80,72,139,111,64,76,139,71,56,76,139,79,48,76,139,87,40,76,139,95,32,76,139,103,24,76,139,111,16,76,139,119,8,76,139,63,72,139,127,72,195];
-    let tslot = map_fresh(&mut child, TRAMP_VA, P_READ | P_USER)?;
-    frame_write(tslot, 0, &TRAMP);
-    let rslot = map_fresh(&mut child, REGS_VA, P_READ | P_WRITE | P_USER)?;
-    // regs struct: [0]=r15 [8]=r14 [16]=r13 [24]=r12 [32]=r11 [40]=r10 [48]=r9 [56]=r8
-    // [64]=rbp [72]=rdi [80]=rsi [88]=rdx [96]=rcx [104]=rbx [112]=rax
-    // [120]=rip [128]=rflags [136]=rsp
-    let mut regs = [0u64; 18];
-    regs[0] = parent_w[R_R15]; regs[1] = parent_w[R_R14]; regs[2] = parent_w[R_R13];
-    regs[3] = parent_w[R_R12]; regs[4] = parent_w[R_R11]; regs[5] = parent_w[R_R10];
-    regs[6] = parent_w[R_R9]; regs[7] = parent_w[R_R8]; regs[8] = parent_w[R_RBP];
-    regs[9] = parent_w[R_RDI]; regs[10] = parent_w[R_RSI]; regs[11] = parent_w[R_RDX];
-    regs[12] = parent_w[R_RCX]; regs[13] = parent_w[R_RBX]; regs[14] = 0; // rax = 0 (child)
-    regs[15] = parent_w[R_RIP]; regs[16] = parent_w[R_RFLAGS]; regs[17] = parent_w[R_RSP];
-    let mut bytes = [0u8; 18 * 8];
-    for i in 0..18 { bytes[i*8..i*8+8].copy_from_slice(&regs[i].to_le_bytes()); }
-    frame_write(rslot, 0, &bytes);
+    // Child starts from its shared trap-frame page: the kernel's task_bootstrap
+    // loads the full register frame (enter_user_frame) when RIP != 0.
+    let mut w = [0u64; 52];
+    w[R_R15] = parent_w[R_R15]; w[R_R14] = parent_w[R_R14]; w[R_R13] = parent_w[R_R13];
+    w[R_R12] = parent_w[R_R12]; w[R_R11] = parent_w[R_R11]; w[R_R10] = parent_w[R_R10];
+    w[R_R9] = parent_w[R_R9]; w[R_R8] = parent_w[R_R8]; w[R_RBP] = parent_w[R_RBP];
+    w[R_RDI] = parent_w[R_RDI]; w[R_RSI] = parent_w[R_RSI]; w[R_RDX] = parent_w[R_RDX];
+    w[R_RCX] = parent_w[R_RCX]; w[R_RBX] = parent_w[R_RBX];
+    w[R_RAX] = 0; // child sees fork() == 0
+    w[R_RIP] = parent_w[R_RIP];
+    w[R_RFLAGS] = parent_w[R_RFLAGS];
+    w[R_RSP] = parent_w[R_RSP];
+    tf_store(&child, &w);
 
-    // create the child TCB with entry=TRAMP_VA, stack=0, arg=REGS_VA
-    let tid = e::create_task_in_vspace(child.vspace, TRAMP_VA, 0, REGS_VA)?;
+    // create the child TCB in the new VSpace; the bound trap frame supplies the
+    // full initial register set.
+    let tid = e::create_task_in_vspace(child.vspace, parent_w[R_RIP], parent_w[R_RSP], 0)?;
     child.tid = tid;
     if !e::set_trap_frame(tid, Some(child.tf_slot)) { return None; }
     if !e::set_handler(tid, unsafe { HANDLER_NOTIF }) { return None; }
