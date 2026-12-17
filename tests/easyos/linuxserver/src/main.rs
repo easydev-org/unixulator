@@ -114,6 +114,20 @@ fn putn(v: u64) {
     for i in 0..n { e::console_put(b[n - 1 - i]); }
 }
 
+/// Monotonic milliseconds since boot, from the kernel's read-only clock page
+/// (CLOCK_VA: magic, ticks, hz, seconds, millis). easyrt::clock_millis() reads
+/// only the sub-second `millis` field, which wraps every second; use ticks/hz.
+fn mono_ms() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let base = 0x80_2000_0000u64;
+        let hz = core::ptr::read_volatile((base + 16) as *const u64);
+        let ticks = core::ptr::read_volatile((base + 8) as *const u64);
+        if hz != 0 { return ticks * 1000 / hz; }
+    }
+    e::clock_millis()
+}
+
 // ---- little-endian helpers ----
 fn rd16(d: &[u8], o: usize) -> u64 { u16::from_le_bytes([d[o], d[o+1]]) as u64 }
 fn rd32(d: &[u8], o: usize) -> u64 { u32::from_le_bytes([d[o],d[o+1],d[o+2],d[o+3]]) as u64 }
@@ -121,28 +135,65 @@ fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes([d[o],d[o+1],d[o+2],d[o+3],d[o+4],d[o+5],d[o+6],d[o+7]])
 }
 
-/// Read/write a single 4 KiB frame through the server's own VA space.
-/// The kernel maps a Frame at a per-object VA slot, so we map right before
-/// use and unmap right after (avoids VA-slot collisions when many Frames exist).
-fn frame_rw(slot: usize, f: impl FnOnce(*mut u8)) {
-    if let Some(va) = e::map_frame(slot) {
-        f(va as *mut u8);
-        let _ = e::unmap_frame(slot);
+/// Persistent Frame -> server VA cache.
+///
+/// The kernel maps a Frame into the server at a VA slot derived from the frame
+/// object id (id % 256), so two live Frames can share a VA. Mapping + unmapping
+/// on every guest memory access cost two microkernel syscalls per page touched
+/// (and FRAME_UNMAP walks the caller's page tables), making guest memory access
+/// the dominant cost of every syscall. Instead we keep each Frame mapped and
+/// only remap when a different Frame has evicted its VA slot.
+static mut F_SLOT_VA: Option<BTreeMap<usize, usize>> = None;
+static mut F_VA_OWNER: Option<BTreeMap<usize, usize>> = None;
+
+fn fmap_init() {
+    unsafe {
+        if F_SLOT_VA.is_none() { F_SLOT_VA = Some(BTreeMap::new()); }
+        if F_VA_OWNER.is_none() { F_VA_OWNER = Some(BTreeMap::new()); }
+    }
+}
+
+/// Return the server VA of Frame `slot`, mapped (or kept mapped).
+fn fmap_va(slot: usize) -> Option<usize> {
+    unsafe {
+        if F_SLOT_VA.is_none() { fmap_init(); }
+        let cache = F_SLOT_VA.as_ref().unwrap();
+        if let Some(&va) = cache.get(&slot) {
+            if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
+                return Some(va);
+            }
+        }
+        // The kernel maps a Frame at a VA derived from (frame object id % 256),
+        // so another live Frame may already own this VA. A raw FRAME_MAP over an
+        // existing PTE does not invalidate the server's TLB, which would keep
+        // silently reading/writing the old Frame. Detect the collision, drop the
+        // new mapping (FRAME_UNMAP clears the PTE and invlpg's the VA), then map
+        // again now that the TLB entry is gone.
+        let mut va = e::map_frame(slot)?;
+        if let Some(&old) = F_VA_OWNER.as_ref().unwrap().get(&va) {
+            if old != slot {
+                let _ = e::unmap_frame(slot);
+                F_SLOT_VA.as_mut().unwrap().remove(&old);
+                F_VA_OWNER.as_mut().unwrap().remove(&va);
+                va = e::map_frame(slot)?;
+            }
+        }
+        F_SLOT_VA.as_mut().unwrap().insert(slot, va);
+        F_VA_OWNER.as_mut().unwrap().insert(va, slot);
+        Some(va)
     }
 }
 
 fn frame_read(slot: usize, off: usize, out: &mut [u8]) {
-    if let Some(va) = e::map_frame(slot) {
+    if let Some(va) = fmap_va(slot) {
         let src = unsafe { core::slice::from_raw_parts((va + off) as *const u8, out.len()) };
         out.copy_from_slice(src);
-        let _ = e::unmap_frame(slot);
     }
 }
 fn frame_write(slot: usize, off: usize, data: &[u8]) {
-    if let Some(va) = e::map_frame(slot) {
+    if let Some(va) = fmap_va(slot) {
         let dst = unsafe { core::slice::from_raw_parts_mut((va + off) as *mut u8, data.len()) };
         dst.copy_from_slice(data);
-        let _ = e::unmap_frame(slot);
     }
 }
 
@@ -322,24 +373,21 @@ fn map_fresh(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
 /// FRAME_MAP VA slot can collide across many Frames).
 fn tf_load(p: &Proc) -> [u64; 52] {
     let mut w = [0u64; 52];
-    if let Some(va) = e::map_frame(p.tf_slot) {
+    if let Some(va) = fmap_va(p.tf_slot) {
         for i in 0..52 {
-            let mut b = [0u8; 8];
             let src = unsafe { core::slice::from_raw_parts((va + i * 8) as *const u8, 8) };
-            b.copy_from_slice(src);
+            let mut b = [0u8; 8]; b.copy_from_slice(src);
             w[i] = u64::from_le_bytes(b);
         }
-        let _ = e::unmap_frame(p.tf_slot);
     }
     w
 }
 fn tf_store(p: &Proc, w: &[u64; 52]) {
-    if let Some(va) = e::map_frame(p.tf_slot) {
+    if let Some(va) = fmap_va(p.tf_slot) {
         for i in 0..52 {
             let dst = unsafe { core::slice::from_raw_parts_mut((va + i * 8) as *mut u8, 8) };
             dst.copy_from_slice(&w[i].to_le_bytes());
         }
-        let _ = e::unmap_frame(p.tf_slot);
     }
 }
 
@@ -1040,7 +1088,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         96 => { // gettimeofday
             let tv = a[0];
             if tv != 0 {
-                let ms = e::clock_millis();
+                let ms = mono_ms();
                 let sec = 1704067200u64 + ms / 1000;
                 let usec = (ms % 1000) * 1000;
                 let mut b = [0u8; 16];
@@ -1055,14 +1103,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = 0;
         }
         201 => { // time
-            let sec = 1704067200u64 + e::clock_millis() / 1000;
+            let sec = 1704067200u64 + mono_ms() / 1000;
             if a[0] != 0 { gwrite(p, a[0], &sec.to_le_bytes()); }
             ret = sec as i64;
         }
         228 => { // clock_gettime
             let ts = a[1];
             if ts != 0 {
-                let ms = e::clock_millis();
+                let ms = mono_ms();
                 let sec = 1704067200u64 + ms / 1000;
                 let nsec = (ms % 1000) * 1_000_000;
                 let mut b = [0u8; 16];
@@ -1313,34 +1361,42 @@ fn main() -> ! {
 
     let mut rr: usize = 0;
     loop {
-        // Reap/wake: for each blocked waiter whose child has exited, complete wait4.
-        for i in 0..procs.len() {
-            if procs[i].exited { continue; }
-            if let Some((want, st_ptr)) = procs[i].wait_for {
-                let mut target: Option<usize> = None;
-                for (j, cp) in procs.iter().enumerate() {
-                    if j == i { continue; }
-                    if cp.parent_pid != procs[i].pid { continue; }
-                    if want > 0 && cp.pid != want as u64 { continue; }
-                    if cp.exited { target = Some(j); break; }
-                }
-                if let Some(j) = target {
-                    let code = procs[j].exit_code;
-                    let pid = procs[j].pid;
-                    let mut w = tf_load(&procs[i]);
-                    if st_ptr != 0 {
-                        let st = ((code as u32) & 0xff) << 8;
-                        gwrite(&procs[i], st_ptr, &st.to_le_bytes());
+        // Reap/wake: for each blocked waiter whose child has exited, complete
+        // wait4. Iterate by re-scanning after every removal: removing the child
+        // shifts indices, and a fixed `0..len` range would index past the end
+        // (panicking the server task).
+        loop {
+            let mut woken = false;
+            'scan: for i in 0..procs.len() {
+                if procs[i].exited { continue; }
+                if let Some((want, st_ptr)) = procs[i].wait_for {
+                    let mut target: Option<usize> = None;
+                    for (j, cp) in procs.iter().enumerate() {
+                        if j == i { continue; }
+                        if cp.parent_pid != procs[i].pid { continue; }
+                        if want > 0 && cp.pid != want as u64 { continue; }
+                        if cp.exited { target = Some(j); break; }
                     }
-                    w[R_RAX] = pid;
-                    tf_store(&procs[i], &w);
-                    let tid = procs[i].tid;
-                    procs[i].wait_for = None;
-                    let _ = e::resume_task(tid);
-                    procs.remove(j);
-                    if j < i { /* index shifted; loop restarts next iteration */ }
+                    if let Some(j) = target {
+                        let code = procs[j].exit_code;
+                        let pid = procs[j].pid;
+                        let mut w = tf_load(&procs[i]);
+                        if st_ptr != 0 {
+                            let st = ((code as u32) & 0xff) << 8;
+                            gwrite(&procs[i], st_ptr, &st.to_le_bytes());
+                        }
+                        w[R_RAX] = pid;
+                        tf_store(&procs[i], &w);
+                        let tid = procs[i].tid;
+                        procs[i].wait_for = None;
+                        let _ = e::resume_task(tid);
+                        procs.remove(j);
+                        woken = true;
+                        break 'scan;
+                    }
                 }
             }
+            if !woken { break; }
         }
         // Pick a parked, non-blocked process (round-robin).
         let mut found: Option<usize> = None;
@@ -1352,23 +1408,22 @@ fn main() -> ! {
             if st == 6 || st == 4 { found = Some(i); rr = (i + 1) % n; break; }
         }
         if found.is_none() {
-            // Nothing parked: wait for a notification, but also poll waiters'
-            // children periodically (child may be running).
-            let nt = e::notify_try(notif);
-            if nt == 0 {
-                // poll: if any non-exited process is still runnable/running, sleep briefly
-                let mut running = false;
-                for p in procs.iter() {
-                    if p.exited { continue; }
-                    let st = e::task_state(p.tid);
-                    if st != 3 && st != 0 { running = true; }
-                }
-                if !running {
-                    console(b"[lsrv] all guests exited\n");
-                    e::exit(0);
-                }
-                e::sleep(1);
+            // Nothing parked: consume any pending notification bits, check
+            // whether any guest is still alive, and ALWAYS yield so a running
+            // guest reaches its next trap. (If a notification bit stays pending,
+            // skipping the yield would busy-spin the server and starve the guest.)
+            let _ = e::notify_try(notif);
+            let mut running = false;
+            for p in procs.iter() {
+                if p.exited { continue; }
+                let st = e::task_state(p.tid);
+                if st != 3 && st != 0 { running = true; }
             }
+            if !running {
+                console(b"[lsrv] all guests exited\n");
+                e::exit(0);
+            }
+            e::yield_now();
             continue;
         }
         let pi = found.unwrap();

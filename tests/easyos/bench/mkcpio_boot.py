@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""mkcpio_boot.py OUT.cpio SYS:TARGET [SYS:TARGET ...]
+
+Build a cpio 'newc' initramfs layout for the benchmark VM. QEMU's -kernel/-initrd
+path puts the initramfs at /dev/initrd; the boot shim (PID 1) extracts it into a
+tmpfs, then execs /bench with argv from /argv.
+"""
+import os, sys, struct
+
+def entry(name, data, ino, mode):
+    namez = name.encode() + b"\0"
+    hdr = b"070701" + b"".join(b"%08X" % f for f in
+        [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(namez), 0])
+    out = hdr + namez
+    out += b"\0" * ((4 - len(out) % 4) % 4)
+    out += data + b"\0" * ((4 - len(data) % 4) % 4)
+    return out
+
+def main():
+    out = sys.argv[1]
+    blob = b""
+    ino = 1
+    for spec in sys.argv[2:]:
+        host, name = spec.split(":", 1)
+        mode = 0o100755 if os.access(host, os.X_OK) else 0o100644
+        blob += entry(name.lstrip("/"), open(host, "rb").read(), ino, mode)
+        ino += 1
+    namez = b"TRAILER!!!\0"
+    blob += b"070701" + b"".join(b"%08X" % f for f in
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(namez), 0]) + namez
+    blob += b"\0" * ((4 - len(blob) % 4) % 4)
+    open(out, "wb").write(blob)
+    print("wrote", out, len(blob))
+
+main()
