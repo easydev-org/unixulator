@@ -52,6 +52,11 @@ pub enum Op {
     /// illumos schedctl(): returns a per-lwp page pointer, or (caddr_t)-1 on failure.
     /// We have no schedctl page, so return -1 (callers treat it as "not available").
     Schedctl,
+    /// illumos getsetcontext(flag, arg): GETCONTEXT(0)/SETCONTEXT(1)/GETUSTACK(2)/
+    /// SETUSTACK(3)/GETCONTEXT_EXTD(4). libc's main-thread init (libc_init) calls
+    /// GETCONTEXT to learn the stack bounds + signal mask before curthread exists;
+    /// failing it sends libc down an error path that calls ___errno with curthread==NULL.
+    Getsetcontext,
     /// illumos memcntl(addr,len,cmd,arg,...): best-effort success (no-op).
     Memcntl,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).

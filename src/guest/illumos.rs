@@ -24,6 +24,8 @@ mod n {
     pub const GETGID: u64 = 47; pub const GETDENTS: u64 = 81; pub const READLINK: u64 = 90;
     pub const GETRANDOM: u64 = 126; pub const GETCWD: u64 = 229; pub const RESOLVEPATH: u64 = 209; pub const MMAPOBJ: u64 = 127; pub const LWP_PRIVATE: u64 = 166;
     pub const SCHEDCTL: u64 = 206;
+    pub const GETSETCONTEXT: u64 = 100;
+    pub const GETRLIMIT: u64 = 129;
     pub const SIGPROCMASK: u64 = 95; pub const SIGACTION: u64 = 98; pub const UNAME: u64 = 135;
     pub const PWRITE: u64 = 174; pub const MPROTECT: u64 = 116;
     pub const BRK: u64 = 17; pub const LWP_COND_BROADCAST: u64 = 172;
@@ -74,6 +76,8 @@ impl GuestAbi for Illumos {
             x if x == n::BRK => Op::Brk,
             x if x == n::LWP_COND_BROADCAST => Op::LwpCondBroadcast,
             x if x == n::SCHEDCTL => Op::Schedctl,
+            x if x == n::GETSETCONTEXT => Op::Getsetcontext,
+            x if x == n::GETRLIMIT => Op::Getrlimit,
             x if x == n::LWP_COND_SIGNAL => Op::LwpCondBroadcast,
             x if x == n::LWP_MUTEX_UNLOCK => Op::LwpCondBroadcast,
             x if x == n::LWP_MUTEX_LOCK => Op::LwpCondBroadcast,

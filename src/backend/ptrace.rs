@@ -68,6 +68,9 @@ pub struct PtraceTrap {
     ill_main: Option<String>,
     ill_interp: Option<(String, u64)>,
     ill_interp_reg: bool,
+    /// ld.so exports registered eagerly at startup (dlopen/dlsym/_ld_libc/...), so the
+    /// main executable's and any early object's dl* references bind to ld.so, not 0.
+    ill_interp_exports: Option<HashMap<Vec<u8>, u64>>,
 }
 
 
@@ -370,6 +373,7 @@ impl PtraceTrap {
         let main_tid = child.id() as i32;
         let mut status = 0i32;
         let mut ill_interp_info: Option<(String, u64)> = None;
+        let mut ill_interp_exports_init: Option<HashMap<Vec<u8>, u64>> = None;
         // SAFETY: valid tid, valid status pointer. First stop is the exec trap, at the
         // ELF entry point before the first instruction.
         unsafe {
@@ -466,7 +470,16 @@ impl PtraceTrap {
                             let mut e = [0u8; 64];
                             if std::fs::File::open(&ip).and_then(|f| f.read_at(&mut e, 0)).unwrap_or(0) >= 64 {
                                 let ee = u64::from_le_bytes([e[24],e[25],e[26],e[27],e[28],e[29],e[30],e[31]]);
-                                ill_interp_info = Some((ip, r.rip.wrapping_sub(ee)));
+                                let ibase = r.rip.wrapping_sub(ee);
+                                ill_interp_info = Some((ip.clone(), ibase));
+                                // Register ld.so's exported symbols (dlopen/dlsym/_ld_libc/
+                                // dladdr1/…) up front so the main executable's and libc's
+                                // dl* references resolve to ld.so instead of 0 (calling a 0
+                                // entry faults at rip=0). This is the interp's own base, the
+                                // same one mmapobj-loaded libs would bind against.
+                                let mut m: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
+                                register_exports_at(&ip, ibase, &mut m);
+                                ill_interp_exports_init = Some(m);
                             }
                         }
                     }
@@ -508,7 +521,9 @@ impl PtraceTrap {
         }
         let mut threads = HashMap::new();
         threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None });
-        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new(), ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: false })
+        let mut ill_symtab_init: HashMap<Vec<u8>, u64> = HashMap::new();
+        if let Some(m) = ill_interp_exports_init { for (k, v) in m { ill_symtab_init.entry(k).or_insert(v); } }
+        Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: ill_symtab_init, ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: true, ill_interp_exports: None })
     }
 
     fn getregs(&self, tid: i32) -> libc::user_regs_struct {
@@ -523,6 +538,11 @@ impl PtraceTrap {
         use std::os::unix::fs::FileExt;
         use crate::trap::Trap;
         let path = match &self.ill_main { Some(p) => p.clone(), None => return };
+        // Seed the cross-object symbol map with ld.so's exports so the main's dl*
+        // (and any dl* libc later resolves to the primary map) bind to ld.so, not 0.
+        if let Some(m) = self.ill_interp_exports.take() {
+            for (k, v) in m { self.ill_symtab.entry(k).or_insert(v); }
+        }
         let f = match std::fs::File::open(&path) { Ok(f) => f, Err(_) => return };
         let mut eh = [0u8; 64];
         if f.read_at(&mut eh, 0).unwrap_or(0) < 64 || &eh[0..4] != b"\x7fELF" || eh[4] != 2 { return; }
@@ -797,6 +817,18 @@ impl Trap for PtraceTrap {
                             let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
                             if unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) } >= 0 {
                                 eprintln!("[pt] fault addr={:?}", unsafe { si.si_addr() });
+                            if std::env::var_os("UX_STK").is_some() {
+                                for k in 0..6u64 {
+                                    let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, (q.rsp + k*8) as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                                    eprintln!("[pt]   stack[{}]={:#x}", k, w);
+                                }
+                            }
+                            if std::env::var_os("UX_STK").is_some() {
+                                for k in 0..6u64 {
+                                    let w = unsafe { libc::ptrace(libc::PTRACE_PEEKDATA, tid, (q.rsp + k*8) as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
+                                    eprintln!("[pt]   stack[{}]={:#x}", k, w);
+                                }
+                            }
                             }
                             if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
                                 for line in maps.lines() {
@@ -1218,6 +1250,9 @@ impl Trap for PtraceTrap {
                                         // undefined: cross-object lookup
                                         let nm = sym_name(symidx);
                                         if !nm.is_empty() { if let Some(&a) = this.ill_symtab.get(&nm) { return a; } }
+                                        if std::env::var_os("UX_NULLSYM").is_some() {
+                                            eprintln!("[nullsym] unresolved {}", String::from_utf8_lossy(&nm));
+                                        }
                                         0
                                     };
                                     if rela_va != 0 && rela_sz != 0 {

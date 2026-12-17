@@ -712,6 +712,50 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::Memcntl => Action::Return(0),
             crate::guest::Op::LwpCondBroadcast => Action::Return(0),
             crate::guest::Op::Schedctl => Action::Return((-1i64) as u64),
+            crate::guest::Op::Getsetcontext => {
+                // getsetcontext(flag, arg). libc_init calls GETCONTEXT(&uc) to read the
+                // stack bounds (uc_stack) and signal mask before curthread is established.
+                // We synthesise a sane ucontext_t: uc_stack = the guest's stack, empty
+                // sigmask, and gregs = the current regs (with %fs base if known). SETCONTEXT
+                // is a no-op (we never restore a context ourselves).
+                let flag = regs.a[0];
+                let arg = regs.a[1];
+                match flag {
+                    0 | 4 => { // GETCONTEXT / GETCONTEXT_EXTD
+                        let sp = regs.sp;
+                        // ucontext_t (amd64 illumos):
+                        //   uc_flags   @0   u64
+                        //   uc_link    @8   ptr
+                        //   uc_sigmask @16  (4 x u32)
+                        //   uc_stack   @32  {ss_sp, ss_size, ss_flags}
+                        //   uc_mcontext@56  {gregs[28], fpregs}
+                        let mut uc = vec![0u8; 1024];
+                        uc[0..8].copy_from_slice(&(0x1u64 | 0x2u64).to_le_bytes()); // UC_SIGMASK|UC_STACK
+                        // uc_stack: the main thread's stack is the Linux-provided
+                        // [stack bottom, initial sp]. Report a window that stays inside it.
+                        let stk_top = sp;
+                        let stk_sz: u64 = 8 * 1024 * 1024;
+                        uc[32..40].copy_from_slice(&(stk_top - stk_sz).to_le_bytes()); // ss_sp
+                        uc[40..48].copy_from_slice(&stk_sz.to_le_bytes());              // ss_size
+                        uc[48..52].copy_from_slice(&0u32.to_le_bytes());                // ss_flags
+                        // gregs at offset 56: index i -> 56 + i*8. Populate the ones libc
+                        // may read back (rsp/rbp/rip).
+                        let greg = |i: usize, v: u64, b: &mut [u8]| {
+                            b[56 + i*8 .. 56 + i*8 + 8].copy_from_slice(&v.to_le_bytes());
+                        };
+                        greg(20, sp, &mut uc);                 // REG_RSP
+                        greg(17, 0, &mut uc);                  // REG_RIP (unused at init)
+                        if arg != 0 { trap.write_mem(arg, &uc); }
+                        Action::Return(0)
+                    }
+                    2 => { // GETUSTACK: write a NULL caddr_t (no altstack).
+                        if arg != 0 { trap.write_mem(arg, &0u64.to_le_bytes()); }
+                        Action::Return(0)
+                    }
+                    // SETCONTEXT(1) / SETUSTACK(3): success no-op.
+                    _ => Action::Return(0),
+                }
+            }
             crate::guest::Op::LwpPrivate => {
                 // lwp_private(cmd, which, base) — THREE args (illumos syslwp_private):
                 //   cmd   = a0: _LWP_SETPRIVATE(0) | _LWP_GETPRIVATE(1)
@@ -867,8 +911,14 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 // FreeBSD struct rlimit { rlim_t cur; rlim_t max; } matches Linux.
                 let which = regs.a[0] as i32;
                 let ptr = regs.a[1];
-                // RLIMIT_STACK(3 on freebsd) -> 64MiB; others -> big.
-                let v: u64 = if which == 3 { 64 * 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                // RLIMIT_STACK(3): illumos -> 8 MiB (must match the ucontext's uc_stack
+                // window advertised in getsetcontext, so libc's ul_stk = stktop - rlim
+                // lands in the real mapped stack, not unmapped memory below it). Others
+                // (FreeBSD etc.) -> 64 MiB as before.
+                let v: u64 = if which == 3 {
+                    if self.guest.name().eq_ignore_ascii_case("illumos") { 8 * 1024 * 1024 }
+                    else { 64 * 1024 * 1024 }
+                } else { 0x7fff_ffff_ffff_ffff };
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&v.to_ne_bytes());
                 b[8..16].copy_from_slice(&v.to_ne_bytes());

@@ -862,3 +862,37 @@ i.e. some libc-init code path calls errno inside the pre-curthread window. Every
 up to and including malloc/arena/sort's command-line processing now works; this is the
 final bounded wall (exact CI_THRINIT/_thr_setup ordering). All fixes above are
 independent and correct (verified: no regression in the 5 distros / FreeBSD-dynamic).
+
+## illumos: libc main-thread bootstrap now completes (TLS/ulwp established) (2026-12)
+
+After fixing lwp_private to 3-arg, libc's `_thr_setup` still had to be reached. Two more
+fixes took it there:
+
+8. **getsetcontext (nr 100 = GETCONTEXT).** libc's `libc_init` calls
+   `__getcontext(&uc)` to learn the main stack bounds + signal mask *before* curthread
+   exists. Returning ENOSYS sent libc down an error path that calls `___errno` with
+   curthread==NULL → fault at 0x110. Implemented GETCONTEXT/GETCONTEXT_EXTD/GETUSTACK:
+   synthesise a ucontext_t (uc_stack = 8 MiB window ending at sp; empty sigmask; gregs
+   rsp). SETCONTEXT/SETUSTACK are success no-ops.
+
+9. **getrlimit (nr 129).** illumos getrlimit wasn't mapped (→ ENOSYS → same error path).
+   Added Op::Getrlimit for illumos; RLIMIT_STACK returns 8 MiB to MATCH the uc_stack
+   window, so libc's `ul_stk = ul_stktop - rlim.rlim_cur` lands inside the real mapped
+   stack (a 64 MiB rlimit put ul_stk in unmapped memory).
+
+Result: `lwp_private(SETPRIVATE, FSBASE, self)` now fires with a REAL ulwp base
+(trace: `[lwpp] cmd=0 which=0 base=0x7e59dca02a40`), i.e. libc built the ulwp_t,
+established curthread/TLS, and installed %fs — `___errno` now works. sort then proceeds
+through Getrandom, a second getcontext, and into deep libc/ld.so lazy binding.
+
+10. **ld.so exports registered eagerly.** dlopen/dlsym/dladdr1/_ld_libc/etc. live in
+    ld.so.1 (the interp); before, they only got registered when an mmapobj'd lib was
+    processed, so the main executable's early dl* references resolved to 0. Now the
+    interp's exports are registered at startup (before any main relocs) and seed the
+    cross-object symbol map.
+
+Remaining wall: after TLS bootstrap, `sort` faults at rip=0 — a call through a function
+pointer that is still 0 (no longer an unresolved *symbol*; it's a pointer built at
+runtime, e.g. an ld.so lazy-resolution slot or a libc function-pointer table entry that
+expects a value we don't yet provide). Very deep, bounded to ld.so lazy binding / libc
+function-pointer init. All 5 distros + FreeBSD-dynamic still PASS (no regression).
