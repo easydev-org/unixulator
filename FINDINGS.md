@@ -1426,3 +1426,18 @@ protocol. That is the next block for Go-on-easyos.
 
 Baselines intact: OpenBSD ksh (KSH-EASYOS-OK, task 1 exit) and Alpine musl
 (ALPINE-MUSL-LIBC-ON-EASYOS) still pass on easyos with the new kernel.
+
+## easyos: Go driven further (3 m-threads, park/wake cycle) but needs real preemption (2026-12)
+
+With the blocking futex (WAIT parks the tid, WAKE releases waiters, deadlock-break when no
+other runnable thread), FreeBSD Go creates 3 guest threads and drives ~70k _umtx_op(0xf
+WAIT_PRIVATE)/wake cycles among them. It still does not reach main: all 3 m's sit in Go's
+semacquire and the lock owner's goroutine never runs, because progress now requires
+**instruction-level preemption of the parked guest threads** (timer interrupts delivering
+control back to each m so their Go code can run and release the semaphore), not just
+cooperative wake. Implementing that (timer -> resume a specific parked guest thread on each
+tick) is the remaining block for Go-on-easyos. Cooperative wake alone cannot make progress
+here.
+
+Baselines verified intact with the current kernel+backend: OpenBSD ksh (KSH-EASYOS-OK -> task
+1 exit) and Alpine musl (ALPINE-MUSL-LIBC-ON-EASYOS). base-linux remains fully green (6/6).
