@@ -936,3 +936,35 @@ gap, not sort-specific.
 Next step for full illumos: reproduce ld.so's `get_lcinterface`/`lm_lcs` setup so every CI
 tag the linker dispatches through is a valid function pointer (the RTLDINFO-provided
 CI_THRINIT etc. must be installed before ld.so calls through them).
+
+## easyos: real OpenBSD static-PIE binary now LOADS + RUNS (kernel ET_DYN PoC) (2026-12)
+
+First time a REAL BSD distribution binary (OpenBSD /bin/cat, ET_DYN static-PIE, no
+PT_INTERP) loads and executes on the easyos microkernel. The blocker was the kernel ELF
+loader: it accepted only ET_EXEC at >= USER_BASE and built no initial argv/auxv stack.
+
+Prototype kernel patch (local fork /tmp/kbuild2, saved as docs/kernel-etdyn-poc.patch,
+mirroring the #6 PoC style — NOT applied to the easy-os-kernel repo):
+  1. elf.rs: accept ET_DYN (e_type==3); allow PT_DYNAMIC for ET_DYN (self-relocating PIE);
+     add is_pie() + load_into_bias(bias).
+  2. user.rs: build_with(image, argv) places an ET_DYN image at USER_BASE (bias =
+     USER_BASE - layout_base), and builds a real argc/argv/envp/auxv initial stack
+     (AT_PAGESZ/AT_ENTRY/AT_PHDR/AT_PHENT/AT_PHNUM/AT_BASE), exposing the initial rsp via
+     user::LAST_SP. A minimal AT_BASE=base is included because OpenBSD's static-PIE crt0
+     uses AT_BASE as the relocation base (it reads auxv[7] == 0x38(%array)).
+  3. sched: user_rsp = LAST_SP (the built stack) instead of always USER_STACK_TOP.
+
+Evidence (qemu -machine microvm -kernel kbuild2/build/kernel.elf -initrd ezobsd):
+  [ez] guest spawned, running
+  [mk]   #PF addr=... rip=0x8000012787  (base 0x8000000000 + cat 0x12787)
+The guest now runs cat's OWN post-relocation code (0x12787 is deep in cat's main, not the
+loader): the static-PIE self-relocator completed and control reached real program code.
+The residual #PF is a null data pointer (r14+r12==0) during cat's init — i.e. an
+argv/TLS-init issue, not a load/reloc failure. Truncated trace shows exactly one trapped
+syscall (nr=0x31) before the fault; cat's crt0 first does syscall 0x6c and stores the
+result at %fs:0x20 (errno), so OpenBSD TLS/first-syscall setup on easyos still needs the
+guest ABI to (a) pass a non-empty argv and (b) correctly service OpenBSD's TLS/errno
+syscalls that write via %fs.
+
+Baselines unchanged with the new kernel: musl `ALPINE-MUSL-LIBC-ON-EASYOS` and
+FreeBSD-ABI `ID=freebsd` both still PASS.

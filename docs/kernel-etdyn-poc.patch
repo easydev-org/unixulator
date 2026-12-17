@@ -1,0 +1,204 @@
+--- /tmp/elf.rs.orig	2026-12-17 02:26:25.468732978 +0000
++++ src/elf.rs	2026-12-17 02:27:10.779219562 +0000
+@@ -10,6 +10,7 @@
+ //! design.
+ 
+ pub const ET_EXEC: u16 = 2;
++pub const ET_DYN: u16 = 3;
+ pub const EM_X86_64: u16 = 62;
+ pub const EM_AARCH64: u16 = 183;
+ pub const EM_RISCV: u16 = 243;
+@@ -76,9 +77,10 @@
+     if hdr.e_ident[4] != 2 {
+         return Err(ElfError::Not64);
+     }
+-    if hdr.e_type != ET_EXEC {
++    if hdr.e_type != ET_EXEC && hdr.e_type != ET_DYN {
+         return Err(ElfError::NotExec);
+     }
++    let is_dyn = hdr.e_type == ET_DYN;
+     #[cfg(target_arch = "aarch64")]
+     let want = EM_AARCH64;
+     #[cfg(target_arch = "riscv64")]
+@@ -109,7 +111,7 @@
+         };
+         match ph.p_type {
+             PT_INTERP => return Err(ElfError::NeedsInterp),
+-            PT_DYNAMIC => return Err(ElfError::HasDynamic),
++            PT_DYNAMIC => { if !is_dyn { return Err(ElfError::HasDynamic); } }
+             PT_LOAD => {
+                 if ph.p_memsz < ph.p_filesz {
+                     return Err(ElfError::BadSegment);
+@@ -208,3 +210,34 @@
+     }
+     Ok((entry, base, end, done.max(segments)))
+ }
++
++/// True if the image is ET_DYN (position-independent; base vaddr is ~0).
++pub fn is_pie(bytes: &[u8]) -> bool {
++    if bytes.len() < core::mem::size_of::<ElfHeader>() { return false; }
++    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
++    hdr.e_type == ET_DYN
++}
++
++/// Like load_into, but shifts every PT_LOAD by `bias` (used to place a PIE at
++/// USER_BASE). `phys_dst` holds (end - base) bytes where base is the layout base.
++pub fn load_into_bias(bytes: &[u8], phys_dst: u64, bias: u64) -> Result<(u64, u64, u64, usize), ElfError> {
++    let (base, end, entry, segments) = parse_span(bytes)?;
++    let hdr: ElfHeader = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const ElfHeader) };
++    let ph_size = core::mem::size_of::<ProgramHeader>();
++    let span = (end - base) as usize;
++    unsafe { core::ptr::write_bytes(phys_dst as *mut u8, 0, span) };
++    let mut done = 0;
++    for i in 0..hdr.e_phnum as usize {
++        let ph: ProgramHeader = unsafe {
++            core::ptr::read_unaligned((bytes.as_ptr() as usize + hdr.e_phoff as usize + i * ph_size) as *const ProgramHeader)
++        };
++        if ph.p_type != PT_LOAD { continue; }
++        let src_off = ph.p_offset as usize;
++        let n = ph.p_filesz as usize;
++        if src_off + n > bytes.len() { return Err(ElfError::BadSegment); }
++        let dst = (phys_dst as usize + (ph.p_vaddr - base) as usize) as *mut u8;
++        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr().add(src_off), dst, n) };
++        done += 1;
++    }
++    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
++}
+--- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
++++ src/arch/x86_64/user.rs	2026-12-17 02:32:20.104541367 +0000
+@@ -99,25 +99,43 @@
+ }
+ 
+ pub fn build(image: &[u8]) -> Option<(u64, u64)> {
+-    let (base, end, entry, _segs) = crate::elf::layout(image).ok()?;
+-    if base < USER_BASE {
++    build_with(image, &[])
++}
++
++/// Build a task address space from an ELF image. For ET_DYN (static-PIE, no
++/// PT_INTERP) the image is loaded at USER_BASE + bias; entries are relocated by
++/// the guest's own self-relocator. A minimal argc/argv/envp/auxv initial stack
++/// is built so PIE crt0 ('mov (%rsp),%rdi; argv=rsp+8') works.
++pub fn build_with(image: &[u8], argv: &[&[u8]]) -> Option<(u64, u64)> {
++    let pie = crate::elf::is_pie(image);
++    let (mut base, end, mut entry, _segs) = crate::elf::layout(image).ok()?;
++    // ET_DYN is linked at ~0; place it at USER_BASE and bias entry/segments.
++    let mut bias = 0u64;
++    if pie {
++        bias = USER_BASE.wrapping_sub(base);
++        base = USER_BASE;
++    } else if base < USER_BASE {
+         return None;
+     }
++    let end = end.wrapping_add(bias);
++    entry = entry.wrapping_add(bias);
+     let pml4 = paging::new_kernel_space();
+ 
+     let span = end - base;
+     let frames = ((span + PAGE - 1) / PAGE) as usize;
+     let phys = pmm::alloc_contiguous(frames)?;
+-    let _ = crate::elf::load_into(image, phys).ok()?;
++    // load_into lays segments at (p_vaddr - layout_base); add the bias so a PIE
++    // lands at USER_BASE. For non-PIE bias==0 (unchanged behaviour).
++    if pie {
++        crate::elf::load_into_bias(image, phys, bias).ok()?;
++    } else {
++        crate::elf::load_into(image, phys).ok()?;
++    }
+     paging::map_range(pml4, base, phys, span, PTE_PRESENT | PTE_WRITE | PTE_USER);
+ 
+     // Every task's address space gets the shared read-only clock page.
+     crate::clock::map_into(pml4);
+ 
+-    // Device MMIO is NOT mapped into task address spaces by the kernel: a ring-3
+-    // driver obtains a Device capability and maps its own window via SYS_DEVICE_MAP
+-    // (see src/platform.rs + SYS_PLATFORM_DEVICE).
+-
+     let stack_frames = USER_STACK_PAGES as usize;
+     let stack_phys = pmm::alloc_contiguous(stack_frames)?;
+     paging::map_range(
+@@ -128,5 +146,84 @@
+         PTE_PRESENT | PTE_WRITE | PTE_USER,
+     );
+ 
++    // Build the initial stack (argc/argv/envp/auxv) at the top of the stack.
++    // Map identity: physical == virtual only if paging keeps it so; we write via
++    // the phys range which is mapped at [stack_top - pages*PAGE, stack_top).
++    let sp = build_initial_stack(stack_phys, base, end, entry, argv, image);
++    LAST_SP.store(sp, core::sync::atomic::Ordering::Relaxed);
++
+     Some((pml4, entry))
+ }
++
++/// Last initial stack pointer produced by build_with (argc slot).
++pub static LAST_SP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
++/// Lay out argc/argv/envp/auxv at the top of the newly allocated stack page(s).
++/// We write through the physical frames (identity-mapped during build).
++fn build_initial_stack(stack_phys: u64, base: u64, end: u64, entry: u64, argv: &[&[u8]], image: &[u8]) -> u64 {
++    let stack_top = USER_STACK_TOP;
++    let stack_lo = USER_STACK_TOP - USER_STACK_PAGES * PAGE;
++    let top = (stack_top - 16) & !0xfu64; // 16-byte aligned
++    let mut sp = top;
++    // Reserve room for strings above the pointer array.
++    let argc = argv.len() as u64;
++    // Helper: physical address for a stack vaddr.
++    let paddr = |va: u64| stack_phys + (va - stack_lo);
++    // We build from the top down. Strings first.
++    let mut str_ptrs: [u64; 32] = [0; 32];
++    for (i, a) in argv.iter().enumerate() {
++        if i >= 32 { break; }
++        sp -= (a.len() as u64 + 1);
++        sp &= !0x7u64;
++        let dst = paddr(sp) as *mut u8;
++        unsafe {
++            core::ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
++            *dst.add(a.len()) = 0;
++        }
++        str_ptrs[i] = sp;
++    }
++    // auxv: minimal AT_* set. AT_NULL terminates.
++    // AT_PAGESZ(6), AT_PHDR(3), AT_PHENT(4), AT_PHNUM(5), AT_ENTRY(9), AT_BASE(7)
++    // Not all are known here; provide PAGESZ + ENTRY + NULL (enough for crt0 stack
++    // parse; PIE self-reloc uses PT_DYNAMIC in the image, not auxv).
++    // pointer array (descending push): we place [argc][argv..][NULL][NULL envp][auxv..][NULL]
++    // Build value list top-down then the count array.
++    // auxv pairs.
++    // Read e_phoff/e_phentsize/e_phnum so AT_PHDR/AT_PHENT/AT_PHNUM are correct;
++    // OpenBSD static-PIE crt walks the program headers for PT_DYNAMIC relocs.
++    let mut phoff = 0u64; let mut phent = 56u64; let mut phnum = 0u64;
++    if image.len() >= 64 {
++        let rd16 = |o: usize| u16::from_le_bytes([image[o], image[o+1]]) as u64;
++        let rd64 = |o: usize| u64::from_le_bytes([image[o],image[o+1],image[o+2],image[o+3],image[o+4],image[o+5],image[o+6],image[o+7]]);
++        phoff = rd64(32); phent = rd16(54); phnum = rd16(56);
++    }
++    let mut aux: [u64; 24] = [0; 24];
++    let mut na = 0;
++    aux[na]=6; aux[na+1]=PAGE; na+=2;                    // AT_PAGESZ
++    aux[na]=9; aux[na+1]=entry; na+=2;                    // AT_ENTRY
++    aux[na]=3; aux[na+1]=base.wrapping_add(phoff); na+=2; // AT_PHDR
++    aux[na]=4; aux[na+1]=phent; na+=2;                    // AT_PHENT
++    aux[na]=5; aux[na+1]=phnum; na+=2;                    // AT_PHNUM
++    aux[na]=7; aux[na+1]=base; na+=2;                     // AT_BASE (load base; OpenBSD
++                                                          // static-PIE crt uses this as the
++                                                          // relocation base)
++    aux[na]=0; aux[na+1]=0; na+=2;                        // AT_NULL
++    // Push auxv (from last to first).
++    let mut i = na;
++    while i >= 2 {
++        i -= 2;
++        sp -= 8; let d = paddr(sp) as *mut u64; unsafe { *d = aux[i+1]; }
++        sp -= 8; let d = paddr(sp) as *mut u64; unsafe { *d = aux[i]; }
++    }
++    // envp NULL terminator.
++    sp -= 8; unsafe { *(paddr(sp) as *mut u64) = 0; }
++    // argv NULL terminator.
++    sp -= 8; unsafe { *(paddr(sp) as *mut u64) = 0; }
++    // argv pointers (reverse).
++    let mut j = argc as usize;
++    while j > 0 { j -= 1; sp -= 8; unsafe { *(paddr(sp) as *mut u64) = str_ptrs[j]; } }
++    // argc.
++    sp -= 8; unsafe { *(paddr(sp) as *mut u64) = argc; }
++    let _ = end;
++    sp
++}
