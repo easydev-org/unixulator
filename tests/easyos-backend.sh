@@ -45,6 +45,7 @@ path = "src/main.rs"
 [dependencies]
 easyrt = { path = "$EASYRT_DIR" }
 unixulator = { path = "$ROOT", default-features = false }
+smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp.git", tag = "v0.11.0", default-features = false, features = ["medium-ethernet","proto-ipv4","socket-tcp","socket-udp","socket-icmp"] }
 [profile.release]
 opt-level = 2
 EOF

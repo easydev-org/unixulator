@@ -23,6 +23,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use unixulator::translate::{Console, FileSys, Linuxulator};
 use unixulator::trap::{Action, Regs, Trap};
+extern crate smoltcp;
 
 // --- global allocator (bump over a static heap; the translator uses Vec/BTreeMap) ---
 struct Bump;
@@ -67,6 +68,535 @@ unsafe fn raw6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
         options(nostack),
     );
     r
+}
+
+
+// ============================================================================
+// Network stack (feature `net`): a supervisor-hosted TCP/IP stack for easyos.
+//
+// easyos has no kernel network code. A guest's socket()/bind()/listen()/accept()/
+// read()/write()/epoll() calls are translated here onto a smoltcp TCP/IP stack
+// driven by the virtio-net device (MMIO window + DMA shared pages obtained from
+// the kernel with easyrt's platform_device/device_map/create_shared_page). This is
+// the same model as easyos's netstack_rs service, embedded in the supervisor so a
+// Linux guest sees ordinary sockets. Guest network fds start at FD_BASE (500).
+// ============================================================================
+mod netstack {
+    use alloc::collections::BTreeMap;
+    use alloc::vec::Vec;
+    use easyrt as e;
+    use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet, SocketStorage};
+    use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+    use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpBuffer, State as TcpState};
+    use smoltcp::time::Instant;
+    use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint};
+    use core::sync::atomic::{fence, Ordering};
+
+    const R_MAGIC: usize = 0x000;
+    const R_VERSION: usize = 0x004;
+    const R_STATUS: usize = 0x070;
+    const R_QNOTIFY: usize = 0x050;
+    const R_IACK: usize = 0x064;
+    const R_QSEL: usize = 0x030;
+    const R_QNUMMAX: usize = 0x034;
+    const R_QNUM: usize = 0x038;
+    const R_QREADY: usize = 0x044;
+    const R_DEVFEA: usize = 0x010;
+    const R_DRVFEA: usize = 0x020;
+    const R_FEATSEL_DEV: usize = 0x014;
+    const R_FEATSEL_DRV: usize = 0x024;
+    const R_QDESC_LO: usize = 0x080;
+    const R_QDESC_HI: usize = 0x084;
+    const R_QDRV_LO: usize = 0x090;
+    const R_QDRV_HI: usize = 0x094;
+    const R_QDEV_LO: usize = 0x0a0;
+    const R_QDEV_HI: usize = 0x0a4;
+    const R_MAC: usize = 0x100;
+    const S_ACK: u32 = 1;
+    const S_DRIVER: u32 = 2;
+    const S_OK: u32 = 4;
+    const S_FEATURES_OK: u32 = 8;
+    const DESC_F_WRITE: u16 = 2;
+    const QN: usize = 2;
+    const RXBUFSZ: usize = 2048;
+    const DESC_OFF: usize = 0;
+    const AVAIL_OFF: usize = 256;
+    const USED_OFF: usize = 1024;
+    const HDR: usize = 12;
+    const NSOCK: usize = 16;
+    const TBUF: usize = 16384;
+    pub const FD_BASE: u64 = 500;
+
+    #[inline]
+    fn rd(base: usize, off: usize) -> u32 { unsafe { core::ptr::read_volatile((base + off) as *const u32) } }
+    #[inline]
+    fn wr(base: usize, off: usize, v: u32) { unsafe { core::ptr::write_volatile((base + off) as *mut u32, v) } }
+
+    #[repr(C)]
+    struct Desc { addr: u64, len: u32, flags: u16, next: u16 }
+    pub struct Queue { base: usize, phys: u64, last_used: u16 }
+
+    pub struct VirtioNet {
+        mmio: usize,
+        rxq: Queue,
+        txq: Queue,
+        rxb_va: usize,
+        mac: [u8; 6],
+        tx_avail: u16,
+    }
+
+    impl VirtioNet {
+        fn init(mmio: usize, rxq: Queue, txq: Queue, rxb_va: usize, rxb_pa: u64) -> Option<Self> {
+            if rd(mmio, R_MAGIC) != 0x7472_6976 { return None; }
+            if rd(mmio, R_VERSION) < 2 { return None; }
+            wr(mmio, R_STATUS, 0);
+            wr(mmio, R_STATUS, S_ACK);
+            wr(mmio, R_STATUS, S_ACK | S_DRIVER);
+            wr(mmio, R_FEATSEL_DEV, 0); let _ = rd(mmio, R_DEVFEA);
+            wr(mmio, R_FEATSEL_DEV, 1); let _ = rd(mmio, R_DEVFEA);
+            wr(mmio, R_FEATSEL_DRV, 0); wr(mmio, R_DRVFEA, 0);
+            wr(mmio, R_FEATSEL_DRV, 1); wr(mmio, R_DRVFEA, 1);
+            wr(mmio, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
+            if rd(mmio, R_STATUS) & S_FEATURES_OK == 0 { return None; }
+            Self::setup_queue(mmio, 0, &rxq)?;
+            Self::setup_queue(mmio, 1, &txq)?;
+            let desc = (rxq.base + DESC_OFF) as *mut Desc;
+            for i in 0..QN {
+                unsafe { desc.add(i).write(Desc { addr: rxb_pa + (i * RXBUFSZ) as u64, len: RXBUFSZ as u32, flags: DESC_F_WRITE, next: 0 }); }
+            }
+            let avail = (rxq.base + AVAIL_OFF) as *mut u16;
+            unsafe {
+                for i in 0..QN { avail.add(2 + i).write_volatile(i as u16); }
+                fence(Ordering::SeqCst);
+                avail.add(1).write_volatile(QN as u16);
+            }
+            wr(mmio, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
+            wr(mmio, R_QNOTIFY, 0);
+            let mut mac = [0u8; 6];
+            for i in 0..6 { mac[i] = unsafe { core::ptr::read_volatile((mmio + R_MAC + i) as *const u8) }; }
+            Some(VirtioNet { mmio, rxq: Queue { last_used: 0, ..rxq }, txq: Queue { last_used: 0, ..txq }, rxb_va, mac, tx_avail: 0 })
+        }
+
+        fn setup_queue(mmio: usize, qsel: u32, q: &Queue) -> Option<()> {
+            wr(mmio, R_QSEL, qsel);
+            let qmax = rd(mmio, R_QNUMMAX);
+            if qmax < QN as u32 { return None; }
+            wr(mmio, R_QNUM, QN as u32);
+            let dp = q.phys; let ap = q.phys + AVAIL_OFF as u64; let up = q.phys + USED_OFF as u64;
+            wr(mmio, R_QDESC_LO, dp as u32); wr(mmio, R_QDESC_HI, (dp >> 32) as u32);
+            wr(mmio, R_QDRV_LO, ap as u32);  wr(mmio, R_QDRV_HI, (ap >> 32) as u32);
+            wr(mmio, R_QDEV_LO, up as u32);  wr(mmio, R_QDEV_HI, (up >> 32) as u32);
+            wr(mmio, R_QREADY, 1);
+            Some(())
+        }
+
+        fn pop_frame(&mut self, out: &mut [u8]) -> Option<usize> {
+            let used = (self.rxq.base + USED_OFF) as *const u16;
+            let used_idx = unsafe { used.add(1).read_volatile() };
+            if used_idx == self.rxq.last_used { return None; }
+            let slot = (self.rxq.last_used % QN as u16) as usize;
+            let ring = (self.rxq.base + USED_OFF + 4) as *const u32;
+            let id = unsafe { ring.add(2 * slot).read_volatile() } as usize;
+            let total = unsafe { ring.add(2 * slot + 1).read_volatile() } as usize;
+            self.rxq.last_used = self.rxq.last_used.wrapping_add(1);
+            let flen = total.saturating_sub(HDR);
+            let n = core::cmp::min(flen, out.len());
+            let src = (self.rxb_va + id * RXBUFSZ + HDR) as *const u8;
+            for i in 0..n { out[i] = unsafe { core::ptr::read_volatile(src.add(i)) }; }
+            let avail = (self.rxq.base + AVAIL_OFF) as *mut u16;
+            unsafe {
+                let aidx = avail.add(1).read_volatile();
+                avail.add(2 + (aidx % QN as u16) as usize).write_volatile(id as u16);
+                fence(Ordering::SeqCst);
+                avail.add(1).write_volatile(aidx.wrapping_add(1));
+            }
+            wr(self.mmio, R_QNOTIFY, 0);
+            Some(n)
+        }
+
+        fn push_frame(&mut self, frame: &[u8]) -> bool {
+            let desc = (self.txq.base + DESC_OFF) as *mut Desc;
+            let hdr_va = self.txq.base + USED_OFF + 64;
+            let hdr_pa = self.txq.phys + (USED_OFF + 64) as u64;
+            unsafe {
+                for i in 0..HDR { core::ptr::write_volatile((hdr_va + i) as *mut u8, 0); }
+                let dst = (hdr_va + HDR) as *mut u8;
+                for (i, &b) in frame.iter().enumerate() { core::ptr::write_volatile(dst.add(i), b); }
+                desc.write(Desc { addr: hdr_pa, len: HDR as u32, flags: 1, next: 1 });
+                desc.add(1).write(Desc { addr: hdr_pa + HDR as u64, len: frame.len() as u32, flags: 0, next: 0 });
+                let avail = (self.txq.base + AVAIL_OFF) as *mut u16;
+                let idx = self.tx_avail;
+                avail.add(2 + (idx % QN as u16) as usize).write_volatile(0);
+                fence(Ordering::SeqCst);
+                avail.add(1).write_volatile(idx.wrapping_add(1));
+                self.tx_avail = idx.wrapping_add(1);
+            }
+            wr(self.mmio, R_QNOTIFY, 1);
+            let used = (self.txq.base + USED_OFF) as *const u16;
+            let want = self.tx_avail;
+            let mut spins: u64 = 0;
+            while unsafe { used.add(1).read_volatile() } != want {
+                spins += 1;
+                if spins > 2_000_000 { break; }
+            }
+            let isr = rd(self.mmio, R_IACK);
+            wr(self.mmio, R_IACK, isr);
+            true
+        }
+    }
+
+    impl Device for VirtioNet {
+        type RxToken<'a> = NetRxToken;
+        type TxToken<'a> = NetTxToken<'a>;
+        fn capabilities(&self) -> DeviceCapabilities {
+            let mut caps = DeviceCapabilities::default();
+            caps.medium = Medium::Ethernet;
+            caps.max_transmission_unit = 1514;
+            caps
+        }
+        fn receive(&mut self, _t: Instant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+            let mut buf = [0u8; RXBUFSZ];
+            let n = self.pop_frame(&mut buf)?;
+            Some((NetRxToken { buf, len: n }, NetTxToken { dev: self }))
+        }
+        fn transmit(&mut self, _t: Instant) -> Option<Self::TxToken<'_>> { Some(NetTxToken { dev: self }) }
+    }
+
+    pub struct NetRxToken { buf: [u8; RXBUFSZ], len: usize }
+    impl RxToken for NetRxToken {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, f: F) -> R { f(&mut self.buf[..self.len]) }
+    }
+
+    fn seal_l4_checksum(frame: &mut [u8]) {
+        if frame.len() < 34 { return; }
+        if !(frame[12] == 0x08 && frame[13] == 0x00) { return; }
+        let ihl = ((frame[14] & 0x0f) as usize) * 4;
+        let l4 = 14 + ihl;
+        if l4 + 8 > frame.len() { return; }
+        let proto = frame[23];
+        let cks_off = match proto { 6 => l4 + 16, 17 => l4 + 6, _ => return };
+        if cks_off + 2 > frame.len() { return; }
+        let total_len = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+        let l4_len = total_len.saturating_sub(ihl);
+        if l4_len < 8 || l4 + l4_len > frame.len() { return; }
+        frame[cks_off] = 0; frame[cks_off + 1] = 0;
+        let mut sum: u32 = 0;
+        sum += u16::from_be_bytes([frame[26], frame[27]]) as u32;
+        sum += u16::from_be_bytes([frame[28], frame[29]]) as u32;
+        sum += u16::from_be_bytes([frame[30], frame[31]]) as u32;
+        sum += u16::from_be_bytes([frame[32], frame[33]]) as u32;
+        sum += proto as u32;
+        sum += l4_len as u32;
+        let mut i = l4;
+        let end = l4 + l4_len;
+        while i + 1 < end {
+            sum += u16::from_be_bytes([frame[i], frame[i + 1]]) as u32;
+            i += 2;
+        }
+        if i < end { sum += (frame[i] as u32) << 8; }
+        while (sum >> 16) != 0 { sum = (sum & 0xffff) + (sum >> 16); }
+        let mut cks = !sum & 0xffff;
+        if cks == 0 { cks = 0xffff; }
+        frame[cks_off] = (cks >> 8) as u8;
+        frame[cks_off + 1] = cks as u8;
+    }
+
+    pub struct NetTxToken<'a> { dev: &'a mut VirtioNet }
+    impl<'a> TxToken for NetTxToken<'a> {
+        fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+            let mut buf = [0u8; 1514];
+            let n = core::cmp::min(len, buf.len());
+            let r = f(&mut buf[..n]);
+            seal_l4_checksum(&mut buf[..n]);
+            self.dev.push_frame(&buf[..n]);
+            r
+        }
+    }
+
+    fn now() -> Instant { Instant::from_millis(e::clock_millis() as i64) }
+
+    #[derive(Clone, Copy)]
+    pub enum NetFd {
+        Unbound { port: u16 },
+        Listen { handle: usize, port: u16 },
+        Connected { handle: usize },
+        Unix,
+        Epoll,
+        Eventfd { counter: u64 },
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct EpollEntry { pub fd: u64, pub events: u32, pub data: u64 }
+
+    pub struct Net {
+        pub dev: VirtioNet,
+        pub iface: Interface,
+        pub sockets: SocketSet<'static>,
+        pub handles: [Option<SocketHandle>; NSOCK],
+        pub used: [bool; NSOCK],
+        pub fds: BTreeMap<u64, NetFd>,
+        pub epolls: BTreeMap<u64, Vec<EpollEntry>>,
+        pub next_fd: u64,
+        pub poll_tick: u64,
+    }
+
+    impl Net {
+        pub fn init() -> Option<Net> {
+            let mut mmio = 0usize;
+            let mut i = 0u64;
+            while i < 32 {
+                if let Some(dev) = e::platform_device(i) {
+                    if let Some(v) = e::device_map(dev) {
+                        let magic = unsafe { core::ptr::read_volatile(v as *const u32) };
+                        if magic == 0x7472_6976 {
+                            let id = unsafe { core::ptr::read_volatile((v + 8) as *const u32) };
+                            if id == 1 { mmio = v; break; }
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if mmio == 0 { e::console_write(b"[net] no virtio-net device found\n"); return None; }
+            e::console_write(b"[net] virtio-net mmio found\n");
+            let rxq_s = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT)?;
+            let txq_s = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT)?;
+            let rxb_s = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT)?;
+            let rxq = Queue { base: e::map_shared(rxq_s)?, phys: e::shared_phys(rxq_s), last_used: 0 };
+            let txq = Queue { base: e::map_shared(txq_s)?, phys: e::shared_phys(txq_s), last_used: 0 };
+            let rxb_va = e::map_shared(rxb_s)?;
+            let rxb_pa = e::shared_phys(rxb_s);
+            let mut dev = match VirtioNet::init(mmio, rxq, txq, rxb_va, rxb_pa) { Some(d)=>d, None=>{ e::console_write(b"[net] virtio init failed\n"); return None; } };
+            e::console_write(b"[net] virtio-net ready\n");
+
+            let mac = EthernetAddress(dev.mac);
+            let mut config = Config::new(HardwareAddress::Ethernet(mac));
+            config.random_seed = e::clock_millis() | 1;
+            let mut iface = Interface::new(config, &mut dev, now());
+            iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 2, 15), 24)); });
+            let _ = iface.routes_mut().add_default_ipv4_route(smoltcp::wire::Ipv4Address::new(10, 0, 2, 2));
+
+            let mut storage: Vec<SocketStorage<'static>> = Vec::with_capacity(NSOCK);
+            for _ in 0..NSOCK { storage.push(SocketStorage::EMPTY); }
+            let storage: &'static mut [SocketStorage<'static>] = alloc::boxed::Box::leak(storage.into_boxed_slice());
+            let mut sockets = SocketSet::new(storage);
+            let mut handles: [Option<SocketHandle>; NSOCK] = [None; NSOCK];
+            for k in 0..NSOCK {
+                let rx: &'static mut [u8] = alloc::boxed::Box::leak(alloc::vec![0u8; TBUF].into_boxed_slice());
+                let tx: &'static mut [u8] = alloc::boxed::Box::leak(alloc::vec![0u8; TBUF].into_boxed_slice());
+                let s = TcpSocket::new(TcpBuffer::new(rx), TcpBuffer::new(tx));
+                handles[k] = Some(sockets.add(s));
+            }
+            Some(Net {
+                dev, iface, sockets, handles, used: [false; NSOCK],
+                fds: BTreeMap::new(), epolls: BTreeMap::new(), next_fd: FD_BASE, poll_tick: 0,
+            })
+        }
+
+        pub fn poll(&mut self) {
+            self.iface.poll(now(), &mut self.dev, &mut self.sockets);
+        }
+
+        fn alloc_fd(&mut self) -> u64 { let f = self.next_fd; self.next_fd += 1; f }
+        fn alloc_sock(&mut self) -> Option<usize> {
+            for k in 0..NSOCK { if !self.used[k] { self.used[k] = true; return Some(k); } }
+            None
+        }
+        fn sock(&mut self, k: usize) -> &mut TcpSocket<'static> {
+            self.sockets.get_mut::<TcpSocket>(self.handles[k].unwrap())
+        }
+
+        pub fn socket(&mut self, domain: u64) -> u64 {
+            let fd = self.alloc_fd();
+            if domain == 1 { self.fds.insert(fd, NetFd::Unix); }
+            else { self.fds.insert(fd, NetFd::Unbound { port: 0 }); }
+            fd
+        }
+
+        pub fn bind(&mut self, fd: u64, port: u16) -> i64 {
+            match self.fds.get_mut(&fd) {
+                Some(NetFd::Unbound { port: p }) => { *p = port; 0 }
+                _ => -22,
+            }
+        }
+
+        pub fn listen(&mut self, fd: u64, port: u16) -> i64 {
+            // idempotent: listening again on the same fd is a no-op success
+            if let Some(NetFd::Listen { .. }) = self.fds.get(&fd) { return 0; }
+            let p = match self.fds.get(&fd) {
+                Some(NetFd::Unbound { port: p }) => *p,
+                _ => return -22,
+            };
+            let port = if port != 0 { port } else { p };
+            if port == 0 { return -22; }
+            let k = match self.alloc_sock() { Some(k) => k, None => return -12 };
+            let s = self.sock(k);
+            s.abort();
+            if s.listen(IpListenEndpoint { addr: None, port }).is_err() {
+                self.used[k] = false; return -98;
+            }
+            self.fds.insert(fd, NetFd::Listen { handle: k, port });
+            0
+        }
+
+        /// accept: returns new fd, or -errno. `peer` gets (port, ipv4) of the peer.
+        pub fn accept(&mut self, fd: u64) -> Result<(u64, Option<(u16, [u8; 4])>), i64> {
+            self.poll();
+            let (handle, port) = match self.fds.get(&fd) {
+                Some(NetFd::Listen { handle, port }) => (*handle, *port),
+                _ => return Err(-22),
+            };
+            let st = self.sock(handle).state();
+            if st != TcpState::Established { return Err(-11); }
+            let peer = self.sock(handle).remote_endpoint();
+            let k2 = match self.alloc_sock() { Some(k) => k, None => return Err(-12) };
+            let s2 = self.sock(k2);
+            s2.abort();
+            if s2.listen(IpListenEndpoint { addr: None, port }).is_err() {
+                self.used[k2] = false; return Err(-98);
+            }
+            self.fds.insert(fd, NetFd::Listen { handle: k2, port });
+            let nfd = self.alloc_fd();
+            self.fds.insert(nfd, NetFd::Connected { handle });
+            let pe = peer.map(|ep| {
+                let oct = match ep.addr { IpAddress::Ipv4(v4) => v4.0, _ => [0, 0, 0, 0] };
+                (ep.port, oct)
+            });
+            Ok((nfd, pe))
+        }
+
+        pub fn connect(&mut self, fd: u64, port: u16, addr: [u8; 4]) -> i64 {
+            if let Some(NetFd::Unix) = self.fds.get(&fd) { return -2; }
+            let k = match self.alloc_sock() { Some(k) => k, None => return -12 };
+            let remote = IpEndpoint::new(IpAddress::v4(addr[0], addr[1], addr[2], addr[3]), port);
+            let local = IpListenEndpoint { addr: None, port: 49152 };
+            let h = self.handles[k].unwrap();
+            let s = self.sockets.get_mut::<TcpSocket>(h);
+            s.abort();
+            if s.connect(self.iface.context(), remote, local).is_err() { self.used[k] = false; return -111; }
+            self.fds.insert(fd, NetFd::Connected { handle: k });
+            0
+        }
+
+        pub fn recv(&mut self, fd: u64, buf: &mut [u8]) -> i64 {
+            self.poll();
+            let handle = match self.fds.get(&fd) {
+                Some(NetFd::Connected { handle }) => *handle,
+                Some(NetFd::Unix) => return -11,
+                _ => return -88,
+            };
+            let s = self.sock(handle);
+            if !s.can_recv() { return -11; }
+            match s.recv_slice(buf) { Ok(n) => n as i64, Err(_) => -11 }
+        }
+
+        pub fn send(&mut self, fd: u64, buf: &[u8]) -> i64 {
+            self.poll();
+            let handle = match self.fds.get(&fd) {
+                Some(NetFd::Connected { handle }) => *handle,
+                Some(NetFd::Unix) => return -32,
+                _ => return -88,
+            };
+            let s = self.sock(handle);
+            if !s.can_send() { return -11; }
+            match s.send_slice(buf) { Ok(n) => n as i64, Err(_) => -11 }
+        }
+
+        pub fn close(&mut self, fd: u64) -> i64 {
+            match self.fds.remove(&fd) {
+                Some(NetFd::Listen { handle, .. }) | Some(NetFd::Connected { handle }) => {
+                    let s = self.sock(handle);
+                    s.abort();
+                    self.used[handle] = false;
+                }
+                _ => {}
+            }
+            self.epolls.remove(&fd);
+            0
+        }
+
+        pub fn eventfd(&mut self) -> u64 {
+            let fd = self.alloc_fd();
+            self.fds.insert(fd, NetFd::Eventfd { counter: 0 });
+            fd
+        }
+        pub fn eventfd_read(&mut self, fd: u64, buf: &mut [u8]) -> i64 {
+            if buf.len() < 8 { return -22; }
+            match self.fds.get_mut(&fd) {
+                Some(NetFd::Eventfd { counter }) => {
+                    if *counter == 0 { return -11; }
+                    let v = *counter; *counter = 0;
+                    buf[..8].copy_from_slice(&v.to_le_bytes());
+                    8
+                }
+                _ => -22,
+            }
+        }
+        pub fn eventfd_write(&mut self, fd: u64, buf: &[u8]) -> i64 {
+            if buf.len() < 8 { return -22; }
+            let v = u64::from_le_bytes([buf[0],buf[1],buf[2],buf[3],buf[4],buf[5],buf[6],buf[7]]);
+            match self.fds.get_mut(&fd) {
+                Some(NetFd::Eventfd { counter }) => { *counter = counter.wrapping_add(v); 8 }
+                _ => -22,
+            }
+        }
+
+        pub fn epoll_create(&mut self) -> u64 {
+            let fd = self.alloc_fd();
+            self.fds.insert(fd, NetFd::Epoll);
+            self.epolls.insert(fd, Vec::new());
+            fd
+        }
+        pub fn epoll_ctl(&mut self, epfd: u64, op: i32, fd: u64, events: u32, data: u64) -> i64 {
+            let list = match self.epolls.get_mut(&epfd) { Some(l) => l, None => return -9 };
+            match op {
+                1 => { if list.iter().any(|x| x.fd == fd) { return -17; } list.push(EpollEntry { fd, events, data }); }
+                2 => { if let Some(x) = list.iter_mut().find(|x| x.fd == fd) { x.events = events; x.data = data; } else { return -2; } }
+                3 => { list.retain(|x| x.fd != fd); }
+                _ => return -22,
+            }
+            0
+        }
+        fn ready_events(&mut self, fd: u64, interest: u32) -> u32 {
+            let mut ev = 0u32;
+            match self.fds.get(&fd).copied() {
+                Some(NetFd::Listen { handle, .. }) => {
+                    if self.sock(handle).state() == TcpState::Established { ev |= 0x001; }
+                }
+                Some(NetFd::Connected { handle }) => {
+                    let s = self.sock(handle);
+                    let st = s.state();
+                    if s.can_recv() { ev |= 0x001; }
+                    if s.can_send() && (interest & 0x004 != 0) { ev |= 0x004; }
+                    if matches!(st, TcpState::Closed | TcpState::CloseWait | TcpState::TimeWait) { ev |= 0x010 | 0x2000; }
+                }
+                Some(NetFd::Eventfd { counter }) => { if counter > 0 { ev |= 0x001; } }
+                _ => {}
+            }
+            ev & (interest | 0x010 | 0x2000 | 0x008)
+        }
+
+        /// epoll_wait: poll the stack and return up to `max` ready events as
+        /// (events, data) pairs. Caller writes them to guest memory.
+        pub fn epoll_wait(&mut self, epfd: u64, max: usize, timeout_ms: i64) -> Result<Vec<(u32, u64)>, i64> {
+            let n = max.min(64);
+            let tries = if timeout_ms == 0 { 1 } else { 6 };
+            for _ in 0..tries {
+                self.poll();
+                let entries = match self.epolls.get(&epfd) { Some(l) => l.clone(), None => return Err(-9) };
+                let mut out: Vec<(u32, u64)> = Vec::new();
+                for e in entries.iter() {
+                    if out.len() >= n { break; }
+                    let ev = self.ready_events(e.fd, e.events);
+                    if ev != 0 { out.push((ev, e.data)); }
+                }
+                if !out.is_empty() || timeout_ms == 0 { return Ok(out); }
+                e::sleep(1);
+            }
+            Ok(Vec::new())
+        }
+
+        pub fn is_net_fd(&self, fd: u64) -> bool { self.fds.contains_key(&fd) }
+    }
 }
 
 /// Serial console (easyos CONSOLE_PUT).
@@ -115,6 +645,12 @@ impl FileSys for EasyosFs {
         // existing path for write appends/overwrites through the same entry.
         let creat = flags & 0x40 != 0;
         let trunc = flags & 0x200 != 0;
+        if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" {
+            let i = match self.find(path) { Some(i) => i, None => { self.rootfs.push((path.to_vec(), alloc::vec::Vec::new())); self.rootfs.len() - 1 } };
+            let h = 100 + self.open.len() as i32;
+            self.open.insert(h as u64, (i, 0));
+            return Ok(h);
+        }
         match self.find(path) {
             Some(i) => {
                 if trunc { self.rootfs[i].1.clear(); }
@@ -267,6 +803,8 @@ pub struct EasyosTrap {
     fs_base: u64,
     /// Parked wait4(parent_tid, want_pid, status_ptr): resumed when the child exits.
     pending_wait: Option<(usize, i32, u64)>,
+    /// Supervisor-hosted TCP/IP stack (feature `net`); None if no virtio-net device.
+    net: Option<netstack::Net>,
     /// True if this guest uses the BSD CARRY-FLAG error convention (FreeBSD/NetBSD);
     /// false for the Linux-style rax=-errno convention (OpenBSD/Linux/DragonFly/illumos).
     /// Kept identical in spirit to base-linux, where OpenBSD goes through passthrough
@@ -290,7 +828,8 @@ impl EasyosTrap {
         let _ = e::sup_setregs(tid, 9, sp0);
         e::start_task(tid);
         Some(EasyosTrap { tid, notif, tids: alloc::vec![tid], mmap_cursor: 0x90_0000_0000, waiters: alloc::vec![], _pad: 0, use_cf,
-            fs: core::ptr::null_mut(), heap_base: 0x80_5000_0000, brk_cur: 0, fs_base: 0, pending_wait: None })
+            fs: core::ptr::null_mut(), heap_base: 0x80_5000_0000, brk_cur: 0, fs_base: 0, pending_wait: None,
+            net: netstack::Net::init() })
     }
 }
 
@@ -331,6 +870,201 @@ impl EasyosTrap {
         if r != u64::MAX { self.brk_cur = nva; }
     }
 
+    /// Service a guest network syscall against the supervisor-hosted smoltcp stack.
+    /// Returns Some(ret) when handled (fd is a net fd or a socket-API call).
+    fn handle_net_syscall(&mut self, nr: u64, a: [u64; 6]) -> Option<i64> {
+        let tid = self.tid;
+        let fd = a[0];
+        let is_sock_api = matches!(nr, 33 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 284 | 288 | 290 | 291 | 213 | 232 | 233 | 281);
+        let net_fd = fd >= netstack::FD_BASE;
+        if !is_sock_api && !net_fd { return None; }
+        let net = self.net.as_mut()?;
+        if !is_sock_api && !net.is_net_fd(fd) { return None; }
+        let ret: i64 = match nr {
+            41 => { // socket(domain, type, proto)
+                let dom = a[0];
+                net.socket(dom) as i64
+            }
+            42 => { // connect(fd, sockaddr*, len)
+                let mut sa = [0u8; 16];
+                let _ = e::sup_readmem(tid, a[1], &mut sa[..(a[2] as usize).min(16)]);
+                let port = u16::from_be_bytes([sa[2], sa[3]]);
+                let addr = [sa[4], sa[5], sa[6], sa[7]];
+                net.connect(fd, port, addr)
+            }
+            43 | 288 => { // accept / accept4(fd, sockaddr*, len*, flags)
+                match net.accept(fd) {
+                    Ok((nfd, peer)) => {
+                        if a[1] != 0 && a[2] != 0 {
+                            let mut sa = [0u8; 16];
+                            sa[0] = 2;
+                            if let Some((port, oct)) = peer {
+                                sa[2..4].copy_from_slice(&port.to_be_bytes());
+                                sa[4..8].copy_from_slice(&oct);
+                            }
+                            let _ = e::sup_writemem(tid, a[1], &sa);
+                            let l = 16u32.to_le_bytes();
+                            let _ = e::sup_writemem(tid, a[2], &l);
+                        }
+                        nfd as i64
+                    }
+                    Err(e) => e,
+                }
+            }
+            49 => { // bind(fd, sockaddr*, len)
+                let mut sa = [0u8; 16];
+                let _ = e::sup_readmem(tid, a[1], &mut sa[..(a[2] as usize).min(16)]);
+                let port = u16::from_be_bytes([sa[2], sa[3]]);
+                net.bind(fd, port)
+            }
+            50 => net.listen(fd, 0), // listen(fd, backlog)
+            33 => { a[1] as i64 } // dup2(old, new): accept
+            0 => { // read(fd, buf, len)
+                let len = (a[2] as usize).min(65536);
+                let mut buf = alloc::vec![0u8; len];
+                let r = net.recv(fd, &mut buf);
+                if r > 0 { let _ = e::sup_writemem(tid, a[1], &buf[..r as usize]); }
+                r
+            }
+            1 => { // write(fd, buf, len)
+                let len = (a[2] as usize).min(65536);
+                let mut buf = alloc::vec![0u8; len];
+                let _ = e::sup_readmem(tid, a[1], &mut buf);
+                if matches!(net.fds.get(&fd), Some(netstack::NetFd::Eventfd { .. })) { net.eventfd_write(fd, &buf) }
+                else { net.send(fd, &buf) }
+            }
+            3 => net.close(fd), // close
+            19 => { // readv(fd, iov, iovcnt)
+                let iov = a[1]; let cnt = (a[2] as usize).min(16);
+                let mut total = 0usize;
+                for i in 0..cnt {
+                    let mut b = [0u8; 16];
+                    let _ = e::sup_readmem(tid, iov + (i * 16) as u64, &mut b);
+                    let base = u64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                    let len = u64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]) as usize;
+                    if len == 0 { continue; }
+                    let mut buf = alloc::vec![0u8; len.min(65536)];
+                    let r = net.recv(fd, &mut buf);
+                    if r <= 0 { break; }
+                    let _ = e::sup_writemem(tid, base, &buf[..r as usize]);
+                    total += r as usize;
+                    if (r as usize) < buf.len() { break; }
+                }
+                total as i64
+            }
+            20 => { // writev(fd, iov, iovcnt)
+                let iov = a[1]; let cnt = (a[2] as usize).min(16);
+                let mut total = 0usize;
+                for i in 0..cnt {
+                    let mut b = [0u8; 16];
+                    let _ = e::sup_readmem(tid, iov + (i * 16) as u64, &mut b);
+                    let base = u64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                    let len = u64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]) as usize;
+                    if len == 0 { continue; }
+                    let mut buf = alloc::vec![0u8; len.min(65536)];
+                    let _ = e::sup_readmem(tid, base, &mut buf);
+                    let r = net.send(fd, &buf);
+                    if r <= 0 { break; }
+                    total += r as usize;
+                }
+                total as i64
+            }
+            40 => { // sendfile(out_fd, in_fd, offset*, count): copy file bytes out via net
+                let out_fd = a[0]; let in_fd = a[1];
+                let count = (a[3] as usize).min(65536);
+                let mut buf = alloc::vec![0u8; count];
+                let mut r = 0i64;
+                if !self.fs.is_null() {
+                    let fsp = unsafe { &mut *self.fs };
+                    let mut off = 0u64;
+                    if a[2] != 0 {
+                        let mut ob = [0u8; 8];
+                        let _ = e::sup_readmem(tid, a[2], &mut ob);
+                        off = u64::from_le_bytes(ob);
+                    }
+                    if let Ok(n) = fsp.pread(in_fd as i32, &mut buf, off) {
+                        if n > 0 {
+                            let w = net.send(out_fd, &buf[..n]);
+                            if w > 0 { r = w; if a[2] != 0 { let _ = e::sup_writemem(tid, a[2], &(off + w as u64).to_le_bytes()); } }
+                        }
+                    }
+                }
+                r
+            }
+            32 => -38, // dup: not supported for net fds
+            44 => { // sendto(fd, buf, len, flags, addr, alen)
+                let len = (a[2] as usize).min(65536);
+                let mut buf = alloc::vec![0u8; len];
+                let _ = e::sup_readmem(tid, a[1], &mut buf);
+                net.send(fd, &buf)
+            }
+            45 => { // recvfrom(fd, buf, len, flags, addr, alen)
+                let len = (a[2] as usize).min(65536);
+                let mut buf = alloc::vec![0u8; len];
+                let r = net.recv(fd, &mut buf);
+                if r > 0 { let _ = e::sup_writemem(tid, a[1], &buf[..r as usize]); }
+                r
+            }
+            48 => { net.close(fd); 0 } // shutdown
+            51 | 52 => { // getsockname / getpeername
+                if a[1] != 0 {
+                    let mut sa = [0u8; 16];
+                    sa[0] = 2;
+                    if nr == 51 { sa[2..4].copy_from_slice(&0u16.to_be_bytes()); sa[4..8].copy_from_slice(&[10, 0, 2, 15]); }
+                    let _ = e::sup_writemem(tid, a[1], &sa);
+                    if a[2] != 0 { let _ = e::sup_writemem(tid, a[2], &16u32.to_le_bytes()); }
+                }
+                0
+            }
+            54 | 55 => 0, // setsockopt / getsockopt: accept
+            16 => 0,     // ioctl (FIONBIO/FIOASYNC): accept
+            72 => {      // fcntl(fd, cmd, arg)
+                match a[1] {
+                    1 | 2 => 0, // F_GETFD/F_SETFD
+                    3 | 4 => 0x800, // F_GETFL (O_NONBLOCK) / F_SETFL
+                    10 | 11 => 0, // F_DUPFD / F_DUPFD_CLOEXEC: unsupported
+                    _ => 0,
+                }
+            }
+            290 | 284 => { // eventfd2(initval, flags) / eventfd(initval)
+                let f = net.eventfd();
+                f as i64
+            }
+            213 => { // epoll_create(size)
+                net.epoll_create() as i64
+            }
+            291 => { // epoll_create1(flags)
+                net.epoll_create() as i64
+            }
+            232 | 281 => { // epoll_wait / epoll_pwait(epfd, events*, max, timeout, ...)
+                let max = a[2] as usize;
+                let timeout = a[3] as i64;
+                match net.epoll_wait(fd, max, timeout) {
+                    Ok(evs) => {
+                        let mut out = [0u8; 64 * 12];
+                        for (i, (ev, data)) in evs.iter().enumerate() {
+                            let o = i * 12;
+                            out[o..o+4].copy_from_slice(&ev.to_le_bytes());
+                            out[o+4..o+12].copy_from_slice(&data.to_le_bytes());
+                        }
+                        if !evs.is_empty() { let _ = e::sup_writemem(tid, a[1], &out[..evs.len() * 12]); }
+                        evs.len() as i64
+                    }
+                    Err(e) => e,
+                }
+            }
+            233 => { // epoll_ctl(epfd, op, fd, event*)
+                let mut ev = [0u8; 12];
+                if a[3] != 0 { let _ = e::sup_readmem(tid, a[3], &mut ev); }
+                let events = u32::from_le_bytes([ev[0], ev[1], ev[2], ev[3]]);
+                let data = u64::from_le_bytes([ev[4],ev[5],ev[6],ev[7],ev[8],ev[9],ev[10],ev[11]]);
+                net.epoll_ctl(a[0], a[1] as i32, a[2], events, data)
+            }
+            _ => return None,
+        };
+        Some(ret)
+    }
+
     /// Execute a Linux-ABI syscall number on the easyos guest using the supervisor
     /// primitives (no host kernel): mmap/munmap/mprotect/brk/clock_gettime/getrandom/
     /// getpid/getppid/uid/gid/sigprocmask/sigaltstack/arch_prctl.
@@ -367,6 +1101,10 @@ impl EasyosTrap {
                     let _ = unsafe { e::sys::raw4(135, self.tid as u64, addr, len, prot & 7) };
                 }
                 self.set_ret_bsd(0);
+            }
+            33 | 32 => {
+                // dup2/dup: only stdout/stderr/stdin and net fds are meaningful here.
+                if nr == 33 { self.set_ret_bsd(a[1]); } else { self.set_ret_bsd((-38i64) as u64); }
             }
             12 => {
                 // brk(nva): Linux semantics -> return the current break after growing.
@@ -635,6 +1373,21 @@ impl EasyosTrap {
                 }
                 self.set_ret_bsd(0);
             }
+            96 => {
+                // gettimeofday(tv*, tz*): fill timeval from the easyos millisecond clock.
+                let tv = a[0];
+                if tv != 0 {
+                    let ms = e::clock_millis();
+                    let sec = ms / 1000; let usec = (ms % 1000) * 1000;
+                    let mut b = [0u8; 16];
+                    b[0..8].copy_from_slice(&sec.to_le_bytes());
+                    b[8..16].copy_from_slice(&usec.to_le_bytes());
+                    let _ = e::sup_writemem(self.tid, tv, &b);
+                }
+                self.set_ret_bsd(0);
+            }
+            130 | 200 | 131 => { self.set_ret_bsd(0); } // tgkill/tkill/sigaltstack: accept
+            34 => { self.set_ret_bsd(0); } // pause
             334 => { self.set_ret_bsd((-38i64) as u64); } // rseq: ENOSYS (glibc falls back)
             131 => { self.set_ret_bsd(0); } // sigaltstack
             14 => { self.set_ret_bsd(0); }  // rt_sigprocmask
@@ -803,6 +1556,13 @@ impl Trap for EasyosTrap {
                 sp: 0,
                 rip: 0,
             };
+            {
+                if self.net.is_some() {
+                    // progress the TCP/IP stack, then try the network syscall handler
+                    if let Some(ref mut n) = self.net { n.poll(); }
+                    if let Some(v) = self.handle_net_syscall(nr, r.a) { self.set_ret_bsd(v as u64); continue; }
+                }
+            }
             let act = on_entry(self, &mut r);
             match act {
                 Action::Fork => {

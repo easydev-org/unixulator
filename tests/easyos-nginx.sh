@@ -5,11 +5,9 @@
 # in-memory rootfs. nginx is a dynamic ELF: the kernel loads ld.so (ET_DYN), ld.so
 # opens the libs through the supervisor (openat/read/mmap -> SUP_MMAP + SyscallFill),
 # resolves symbols, then nginx parses its config (`nginx -t`) and starts.
-# Success = "syntax is ok" (Debian ld.so/glibc + libssl/libcrypto/libpcre2/zlib/
-# zstd/libcrypt all resolved and relocated, nginx parsed its config). The final
-# "test is successful" additionally needs a listening socket, which requires the
-# easyos network stack (not wired into the supervisor yet); when a socket layer is
-# present the test upgrades itself to require "test is successful".
+# Success = "test is successful": Debian ld.so/glibc + libssl/libcrypto/libpcre2/
+# zlib/zstd/libcrypt all resolved and relocated, nginx parsed its config AND opened
+# its listening socket through the supervisor-hosted smoltcp/virtio-net stack.
 #
 # Requires: EASY_KERNEL (reconciled kernel), EASYRT_DIR, DEB_ROOTFS (Debian trixie
 # rootfs with nginx installed), qemu+KVM.
@@ -42,6 +40,8 @@ path="src/main.rs"
 [dependencies]
 easyrt={path="$EASYRT_DIR"}
 unixulator={path="$ROOT",default-features=false}
+smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp.git", tag = "v0.11.0", default-features = false, features = ["medium-ethernet","proto-ipv4","socket-tcp","socket-udp","socket-icmp"] }
+
 [profile.release]
 opt-level=2
 CEOF
@@ -117,12 +117,12 @@ ELF="$WORK/target/x86_64-unknown-none/release/eznginx"
 echo "[eos-ngx] booting kernel + backend: nginx -t via Debian ld.so/glibc"
 LOG="$WORK/serial.log"
 timeout 40 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 512M \
-    -nographic -no-reboot -kernel "$KERNEL" -initrd "$ELF" > "$LOG" 2>&1 || true
+    -nographic -no-reboot -global virtio-mmio.force-legacy=false \
+    -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
+    -kernel "$KERNEL" -initrd "$ELF" > "$LOG" 2>&1 || true
 tr -d '\000' < "$LOG" | grep -aiE 'test is successful|syntax is ok|emerg|error while|not found|#PF|#GP' | head -6
 if tr -d '\000' < "$LOG" | grep -q 'test is successful'; then
-    echo "EASYOS_NGINX_PASS (real nginx dynamic binary + Debian glibc on the easyos backend; full -t incl. listen socket)"
-elif tr -d '\000' < "$LOG" | grep -q 'syntax is ok'; then
-    echo "EASYOS_NGINX_PASS (real nginx dynamic binary + Debian glibc + all DSOs loaded and config parsed on easyos; listen socket needs netstack)"
+    echo "EASYOS_NGINX_PASS (real nginx dynamic binary + Debian glibc + listen socket via supervisor smoltcp/virtio-net on easyos)"
 else
     echo "EASYOS_NGINX_FAIL"; exit 1
 fi
