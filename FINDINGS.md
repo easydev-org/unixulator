@@ -1459,3 +1459,22 @@ scheduler making progress — Go needs either (a) the m's to actually run their 
 (now possible with the correct %rdi arg, but still blocked because the semaphore the m waits
 on is held by a goroutine that has not been scheduled) or (b) instruction-level preemption.
 Baselines intact: OpenBSD ksh (KSH-EASYOS-OK, task 1 exit), Alpine musl. base-linux 6/6.
+
+## easyos Go: threads park immediately (no user-code run) — next needs real preemptive m scheduling (2026-12)
+
+After fixing the spawned-thread %rdi arg (mstart now gets its m*), a trace of every serviced
+guest syscall shows: only the *main* guest tid (2) issues syscalls (0x1c6 = _umtx_op, ~937
+samples), hammering WAIT in a tight loop; the two extra guest threads (tid 3,4) never issue a
+single syscall and never enter user code — they are created (SYS_SUP_THREAD) but the first
+thing they hit is a syscall/fault, and the supervisor's cooperative model cannot make them run
+their Go scheduler loop to release the semaphore the main m waits on. So Go is stuck: all
+m's wait on a semaphore whose releasing goroutine never gets to run.
+
+Concrete next requirement for Go-on-easyos: a real **preemptive** guest-thread scheduler —
+on each kernel timer tick, the supervisor must be able to (a) force a specific parked guest
+thread to run user instructions for a slice and (b) let the m's scheduler advance, rather than
+only servicing whichever tid happens to post the next syscall. This is a substantial
+kernel/supervisor feature (per-thread timeslices + resumption), beyond incremental socket
+fixes. The committed %rdi fix and blocking-futex infra are correct prerequisites for it.
+
+Baselines intact: OpenBSD ksh (KSH-EASYOS-OK), Alpine musl. base-linux 6/6.
