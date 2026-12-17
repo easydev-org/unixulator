@@ -94,6 +94,9 @@ pub enum Action {
     /// to unpark waiters on the same addr. op: _UMTX_OP_WAIT_UINT_PRIVATE(0xf),
     /// _UMTX_OP_WAKE_PRIVATE(0x10).
     Umtx(u64, u64, u64, u64),
+    /// NetBSD getcontext(uc): fill ucontext gregs from the current registers. The
+    /// backend knows the live regs; it writes them at the NetBSD/amd64 offsets.
+    GetcontextFill(u64),
 }
 
 /// A backend that can trap a guest's syscalls and run its loop.

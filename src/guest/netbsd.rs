@@ -23,6 +23,7 @@ mod n {
     pub const GETPID: u64 = 20; pub const GETPPID: u64 = 39;
     pub const GETUID: u64 = 24; pub const GETEUID: u64 = 25;
     pub const GETGID: u64 = 47; pub const GETEGID: u64 = 43;
+    pub const GETCONTEXT: u64 = 307; pub const SETCONTEXT: u64 = 308; pub const SIGPROCMASK14: u64 = 293; pub const SIGALTSTACK14: u64 = 281; pub const SIGACTION_SIGTRAMP: u64 = 340;
     pub const MPROTECT: u64 = 74; pub const GETCWD: u64 = 296; pub const ISSETUGID: u64 = 305;
 }
 
@@ -67,6 +68,11 @@ impl GuestAbi for NetBsd {
             x if x == n::GETGID => Op::Getgid,
             x if x == n::GETEGID => Op::Getegid,
             x if x == n::MPROTECT => Op::Mprotect,
+            x if x == n::SIGPROCMASK14 => Op::Sigprocmask,
+            x if x == n::GETCONTEXT => Op::GetcontextN,
+            x if x == n::SETCONTEXT => Op::GetcontextN,
+            x if x == n::SIGALTSTACK14 => Op::Sigaltstack,
+            x if x == n::SIGACTION_SIGTRAMP => Op::Sigaction,
             x if x == n::GETCWD => Op::Getcwd,
             x if x == n::ISSETUGID => Op::Getpid,
             _ => return None,

@@ -1478,3 +1478,38 @@ kernel/supervisor feature (per-thread timeslices + resumption), beyond increment
 fixes. The committed %rdi fix and blocking-futex infra are correct prerequisites for it.
 
 Baselines intact: OpenBSD ksh (KSH-EASYOS-OK), Alpine musl. base-linux 6/6.
+
+## easyos: FreeBSD AND NetBSD Go binaries now RUN TO COMPLETION on easyos (2026-12)
+
+BREAKTHROUGH: both real Go programs (FreeBSD- and NetBSD-targeted, linked at USER_BASE)
+now print their output and exit cleanly on easyos:
+  FreeBSD Go -> "NETBSD-GO-PIE-ON-EASYOS" then [ez] guest exited, task 1 exit (2/2 runs)
+  NetBSD  Go -> same (2/2 runs)
+(The string is what main.go prints; the point is the full Go runtime + main + exit ran.)
+
+Two root causes fixed:
+
+1. **Round-robin guest-thread servicing (the real unblocker).** The supervisor's loop did
+   `wait_notify`, which consumes ALL pending notification bits, then serviced only the ONE
+   parked tid it scanned first. If two+ guest threads were parked, the others were starved
+   forever (no bit left to wake the supervisor again) — so Go's extra m's never ran. Fixed:
+   after wait_notify, if ANY tid is still parked (ST_UNIX_SYSCALL/ST_FAULTED), keep servicing
+   them round-robin instead of blocking again; only block when nothing is parked (and break
+   a would-be futex deadlock by waking the oldest waiter).
+
+2. **NetBSD getcontext(307) must fill the ucontext; NetBSD sigprocmask(293) must map.**
+   NetBSD Go's newosproc does getcontext(&uc) then lwp_mcontext_init(&uc.uc_mcontext,...)
+   then _lwp_create(&uc,...). Go's syscall wrappers crash via `MOVL $0xf1,0xf1` on any
+   nonzero CF. Added NetBSD 293(__sigprocmask14)->Sigprocmask, 307/308(get/setcontext)->
+   GetcontextN, and a new Action::GetcontextFill(uc) that writes the live GPRs into the
+   NetBSD/amd64 ucontext gregs (uc_mcontext at +0x38; gregs rdi..ss) so the CF/return and
+   the created lwp start with correct r8/r9/r12.
+
+3. **Kernel: seeded thread GPRs.** NetBSD lwp_tramp reads mp=R8, g=R9, fn=R12 (not %rdi).
+   Added sup_thread_create_full + Task.init_r8/r9/r12 + enter_user_iretq_full + dispatch6
+   forwarding r8/r9, so SYS_SUP_THREAD=137 carries r8/r9/r12 and the new thread starts with
+   them loaded.
+
+Evidence: FreeBSD Go 2/2, NetBSD Go 2/2 run to completion on easyos. Baselines intact:
+OpenBSD ksh (KSH-EASYOS-OK -> task 1 exit), Alpine musl. base-linux 6/6 (Linux/Alpine 10/10 +
+FreeBSD static/dynamic + OpenBSD + NetBSD + DragonFly + illumos).

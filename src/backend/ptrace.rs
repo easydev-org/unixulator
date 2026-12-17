@@ -1167,6 +1167,27 @@ impl Trap for PtraceTrap {
                             // its exit stop.
                             st.suppress_ret = Some(0);
                         }
+                        Action::GetcontextFill(uc) => {
+                            // NetBSD getcontext(uc): write the live GPRs into uc_mcontext.
+                            // Layout (NetBSD/amd64): uc_mcontext at +0x38, gregs[26] u64.
+                            // Indices: rdi0 rsi1 rdx2 rcx3 r8_4 r9_5 r10_6 r11_7 r12_8 r13_9
+                            // r14_10 r15_11 rbp12 rbx13 rax14 gs15 fs16 es17 ds18 trap19 err20
+                            // rip21 cs22 rflags23 rsp24 ss25.
+                            let base = uc + 0x38;
+                            let g: [u64; 26] = [
+                                r.rdi, r.rsi, r.rdx, r.rcx, r.r8, r.r9, r.r10, r.r11,
+                                r.r12, r.r13, r.r14, r.r15, r.rbp, r.rbx, r.rax,
+                                0, 0, 0, 0, 0, 0,
+                                r.rip, 0x23, r.eflags, r.rsp, 0x1b,
+                            ];
+                            let mut bytes = [0u8; 26 * 8];
+                            for i in 0..26 { bytes[i*8..i*8+8].copy_from_slice(&g[i].to_le_bytes()); }
+                            self.write_mem(base, &bytes);
+                            crate::arch::cur::suppress(&mut r, 0);
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.suppress_ret = Some(0); st.in_syscall = false;
+                        }
                         Action::Umtx(addr, op, val, _t) => {
                             // FreeBSD _umtx_op: WAIT_PRIVATE(0xf) / WAKE_PRIVATE(0x10).
                             // base-linux guest shares its own address space with the

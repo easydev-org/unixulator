@@ -66,8 +66,16 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 05:21:13.268173106 +0000
-@@ -39,6 +39,15 @@
++++ src/arch/x86_64/user.rs	2026-12-17 05:39:58.982154284 +0000
+@@ -31,6 +31,7 @@
+     /// Enter ring 3 at `entry` with user stack `stack_top`, using the current
+     /// kernel stack (already set as TSS.rsp0 by the scheduler).
+     pub fn enter_user_iretq(pml4: u64, entry: u64, stack_top: u64, start_arg: u64) -> !;
++    pub fn enter_user_iretq_full(pml4: u64, entry: u64, stack_top: u64, start_arg: u64, r8: u64, r9: u64, r12: u64) -> !;
+ }
+ 
+ core::arch::global_asm!(
+@@ -39,6 +40,15 @@
      .global enter_user_iretq
  enter_user_iretq:
      mov rdi, rcx
@@ -83,7 +91,41 @@
      // CR3 is already loaded (with its PCID tag) by the scheduler / caller before
      // this point. Writing it again here would flush the TLB and drop the PCID,
      // re-introducing the per-switch page-walk cost. rdi (pml4) is kept only for
-@@ -75,7 +84,11 @@
+@@ -52,6 +62,33 @@
+ "#
+ );
+ 
++
++core::arch::global_asm!(
++    r#"
++    .section .text
++    .global enter_user_iretq_full
++enter_user_iretq_full:
++    // SysV: rdi=pml4 rsi=entry rdx=stack rcx=start_arg r8=r8 r9=r9 [rsp+8]=r12
++    mov r10, r8          // save r8
++    mov r11, r9          // save r9
++    mov rax, [rsp+8]     // r12 (7th arg)
++    mov rdi, rcx         // rdi = start_arg
++    test rdi, rdi
++    jnz 8f
++    mov rdi, rdx         // main image: rdi = rsp
++8:
++    mov r8, r10          // restore r8
++    mov r9, r11          // restore r9
++    mov r12, rax         // set r12
++    push 0x1b
++    push rdx
++    push 0x202
++    push 0x23
++    push rsi
++    iretq
++"#
++);
++
+ /// Build a user address space containing `image` mapped at its link addresses,
+ /// plus a user stack. Returns (PML4 physical address, entry point).
+ /// Build an address space by copying caller-provided segments. Mechanism only:
+@@ -75,7 +112,11 @@
      let pml4 = paging::new_kernel_space();
      let span = end - base;
      let frames = ((span + PAGE - 1) / PAGE) as usize;
@@ -96,7 +138,7 @@
      unsafe { core::ptr::write_bytes(phys as *mut u8, 0, frames * PAGE as usize) };
      for s in segs {
          let dst = (phys + (s.vaddr - base)) as *mut u8;
-@@ -99,25 +112,41 @@
+@@ -99,25 +140,41 @@
  }
  
  pub fn build(image: &[u8]) -> Option<(u64, u64)> {
@@ -145,7 +187,7 @@
      let stack_frames = USER_STACK_PAGES as usize;
      let stack_phys = pmm::alloc_contiguous(stack_frames)?;
      paging::map_range(
-@@ -128,5 +157,84 @@
+@@ -128,5 +185,84 @@
          PTE_PRESENT | PTE_WRITE | PTE_USER,
      );
  
@@ -256,4 +298,28 @@
 # * src/syscall.rs: SYS_SUP_MMAP=135 (map fresh zeroed RW frames at a VA in a
 #   supervised task; READ=PRESENT must be set); SYS_SUP_SETFS=136 (set %fs base);
 #   SYS_SUP_THREAD=137 (create a guest thread).
+# ============================================================================
+
+# ============================================================================
+# Additional easyos kernel additions (local fork /tmp/kbuild2) — 2nd summary
+# (this round added): real FreeBSD+NetBSD Go completion on easyos.
+#
+# * sched/ipc_block.rs: sup_thread_create_full(guest,entry,stack_top,arg,tls,r8,r9,r12)
+#   — create a guest thread AND seed its initial GPRs r8/r9/r12. NetBSD's lwp_tramp
+#   reads mp=R8, g=R9, fn=R12 on entry (not %rdi), so these must be set before the
+#   thread's first instruction.
+# * sched.rs: Task.init_r8/init_r9/init_r12; enter path passes them to the full entry.
+# * arch/x86_64/user.rs: enter_user_iretq_full(pml4,entry,rsp,arg,r8,r9,r12) — like
+#   enter_user_iretq but also loads r8/r9/r12 (r12 via [rsp+8]) before iretq; keeps
+#   %rdi=start_arg for spawned threads (Go mstart reads m* from %rdi).
+# * syscall.rs + idt.rs: dispatch6(num,a0..a3,a4=f.r8,a5=f.r9) — the shim now forwards
+#   r8/r9 so SYS_SUP_THREAD=137 can receive (tid,entry,rsp,r12,r8,r9).
+# * easyos backend services guest threads ROUND-ROBIN (see FINDINGS): the key fix that
+#   let Go's multiple m-threads all make progress (wait_notify consumes ALL pending
+#   notification bits, so servicing only one tid starves the rest).
+#
+# NetBSD sigprocmask(293 __sigprocmask14), getcontext/setcontext(307/308) mappings were
+# also added in the unixulator translate core (distro/netbsd.rs), and getcontext now
+# fills the ucontext gregs (Action::GetcontextFill) — without it Go's wrapper hits its
+# `MOVL $0xf1,0xf1` failure stub.
 # ============================================================================

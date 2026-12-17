@@ -772,6 +772,11 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
 
             crate::guest::Op::LwpCondBroadcast => Action::Return(0),
             crate::guest::Op::Schedctl => Action::Return((-1i64) as u64),
+            crate::guest::Op::GetcontextN => {
+                // NetBSD getcontext(307) fills a ucontext; setcontext(308) restores one
+                // (we no-op it — signal return is handled by the trampoline).
+                if regs.nr == 307 { Action::GetcontextFill(regs.a[0]) } else { Action::Return(0) }
+            }
             crate::guest::Op::Getsetcontext => {
                 // getsetcontext(flag, arg). libc_init calls GETCONTEXT(&uc) to read the
                 // stack bounds (uc_stack) and signal mask before curthread is established.

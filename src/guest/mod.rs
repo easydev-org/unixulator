@@ -61,6 +61,8 @@ pub enum Op {
     /// GETCONTEXT to learn the stack bounds + signal mask before curthread exists;
     /// failing it sends libc down an error path that calls ___errno with curthread==NULL.
     Getsetcontext,
+    /// NetBSD getcontext(uc)/setcontext(uc) (sys 307/308): fill/no-op a ucontext.
+    GetcontextN,
     /// illumos memcntl(addr,len,cmd,arg,...): best-effort success (no-op).
     Memcntl,
     /// illumos sysconfig(name): return a system-config scalar (phys pages, pagesize, ...).
