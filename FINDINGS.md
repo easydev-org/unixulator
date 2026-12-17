@@ -1773,3 +1773,39 @@ The base-linux ptrace supervisor adds ~2x syscall latency per syscall. The
 base-linux + linuxserver arm (running the same linuxserver over emulated
 TCB/VSpace/Frame primitives in easyrt linux.rs) is not yet wired; ptrace -
 -translate mode hangs in the fork/exec phase.
+
+## linuxserver optimization round 1 (2026-12): event loop + lazy VMAs + frame pool
+
+Kernel 2556188 (XSAVE init, FPU defaults), linuxserver 0a20da3. Same bench guest
+(100k getpid, 50k write(/dev/null), 1500 open/read/close, 30 fork+exec+wait4,
+8x mmap+touch 2 MiB, 100M-iter CPU loop), all checksums equal:
+
+| phase | native | QEMU/KVM Linux VM | easyos+lsrv before | easyos+lsrv after |
+|---|---|---|---|---|
+| syscall | 12.5 ms | 12.9 ms | 340 ms | 390 ms |
+| write | 7.5 ms | 7.4 ms | 170 ms | 200 ms |
+| file | 3.7 ms | 1.8 ms | 20 ms | 20 ms |
+| forkexec | 6.4 ms | 2.5 ms | 140 ms | 20 ms |
+| mmap | 1.6 ms | 5.3 ms | 230 ms | 170-190 ms |
+| cpu | 360 ms | 362 ms | 365 ms | 370 ms |
+| total | 392 ms | 394 ms | ~1.32 s | ~1.19 s |
+
+Optimizations in 0a20da3:
+- event loop: drain notifications non-blocking; only block in wait_notify when no
+  task is parked (removed polling + per-syscall yield; slightly worse syscall
+  number because the non-blocking notify_try adds one syscall when a task IS
+  parked; total improved via other items).
+- lazy memory: ELF/stack/brk/mmap/exec register VMAs; pages materialise on first
+  fault; a fault populates a 32-page window of the VMA. munmap/exec walk only
+  existing pages.
+- frame recycling pool (zero on reuse): per-page OBJ_DESTROY walked all page
+  tables on unmap/exit and cost more than allocating; pooled frames + lazy exec
+  cut fork+exec from 140 ms to 20 ms and mmap from 230 to ~180 ms.
+- COW fork was attempted (RO remap + fault-time copy) but broke forked children
+  (stale TLB after VSPACE_PROTECT on the parent; needs kernel-side TLB
+  invalidation for remote/current VSpace protection); reverted to pooled eager
+  copy.
+
+Still syscall-bound (~2-3.5 us/syscall vs 0.12 us native); next gains need
+kernel mechanisms: batch VSpace map/unmap, cheap Frame reclaim / VSpace clone,
+kernel-side syscall fast path, higher-resolution clock page.
