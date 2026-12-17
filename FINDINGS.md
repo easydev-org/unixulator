@@ -1262,3 +1262,21 @@ scheduler/GC need real futex + thread (clone) semantics, which the easyos backen
 yet provide (clone/create-thread, futex wait/wake). That is the next bounded block for Go
 distro binaries on easyos; OpenBSD cat (C static-PIE) already runs+exits cleanly and is the
 PASS gate. base-linux stays 6/6.
+
+## Linux/Alpine redirection: narrowed (pre-existing, commit c1cc38f) (2026-12)
+
+The 'redirection write+read' failure (`sh -c 'echo X > /tmp/o; cat /tmp/o'`) is NOT in the
+write path: `echo X > /tmp/o` correctly writes the file into the rootfs (verified contents),
+and a DIRECT `unixulator ... busybox cat /tmp/o` re-reads it correctly. It fails only when
+`cat` runs as a command inside busybox `sh -c`:
+  - busybox sh resolves `cat` by PATH, execve's it; the trace shows
+    `execve(path) ; execve(a0=0)` (a second probe with a NULL path), after which busybox
+    falls back to running the command in-process.
+  - the subsequent open of the file returns -ENOSYS (-38), so cat reports "can't open".
+  - notably the -38 open's entry does NOT pass through the fd_passthrough `[oa]` hook even
+    though its nr is 2 (a linux open must be handled, not -ENOSYS), so it is being routed
+    differently for the exec'd/fallback child than for the directly-invoked binary.
+Traced to an open(2) returning ENOSYS in busybox's in-process command fallback after a
+failed execve(a0=NULL). This is a userspace-rootfs + busybox-fork/exec coherence issue in
+the Linux/Alpine harness, orthogonal to (and predating) the BSD/illumos translation work.
+Everything else on base-linux passes (BSD 4 + illumos = 6/6); Linux/Alpine 9/10.
