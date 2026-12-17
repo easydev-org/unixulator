@@ -54,6 +54,12 @@ pub enum Action {
     /// illumos MAP_ALIGN anonymous mmap: over-map `len`+`align` at addr=0, then trim to an
     /// `align`-aligned `len`-byte region (Linux has no MAP_ALIGN). Args: (len, prot, lflags, align).
     MmapAlign(u64, u64, u64, u64),
+    /// illumos brk: run Linux brk(arg) but translate its return to illumos semantics.
+    /// illumos `brk(0)` returns the current break; `brk(nva)` returns **0 on success**
+    /// (or -1/errno on failure), unlike Linux which returns the new break. libc's
+    /// `_sbrk_unlocked` does `test rax,rax; jne fail`, so a nonzero success return is
+    /// misread as failure. The backend converts Linux's return at syscall-exit.
+    BrkIllumos(u64),
     /// illumos mmapobj: map the ELF object in host fd `hfd` into the guest (one anonymous
     /// region spanning its vaddr range, filled from the file), write mmapobj_result_t[] at
     /// `res_ptr` and the entry count at `n_ptr`. Handled by the backend at syscall-exit.

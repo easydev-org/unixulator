@@ -366,6 +366,22 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
     /// rootfs is unset or the path is relative.
     fn reroot(&self, path: &[u8]) -> Vec<u8> { remap_path(self.rootfs.as_deref(), path) }
 
+    /// Convert a Linux amd64 `struct stat` (144B) into the guest ABI's layout.
+    /// Most guests share the Linux layout (Linux itself, NetBSD is close); FreeBSD,
+    /// OpenBSD and illumos differ and need explicit field remapping.
+    fn stat_bytes(&self, st: &[u8; 144]) -> Vec<u8> {
+        let n = self.guest.name();
+        if n.eq_ignore_ascii_case("freebsd") {
+            linux_stat_to_freebsd(st).to_vec()
+        } else if n.eq_ignore_ascii_case("openbsd") {
+            linux_stat_to_openbsd(st).to_vec()
+        } else if n.eq_ignore_ascii_case("illumos") {
+            linux_stat_to_illumos(st).to_vec()
+        } else {
+            st.to_vec()
+        }
+    }
+
     /// Read a NUL-terminated path from guest memory (bounded).
     fn read_path<T: Trap>(trap: &mut T, addr: u64) -> Vec<u8> {
         let mut out = Vec::new();
@@ -488,6 +504,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let mut flags = regs.a[1] as i32;
                 if self.guest.name().eq_ignore_ascii_case("freebsd") { flags = freebsd_open_flags_to_linux(flags); }
                 let path = Self::read_path(trap, path_ptr);
+                if trace_on!("UX_OPEN") { #[cfg(feature="std")] eprintln!("[open] ptr={:#x} fl={:#x} {}", path_ptr, flags, String::from_utf8_lossy(&path)); }
                 let r = self.fs.open(&path, flags);
                 match r {
                     Ok(hfd) => Action::Return(self.map_in(hfd)),
@@ -693,6 +710,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Action::Syscall(10, [regs.a[0], regs.a[1], prot, regs.a[3], regs.a[4], regs.a[5]])
             }      // Linux mprotect
             crate::guest::Op::Memcntl => Action::Return(0),
+            crate::guest::Op::LwpCondBroadcast => Action::Return(0),
+            crate::guest::Op::Schedctl => Action::Return((-1i64) as u64),
             crate::guest::Op::LwpPrivate => {
                 // lwp_private(cmd, arg): 0=_LWP_SETPRIVATE(%fs=arg), 1=_LWP_GETPRIVATE(return %fs).
                 let cmd = regs.a[0];
@@ -785,7 +804,15 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Action::Syscall(228, a)
             }
             crate::guest::Op::Getrandom => Action::Syscall(318, regs.a),    // Linux getrandom
-            crate::guest::Op::Brk => Action::Syscall(12, regs.a),           // Linux brk
+            crate::guest::Op::Brk => {
+                if self.guest.name().eq_ignore_ascii_case("illumos") {
+                    // illumos brk returns 0 on success; Linux returns the new break.
+                    // Emit a Linux brk, then convert the return at syscall-exit.
+                    Action::BrkIllumos(regs.a[0])
+                } else {
+                    Action::Syscall(12, regs.a)         // Linux brk
+                }
+            }
             crate::guest::Op::Munmap => Action::Syscall(11, regs.a),        // Linux munmap
             // Foreign exit: re-issue as Linux exit_group so the kernel tears down all
             // threads after finishing (no abrupt SIGKILL race). Native Linux never
@@ -818,18 +845,8 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         let mut st = [0u8; 144];
                         match self.fs.fstat(hfd, &mut st) {
                             Ok(()) => {
-                                if self.guest.name().eq_ignore_ascii_case("freebsd") {
-                                    let fb = linux_stat_to_freebsd(&st);
-                                    trap.write_mem(stat_ptr, &fb);
-                                } else if self.guest.name().eq_ignore_ascii_case("openbsd") {
-                                    let ob = linux_stat_to_openbsd(&st);
-                                    trap.write_mem(stat_ptr, &ob);
-                                } else if self.guest.name().eq_ignore_ascii_case("illumos") {
-                                    let il = linux_stat_to_illumos(&st);
-                                    trap.write_mem(stat_ptr, &il);
-                                } else {
-                                    trap.write_mem(stat_ptr, &st);
-                                }
+                                let out = self.stat_bytes(&st);
+                                trap.write_mem(stat_ptr, &out);
                                 Action::Return(0)
                             }
                             Err(e) => Action::Return(e as u64),
@@ -858,9 +875,10 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let path_ptr = regs.a[0];
                 let stat_ptr = regs.a[1];
                 let path = self.reroot(&Self::read_path(trap, path_ptr));
+                if trace_on!("UX_STAT") { #[cfg(feature="std")] eprintln!("[stat] {}", String::from_utf8_lossy(&path)); }
                 let mut st = [0u8; 144];
                 match self.fs.stat(&path, &mut st) {
-                    Ok(()) => { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                    Ok(()) => { let out = self.stat_bytes(&st); trap.write_mem(stat_ptr, &out); Action::Return(0) }
                     Err(e) => Action::Return(e as u64),
                 }
             }
@@ -885,7 +903,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let _ = (hdirfd, flags);
                 let mut st = [0u8; 144];
                 match self.fs.stat(&path, &mut st) {
-                    Ok(()) => { trap.write_mem(stat_ptr, &st); Action::Return(0) }
+                    Ok(()) => { let out = self.stat_bytes(&st); trap.write_mem(stat_ptr, &out); Action::Return(0) }
                     Err(e) => Action::Return(e as u64),
                 }
             }

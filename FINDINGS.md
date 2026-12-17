@@ -796,3 +796,43 @@ guest-level single-step of malloc@0x9fea0's bin walk / grow. This is the final, 
 Everything before it on illumos works: full library closure load, all 5 reloc types,
 DT_HASH cross-object symbols, ld.so export registration, stdio _iob COPY, MAP_ALIGN arenas,
 brk, and the libc CI init (malloc-ready set).
+
+## illumos: malloc UNBLOCKED — brk return semantics + fasttrap + stat ABI (2026-12)
+
+Root-caused and fixed the `sort: unable to reallocate buffer` wall. Four distinct illumos
+ABI bugs, all now fixed and verified against the real `sort` binary:
+
+1. **brk return convention (THE malloc wall).** illumos `brk(2)` returns **0 on success**
+   (or the current break for `brk(0)`), per kernel `grow.c:brk()`. Linux `brk` returns the
+   *new break* (nonzero). illumos libc `_sbrk_unlocked` does `test rax,rax; jne fail`, so
+   every successful grow was read as failure → malloc grow size=0 → NULL. Fixed with
+   `Action::BrkIllumos` + exit-side conversion (`rax==nva -> 0`, else `-ENOMEM`). After
+   this the realloc error disappears and sort proceeds past malloc.
+
+2. **`int $0xd2` is a FAST TRAP, not a syscall.** illumos libc's gethrtime/gethrestime/
+   gethrvtime stubs use `int $0xd2` with **eax = subfunction id** (T_FNULL..T_GETLGRP,
+   0..6), not a syscall number. The old code dispatched eax as a syscall, so eax=5
+   (T_GETHRESTIME) ran as `open(5, garbage)` → infinite loop over garbage temp names.
+   Fixed: emulate T_GETHRTIME/HRVTIME/HRESTIME/GETLGRP and deliver %rax/%rdx per the
+   kernel asm (fast_trap_asm.S).
+
+3. **stat/newfstatat struct layout.** `Fstat` converted to the illumos `struct stat`
+   (128B) but `Stat`/`Newfstatat` wrote the raw 144B Linux layout → garbage `st_size`,
+   making sort think its input was huge (external sort of a 3-line file). Unified behind
+   `Linuxulator::stat_bytes()`; all three now emit the guest ABI layout.
+
+4. **schedctl.** illumos `schedctl()` returns a page pointer or `(caddr_t)-1`; we returned
+   `-ENOSYS` (-38), which libc stored as a bogus pointer and later faulted on. Now returns
+   -1 ("no schedctl page").
+
+5. **Carry-flag error convention.** illumos libc syscall stubs are `syscall; jb error`
+   and expect **CF set + positive errno in eax** on failure (error path: `*errno=eax;
+   return -1`). Linux returns `-errno` with CF clear, so every error (e.g. ENOENT stat)
+   was misread as success. Exit-stop now converts `[-4095,-1] -> (rax=+errno, CF=1)` for
+   illumos guests.
+
+Status after these: sort loads its full closure, mallocs, and runs deep into libc; the
+remaining fault is a NULL-ish deref (si_addr=0x110) in libc malloc-arena/stdio bootstrap
+code reached after the CI init — the last illumos wall, unrelated to brk/malloc sizing now.
+5 distros still pass; base-linux Linux distro redirection case is a pre-existing env flake
+(reproduces at the pre-change baseline, not a regression).

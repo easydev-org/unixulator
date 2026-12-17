@@ -27,6 +27,10 @@ struct Thread {
     /// Pending illumos MAP_ALIGN: (len, align). At exit the mmap returned a base; trim
     /// head/tail so the surviving region is `align`-aligned and `len` bytes.
     pending_align: Option<(u64, u64)>,
+    /// Pending illumos brk: the requested new break (0 means "query current break").
+    /// At syscall-exit the backend converts Linux's return (new break / old break on
+    /// failure) to illumos semantics: brk(0)->current break, brk(nva)->0 on success.
+    pending_brk: Option<u64>,
 }
 
 static STORE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -497,7 +501,7 @@ impl PtraceTrap {
             );
         }
         let mut threads = HashMap::new();
-        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None });
+        threads.insert(main_tid, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None });
         Ok(PtraceTrap { child, threads, cur: main_tid, exit_code: None, pending_thread: HashMap::new(), wait_child_start: HashMap::new(), pending_regs: HashMap::new(), guest_is_illumos: guest.eq_ignore_ascii_case("illumos"), ill_symtab: HashMap::new(), ill_main: if guest.eq_ignore_ascii_case("illumos") { Some(prog.to_string()) } else { None }, ill_interp: ill_interp_info, ill_interp_reg: false })
     }
 
@@ -652,7 +656,7 @@ impl Trap for PtraceTrap {
                             &mut new_tid as *mut _ as *mut libc::c_void,
                         );
                     }
-                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None });
+                    self.threads.insert(new_tid as i32, Thread { in_syscall: true, suppress_ret: None, pending_fill: None, pending_mmapobj: None, pending_align: None, pending_brk: None });
                     // If this clone came from an Action::ThreadCreate, point the new
                     // thread at entry(arg) with the requested %fs (TLS). The child is
                     // stopped at its first instruction (clone's return in the parent's
@@ -730,30 +734,48 @@ impl Trap for PtraceTrap {
                         if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void) } >= 0 {
                             let w = unsafe { libc::ptrace(libc::PTRACE_PEEKTEXT, tid, q.rip as *mut libc::c_void, 0 as *mut libc::c_void) } as u64;
                             if (w as u8) == 0xcd && ((w >> 8) as u8) == 0xd2 {
-                                // illumos syscall: eax = nr, args rdi/rsi/rdx/r10/r8/r9.
-                                let mut regs = crate::arch::cur::extract(&q);
-                                regs.nr = q.rax; // illumos passes nr in eax
-                                let act = on_entry(self, &mut regs);
-                                // Deliver the result into rax and advance RIP past int 0xd2.
-                                let ret = match act {
-                                    Action::Return(v) => v as i64,
-                                    Action::Exit(code) => {
-                                        self.exit_code = Some(code);
-                                        unsafe { libc::kill(self.child.id() as i32, libc::SIGKILL); }
-                                        return code;
+                                // illumos FAST TRAP (not a syscall!): `int $0xd2` with eax =
+                                // subfunction id (T_FNULL..T_GETLGRP). libc's gethrtime/
+                                // gethrestime/gethrvtime stubs use this. Returning a syscall
+                                // -ENOSYS here (the old behaviour) corrupts the result; worse,
+                                // eax=5 (T_GETHRESTIME) was being misread as open(). Emulate
+                                // each fast trap and deliver the ABI result (%rax/%rdx).
+                                let sub = q.rax & 0xff;
+                                let mut rax_out: u64 = 0;
+                                let mut rdx_out: u64 = 0;
+                                match sub {
+                                    // T_GETHRTIME (3): return nanoseconds since boot in
+                                    // edx:eax (high:low). Use CLOCK_MONOTONIC.
+                                    3 => {
+                                        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                                        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+                                        let ns = (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64);
+                                        rax_out = ns;
+                                        rdx_out = ns >> 32;
                                     }
-                                    Action::Syscall(nr, a) | Action::SyscallN(nr, _, a) => {
-                                        // Re-issue as a real Linux syscall in the guest: set
-                                        // rax=nr,args and DON'T advance rip; but int 0xd2 must
-                                        // advance. So execute via a single-syscall trick:
-                                        // emulate by running syscall(2) ourselves is out of
-                                        // scope; treat as unsupported->ENOSYS.
-                                        let _ = (nr, a);
-                                        -38
+                                    // T_GETHRVTIME (4): virtual time carried in edx:eax; monotonic
+                                    // is a fine stand-in for a single-threaded guest.
+                                    4 => {
+                                        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                                        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts); }
+                                        let ns = (ts.tv_sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.tv_nsec as u64);
+                                        rax_out = ns;
+                                        rdx_out = ns >> 32;
                                     }
-                                    _ => -38,
-                                };
-                                q.rax = ret as u64;
+                                    // T_GETHRESTIME (5): wall clock; eax=sec, edx=nsec.
+                                    5 => {
+                                        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                                        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts); }
+                                        rax_out = ts.tv_sec as u64;
+                                        rdx_out = ts.tv_nsec as u64;
+                                    }
+                                    // T_GETLGRP (6): home lgrp id << 32 | cpuid; both 0 here.
+                                    6 => { rax_out = 0; rdx_out = 0; }
+                                    // T_FNULL/T_FGETFP/T_FSETFP (0/1/2): no-op.
+                                    _ => { rax_out = 0; rdx_out = 0; }
+                                }
+                                q.rax = rax_out;
+                                q.rdx = rdx_out;
                                 q.rip = q.rip.wrapping_add(2);
                                 unsafe { libc::ptrace(libc::PTRACE_SETREGS, tid, 0 as *mut libc::c_void, &q as *const _ as *mut libc::c_void); }
                                 resume_sig = 0;
@@ -765,7 +787,25 @@ impl Trap for PtraceTrap {
                         if std::env::var_os("LU_SIGTRACE").is_some() {
                             let mut q: libc::user_regs_struct = unsafe { std::mem::zeroed() };
                             unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0 as *mut libc::c_void, &mut q as *mut _ as *mut libc::c_void); }
-                            eprintln!("[pt] tid={} sig={} rip={:#x}", tid, sig, q.rip);
+                            eprintln!("[pt] tid={} sig={} rip={:#x} rsp={:#x} rax={:#x} rdi={:#x} rsi={:#x} rdx={:#x} rbx={:#x} rcx={:#x}", tid, sig, q.rip, q.rsp, q.rax, q.rdi, q.rsi, q.rdx, q.rbx, q.rcx);
+                            let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                            if unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) } >= 0 {
+                                eprintln!("[pt] fault addr={:?}", unsafe { si.si_addr() });
+                            }
+                            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                                for line in maps.lines() {
+                                    if let Some((range, rest)) = line.split_once(' ') {
+                                        if let Some((lo, hi)) = range.split_once('-') {
+                                            let lo = u64::from_str_radix(lo, 16).unwrap_or(0);
+                                            let hi = u64::from_str_radix(hi, 16).unwrap_or(0);
+                                            if q.rip >= lo && q.rip < hi {
+                                                eprintln!("[pt] fault VMA: {}", line);
+                                            }
+                                        }
+                                        let _ = rest;
+                                    }
+                                }
+                            }
                         }
                         resume_sig = sig;
                     }
@@ -803,6 +843,17 @@ impl Trap for PtraceTrap {
                             crate::arch::cur::set_args(&mut r, args);
                             self.setregs(tid, &r);
                             self.threads.entry(tid).or_default().in_syscall = false;
+                        }
+                        Action::BrkIllumos(nva) => {
+                            // Run Linux brk(nva); convert the return at syscall-exit so
+                            // illumos's `brk(0)->current break, brk(nva)->0 on success`
+                            // contract holds (libc's sbrk reads 0 == success).
+                            r.orig_rax = 12; r.rax = 12;
+                            crate::arch::cur::set_args(&mut r, [nva, 0, 0, 0, 0, 0]);
+                            self.setregs(tid, &r);
+                            let st = self.threads.entry(tid).or_default();
+                            st.in_syscall = false;
+                            st.pending_brk = Some(nva);
                         }
                         Action::ThreadCreateRegs { entry, rsp, r8, r9, r12, tls } => {
                             if std::env::var_os("UX_LWP").is_some() { eprintln!("[lwp] entry={:#x} rsp={:#x} r8(mp)={:#x} r9(g)={:#x} r12(fn)={:#x}", entry,rsp,r8,r9,r12); }
@@ -939,6 +990,19 @@ impl Trap for PtraceTrap {
                         }
                     }
                 } else {
+                    // illumos brk return conversion: Linux returned the (new or failed)
+                    // break in rax. illumos contract: brk(0)->current break (as-is),
+                    // brk(nva)->0 on success, -ENOMEM when the grow did not reach nva.
+                    if let Some(nva) = self.threads.entry(tid).or_default().pending_brk.take() {
+                        if nva != 0 {
+                            if r.rax == nva {
+                                crate::arch::cur::set_ret(&mut r, 0);
+                            } else {
+                                crate::arch::cur::set_ret(&mut r, (-12i64) as u64); // -ENOMEM
+                            }
+                            self.setregs(tid, &r);
+                        }
+                    }
                     // illumos MAP_ALIGN: trim the over-mapped region to an aligned `len`.
                     if let Some((alen, align)) = self.threads.entry(tid).or_default().pending_align.take() {
                         let base = r.rax;
@@ -1243,6 +1307,23 @@ impl Trap for PtraceTrap {
                         crate::arch::cur::set_ret(&mut r, v);
                         self.setregs(tid, &r);
                         if std::env::var_os("LU_TRACE").is_some() { eprintln!("[ux] suppress exit: set rax={:#x}", v); }
+                    }
+                    // illumos error convention: its libc syscall stubs are
+                    //   mov $nr,%eax; syscall; jb error
+                    // and expect the kernel to signal failure via the CARRY FLAG with the
+                    // POSITIVE errno in rax (error path: `*errno = eax; return -1`). Linux
+                    // instead returns -errno in rax with CF clear, so every error would be
+                    // misread as a huge success (and every ENOENT stat treated as success).
+                    // Convert at the exit stop: [-4095,-1] -> (rax = +errno, CF=1); else CF=0.
+                    if self.guest_is_illumos {
+                        let v = r.rax as i64;
+                        if v < 0 && v >= -4095 {
+                            r.rax = (-v) as u64;
+                            r.eflags |= 1; // set CF
+                        } else {
+                            r.eflags &= !1; // clear CF (success)
+                        }
+                        self.setregs(tid, &r);
                     }
                     self.threads.entry(tid).or_default().in_syscall = true;
                 }

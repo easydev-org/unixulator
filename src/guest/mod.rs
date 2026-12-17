@@ -49,6 +49,9 @@ pub enum Op {
     LwpPrivate,
     /// illumos lwp_mutex/cond ops: single-threaded => success no-op.
     LwpCondBroadcast,
+    /// illumos schedctl(): returns a per-lwp page pointer, or (caddr_t)-1 on failure.
+    /// We have no schedctl page, so return -1 (callers treat it as "not available").
+    Schedctl,
     /// illumos memcntl(addr,len,cmd,arg,...): best-effort success (no-op).
     Memcntl,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).
