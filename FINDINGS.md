@@ -1740,3 +1740,36 @@ non-current address spaces + 256 FRAME_MAP VA slots; VSpace/Frame ownership and
 reclaim; shared-VSpace threads / initial full register frame / clock page /
 wait status / GET_TLS). The server works around #9 with the in-guest
 trampoline and #10 by running one guest per VSpace until the kernel fixes it.
+
+## Kernel #15 (XSAVE init) fixed; Debian jq/rg/gzip run on easyos + linuxserver; 4-way bench
+
+Kernel `2556188` initialises new-task FPU/XSAVE state (FCW=0x037f, MXCSR=0x1f80,
+XSTATE_BV=0x7), closing easy-os-kernel#15. With kernel `2556188` + linuxserver
+(`3ed74be` + persistent frame cache, wait4 loop fix, clock page ms, yield idle):
+
+- Debian trixie `jq -n '{a:(1+2),b:"easyos"}'` on easyos prints `{"a":3,"b":"easyos"}`.
+- Debian `rg --version` prints `ripgrep 14.1.1 features:+pcre2 ... PCRE2 10.43`.
+- Debian `gzip -c bench.dat` emits a valid gzip stream.
+- Two-phase test script PASS (static guest + dash -> fork/exec cat).
+
+4-way raw-syscall benchmark (`tests/easyos/bench/bench.c`, 100k getpid, 50k
+write(/dev/null), 1500 open/read/close, 30 fork+exec+wait4, 8x mmap+touch 2 MiB,
+100M-iter CPU loop; same `chk` on every arm; ns):
+
+| phase | native | QEMU/KVM Linux VM | QEMU/KVM easyos+lsrv | base-linux ptrace (native mode) |
+|---|---|---|---|---|
+| syscall | 12.3 ms | 12.9 ms | 360 ms | 2098 ms |
+| write | 7.6 ms | 7.4 ms | 175 ms | 1105 ms |
+| file | 3.7 ms | 1.8 ms | 20 ms | 104 ms |
+| forkexec | 6.4 ms | 2.5 ms | 160 ms | 13.5 ms |
+| mmap | 1.6 ms | 5.3 ms | 240 ms | 2.7 ms |
+| cpu | 360 ms | 362 ms | 365 ms | 362 ms |
+| total | 392 ms | 394 ms | 1.32 s | 3.69 s |
+
+Notes: easyos guest clock is 100 Hz so per-phase numbers are multiples of 10 ms
+(quantisation); easyos is ~3.4x native total, dominated by syscall-bound phases
+(each guest syscall = trap -> server wakeup -> trap frame map/copy -> resume).
+The base-linux ptrace supervisor adds ~2x syscall latency per syscall. The
+base-linux + linuxserver arm (running the same linuxserver over emulated
+TCB/VSpace/Frame primitives in easyrt linux.rs) is not yet wired; ptrace -
+-translate mode hangs in the fork/exec phase.
