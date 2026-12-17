@@ -66,6 +66,15 @@ fn main(){
     writeln!(f,"pub static GUEST: &[u8] = &[{}];", g.iter().map(|b|b.to_string()).collect::<Vec<_>>().join(",")).unwrap();
     let o=b"PRETTY_NAME=\"Alpine Linux (easyos)\"\nID=alpine\nVERSION_ID=3.20.3\n";
     writeln!(f,"pub static OS_RELEASE: &[u8] = &[{}];", o.iter().map(|b|b.to_string()).collect::<Vec<_>>().join(",")).unwrap();
+
+    writeln!(f, "pub static GUEST_ABI: &str = \"linux\";").unwrap();
+    writeln!(f, "pub static GUEST_USE_CF: bool = false;").unwrap();
+    writeln!(f, "pub static GUEST_ARGV: &[u8] = b\"/bin/guest\\0\";").unwrap();
+    writeln!(f, "pub static GUEST_STDIN: &[u8] = &[];").unwrap();
+
+    if let Ok(c) = std::fs::read(std::env::var("CAT_ELF").unwrap_or_default()) {
+        writeln!(f, "pub static CAT_BIN: &[u8] = &[{}];", c.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")).unwrap();
+    } else { writeln!(f, "pub static CAT_BIN: &[u8] = &[];").unwrap(); }
 }
 EOF
 ( cd "$WORK" && GUEST_ELF="$WORK/guest.elf" cargo build --release --target x86_64-unknown-none ) 2>&1 | grep -E '^error|Finished' | tail -2
