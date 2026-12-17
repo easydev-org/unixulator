@@ -864,6 +864,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             crate::guest::Op::Getppid => Action::Syscall(110, [0; 6]),
             crate::guest::Op::Getuid => Action::Syscall(102, [0; 6]),
+            crate::guest::Op::Setuid => Action::Return(0),
             crate::guest::Op::Geteuid => Action::Syscall(107, [0; 6]),
             crate::guest::Op::Getgid => Action::Syscall(104, [0; 6]),
             crate::guest::Op::Getegid => Action::Syscall(108, [0; 6]),
@@ -1216,6 +1217,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             #[cfg(feature="std")]
             crate::guest::Op::Ioctl => {
                 let gfd = regs.a[0];
+                if trace_on!("UX_IOCTL") { #[cfg(feature="std")] eprintln!("[ioctl] fd={} req={:#x} arg={:#x}", gfd, regs.a[1], regs.a[2]); }
                 match self.host_fd(gfd) {
                     Some(hfd) => {
                         // SAFETY: raw ioctl(2) with a swapped fd; arg pointer unchanged

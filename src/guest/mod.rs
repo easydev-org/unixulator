@@ -39,6 +39,8 @@ pub enum Op {
     /// getpid/gettid-like identity calls (return the supervisor's is close enough for
     /// many guests; can be virtualised later).
     Getpid, Getppid, Getuid, Geteuid, Getgid, Getegid, Getlogin,
+    /// setuid/setgid/setreuid/setregid/setegid: best-effort success (single-user guest).
+    Setuid,
     /// mprotect(addr,len,prot): re-issue as Linux mprotect(10).
     Mprotect,
     /// getcwd(buf,len): fill with "/" and return it.

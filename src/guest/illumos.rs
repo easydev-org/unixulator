@@ -20,7 +20,7 @@ mod n {
     pub const MMAP: u64 = 115; pub const MUNMAP: u64 = 117; pub const FTRUNCATE: u64 = 130;
     pub const FSYNC: u64 = 58; pub const OPENAT: u64 = 68; pub const FSTATAT: u64 = 66;
     pub const CLOCK_GETTIME: u64 = 191; pub const SYSTEMINFO: u64 = 139; pub const MEMCNTL: u64 = 131;
-    pub const STAT: u64 = 18; pub const LSTAT: u64 = 88; pub const GETPID: u64 = 20;
+    pub const STAT: u64 = 18; pub const LSTAT: u64 = 88; pub const GETPID: u64 = 20; pub const GETUID: u64 = 24; pub const SETUID: u64 = 23; pub const SETEGID: u64 = 136; pub const SETREUID: u64 = 202; pub const SETREGID: u64 = 203;
     pub const GETGID: u64 = 47; pub const GETDENTS: u64 = 81; pub const READLINK: u64 = 90;
     pub const GETRANDOM: u64 = 126; pub const GETCWD: u64 = 229; pub const RESOLVEPATH: u64 = 209; pub const MMAPOBJ: u64 = 127; pub const LWP_PRIVATE: u64 = 166;
     pub const SCHEDCTL: u64 = 206;
@@ -71,6 +71,8 @@ impl GuestAbi for Illumos {
             x if x == n::LSTAT => Op::Stat,
             x if x == n::GETPID => Op::Getpid,
             x if x == n::GETGID => Op::Getgid,
+            x if x == n::GETUID => Op::Getuid,
+            x if x == n::SETUID || x == n::SETEGID || x == n::SETREUID || x == n::SETREGID => Op::Setuid,
             x if x == n::GETDENTS => Op::Getdents64,
             x if x == n::PWRITE => Op::Pwrite64,
             x if x == n::BRK => Op::Brk,
