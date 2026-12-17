@@ -95,8 +95,96 @@ index f05c87f..d5ccbad 100644
  
  #[cfg(target_arch = "x86_64")]
  pub(crate) mod x86_64;
+diff --git a/src/arch/riscv64/entry.rs b/src/arch/riscv64/entry.rs
+index 288ae25..21d1030 100644
+--- a/src/arch/riscv64/entry.rs
++++ b/src/arch/riscv64/entry.rs
+@@ -43,10 +43,6 @@ park:
+ 
+     .balign 4
+ trap_vector:
+-    // Preserve the interrupted t0 (x5) BEFORE using any register: stash it in
+-    // sscratch (unused by U-mode; M-mode has it). Using t0 before saving it
+-    // corrupted the user's t0 on every trap (timer preemption / syscall).
+-    csrw sscratch, t0
+     // Swap to the per-task kernel stack ONLY for a U-mode trap (mstatus.MPP==0).
+     // A trap taken in M-mode (idle/schedule) is already on a kernel stack; the
+     // idle task runs on the boot stack whose top == task0.kstack_top, so swapping
+@@ -58,7 +54,6 @@ trap_vector:
+     csrrw sp, mscratch, sp   // U trap: sp<-task kernel top, mscratch<-user sp
+ 1:
+     addi sp, sp, -288
+-    csrrw t0, sscratch, t0   // restore interrupted t0 into t0
+     sd x1,   0(sp)
+     sd x3,  16(sp)
+     sd x4,  24(sp)
+@@ -256,17 +251,10 @@ pub extern "C" fn kmain_rv(dtb_arg: usize) -> ! {
+     // The DTB address must be known BEFORE pmm::init (it walks /memory to size RAM).
+     crate::arch::riscv64::boot::set_dtb(dtb);
+     crate::arch::riscv64::platform::set_dtb(dtb);
+-    // PMM MUST be initialised BEFORE mmu_on(): new_kernel_space() allocates the
+-    // kernel page tables via pmm::alloc_frame(), which before pmm::init() has an
+-    // empty bitmap and falls back to a fixed 0x8020_0000. pmm::init then treats
+-    // that address as free RAM and hands it out (boot untyped / user data),
+-    // overwriting the root page table with garbage (fs_conc: L2 entries became
+-    // random PPNs). With no satp loaded yet, M-mode runs on bare physical
+-    // addresses, so pmm init is safe before the MMU is on.
+-    crate::pmm::init(0);
+-    crate::serial::write_str("[mk-rv] pmm done\n");
+     crate::arch::riscv64::paging::mmu_on();
+     crate::serial::write_str("[mk-rv] Sv39 MMU on\n");
++    crate::pmm::init(0);
++    crate::serial::write_str("[mk-rv] pmm done\n");
+     crate::pmm::report();
+     crate::clock::init(100);
+     crate::object::init_boot_untyped(65536);
+diff --git a/src/arch/riscv64/paging.rs b/src/arch/riscv64/paging.rs
+index b7034dc..303b090 100644
+--- a/src/arch/riscv64/paging.rs
++++ b/src/arch/riscv64/paging.rs
+@@ -118,39 +118,7 @@ pub fn map_identity_range(pml4: u64, from: u64, to: u64) {
+ pub fn map_mmio(pml4: u64, paddr: u64) { map_page(pml4, paddr, paddr, PTE_PRESENT | PTE_WRITE); }
+ pub fn map_mmio_user(pml4: u64, vaddr: u64, paddr: u64) { map_device_user(pml4, vaddr, paddr); }
+ 
+-/// Clear every Sv39 leaf PTE in `pml4` that maps `frame` (L2->L1->L0 walk).
+-/// Returns the number of mappings cleared. Needed so destroying a SharedRegion
+-/// (e.g. a per-read SharedBuffer in concurrent fs clients) does not leave a
+-/// stale user PTE pointing at freed/reused memory and so its VA slot can be
+-/// safely recycled.
+-pub fn unmap_frame(pml4: u64, frame: u64) -> usize {
+-    let want = pte_ppn(frame & !0xfff);
+-    let mut cleared = 0usize;
+-    unsafe {
+-        for i2 in 0..ENTRIES {
+-            let e2 = read_entry(pml4, i2);
+-            if e2 & V == 0 || e2 & (R | W | X) != 0 { continue; }
+-            let l1 = ((e2 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+-            for i1 in 0..ENTRIES {
+-                let e1 = read_entry(l1, i1);
+-                if e1 & V == 0 || e1 & (R | W | X) != 0 { continue; }
+-                let l0 = ((e1 >> 10) & 0x0000_0FFF_FFFF_FFFF) << 12;
+-                for i0 in 0..ENTRIES {
+-                    let e0 = read_entry(l0, i0);
+-                    if e0 & V == 0 { continue; }
+-                    if ((e0 >> 10) & 0x0000_0FFF_FFFF_FFFF) == want {
+-                        write_entry(l0, i0, 0);
+-                        cleared += 1;
+-                    }
+-                }
+-            }
+-        }
+-        if cleared > 0 {
+-            core::arch::asm!("sfence.vma", options(nomem, nostack));
+-        }
+-    }
+-    cleared
+-}
++pub fn unmap_frame(_pml4: u64, _frame: u64) -> usize { 0 }
+ 
+ /// The "CR3" handle: physical address of the L2 top table. Read satp (PPN<<12).
+ pub fn read_cr3() -> u64 {
 diff --git a/src/arch/x86_64/idt.rs b/src/arch/x86_64/idt.rs
-index 56184f4..b7bbd89 100644
+index 56184f4..63f4abb 100644
 --- a/src/arch/x86_64/idt.rs
 +++ b/src/arch/x86_64/idt.rs
 @@ -121,6 +121,8 @@ extern "C" {
@@ -155,7 +243,7 @@ index 56184f4..b7bbd89 100644
      f.rax = r;
  }
  
-@@ -406,7 +425,14 @@ fn page_fault(f: &mut TrapFrame) {
+@@ -406,7 +425,18 @@ fn page_fault(f: &mut TrapFrame) {
      serial::write_str("[mk]   #PF addr=");
      serial::write_hex(cr2);
      if from_user {
@@ -163,6 +251,10 @@ index 56184f4..b7bbd89 100644
 +        serial::write_str(" rip=");
 +        serial::write_hex(f.rip);
 +        serial::write_str(" rbx="); serial::write_hex(f.rbx);
++        serial::write_str(" rdi="); serial::write_hex(f.rdi);
++        serial::write_str(" rsi="); serial::write_hex(f.rsi);
++        serial::write_str(" rax="); serial::write_hex(f.rax);
++        serial::write_str(" rdx="); serial::write_hex(f.rdx);
 +        serial::write_str(" r12="); serial::write_hex(f.r12);
 +        serial::write_str(" r13="); serial::write_hex(f.r13);
 +        serial::write_str(" r14="); serial::write_hex(f.r14);
@@ -172,10 +264,10 @@ index 56184f4..b7bbd89 100644
          // it has one (which may fix memory and resume), else kill only this task.
          sched::fault_current(cr2, f.rip, f.error);
 diff --git a/src/arch/x86_64/paging.rs b/src/arch/x86_64/paging.rs
-index 7935277..66e7863 100644
+index 7935277..71a3721 100644
 --- a/src/arch/x86_64/paging.rs
 +++ b/src/arch/x86_64/paging.rs
-@@ -383,6 +383,30 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
+@@ -383,6 +383,33 @@ pub fn cr3_value(pml4: u64, pcid: u16) -> u64 {
  /// Free an entire user address space: walk non-zero PML4 entries, free the
  /// page-table frames and any 4 KiB leaf frames they map. Skips PML4[0]'s
  /// identity huge pages (not PMM-owned frames) and the shared clock page.
@@ -188,6 +280,7 @@ index 7935277..66e7863 100644
 +    let start: u64 = 0x80_0000_0000;
 +    let end: u64   = 0xA0_0000_0000; // 128 GiB window: covers stack at +0x2000_0000 and mmap
 +    let mut va = start;
++    let mut copied = 0u32;
 +    while va < end {
 +        if let Some(pte) = probe_pte(src_cr3, va) {
 +            if pte & PTE_PRESENT != 0 && pte & PTE_USER != 0 {
@@ -196,10 +289,12 @@ index 7935277..66e7863 100644
 +                unsafe { core::ptr::copy_nonoverlapping(sp as *const u8, nf as *mut u8, PAGE as usize) };
 +                let flags = pte & 0xfff;
 +                map_page(dst, va, nf, flags);
++                copied += 1;
 +            }
 +        }
 +        va += PAGE;
 +    }
++    let _ = copied;
 +    Some(dst)
 +}
 +
@@ -517,6 +612,24 @@ index e59e548..d9127ae 100644
 +    let _ = end;
 +    sp
 +}
+diff --git a/src/clock.rs b/src/clock.rs
+index b2788b3..99ebed5 100644
+--- a/src/clock.rs
++++ b/src/clock.rs
+@@ -10,13 +10,6 @@ use crate::arch;
+ use crate::pmm;
+ 
+ /// Fixed user virtual address where the clock page is mapped read-only.
+-/// Arch-specific: riscv64 Sv39 has a 39-bit VA (user window below 0x40_0000_0000),
+-/// so 0x80_2000_0000 is non-canonical there (a user load faulted at 0x8020000020 in
+-/// netstack's clock_millis). Place it in the gap between the user stack top
+-/// (0x20_2000_0000) and SHARED_VA_BASE (0x24_0000_0000).
+-#[cfg(target_arch = "riscv64")]
+-pub const CLOCK_VA: u64 = 0x23_0000_0000;
+-#[cfg(not(target_arch = "riscv64"))]
+ pub const CLOCK_VA: u64 = 0x80_2000_0000;
+ 
+ /// Layout of the clock page (must match what user programs read).
 diff --git a/src/elf.rs b/src/elf.rs
 index 1b7578a..d820f97 100644
 --- a/src/elf.rs
@@ -583,6 +696,82 @@ index 1b7578a..d820f97 100644
 +    }
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
+diff --git a/src/object.rs b/src/object.rs
+index 10b8550..4cd4d34 100644
+--- a/src/object.rs
++++ b/src/object.rs
+@@ -198,28 +198,9 @@ const OBJ_ID_BASE: u64 = 0x1000_0000;
+ /// regions from ever sharing a VA (the old `id & 0xffff` scheme collided when an
+ /// object-table index was reused, giving a live region the dead region's VA).
+ static mut NEXT_VA_SLOT: u32 = 1; // 0 reserved as "none"
+-/// Recycled region VA slots. Sv39 (riscv64) has a 256 GiB user VA window and a
+-/// 256 MiB region stride, so only ~384 distinct slots exist; a monotonic,
+-/// never-reused allocator ran past the Sv39 canonical limit (VA 0x40_0000_0000)
+-/// in concurrent fs clients that create/destroy a SharedBuffer per read. Slots
+-/// are returned on destroy AFTER unmap_frame_everywhere cleared the PTEs.
+-static mut FREE_VA_SLOTS: Option<alloc::vec::Vec<u32>> = None;
+ fn alloc_va_slot() -> u32 {
+-    unsafe {
+-        if FREE_VA_SLOTS.is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
+-        if let Some(f) = FREE_VA_SLOTS.as_mut() {
+-            if let Some(v) = f.pop() { return v; }
+-        }
+-        let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
+-        v
+-    }
+-}
+-fn free_va_slot(v: u32) {
+-    if v == 0 { return; }
+-    unsafe {
+-        if FREE_VA_SLOTS.is_none() { FREE_VA_SLOTS = Some(alloc::vec::Vec::new()); }
+-        if let Some(f) = FREE_VA_SLOTS.as_mut() { f.push(v); }
+-    }
++    unsafe { let v = NEXT_VA_SLOT; NEXT_VA_SLOT = NEXT_VA_SLOT.wrapping_add(1);
++        v }
+ }
+ /// The unique VA slot of a live SharedRegion (used by the mapping code).
+ pub fn region_va_slot(id: u64) -> Option<u32> {
+@@ -1142,12 +1123,11 @@ pub fn destroy(id: u64) -> usize {
+         Some(i) => i,
+         None => return 0,
+     };
+-    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames, dead_va_slot) = unsafe {
++    let (frame, ty, region_len, from_untyped, vspace_root, scatter_frames) = unsafe {
+         if !(*objs())[i].live {
+             return 0;
+         }
+         (*objs())[i].live = false;
+-        let vs = if (*objs())[i].ty == ObjType::SharedRegion { (*objs())[i].va_slot } else { 0 };
+         // Move the scatter frame list out (if any) so we can free those exact frames.
+         let sf = core::mem::take(&mut (*rframes())[i]);
+         let f = (*objs())[i].frame;
+@@ -1161,8 +1141,7 @@ pub fn destroy(id: u64) -> usize {
+             crate::sched::free_ep_slot((*objs())[i].ep_slot as usize);
+         }
+         (*objs())[i].frame = 0;
+-        (*objs())[i].va_slot = 0;
+-        (f, t, rl, fu, vr, sf, vs)
++        (f, t, rl, fu, vr, sf)
+     };
+     // Free a VSpace's page-table root and any tables it holds (allocated
+     // separately from the untyped backing page).
+@@ -1176,7 +1155,6 @@ pub fn destroy(id: u64) -> usize {
+             crate::sched::unmap_frame_everywhere(f);
+             pmm::free_frame(f);
+         }
+-        if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
+         return n;
+     }
+     if frame != 0 && from_untyped {
+@@ -1217,8 +1195,6 @@ pub fn destroy(id: u64) -> usize {
+             }
+         }
+     }
+-    // Recycle the VA slot only after every task's stale PTEs were cleared.
+-    if dead_va_slot != 0 { free_va_slot(dead_va_slot); }
+     n
+ }
+ 
 diff --git a/src/sched.rs b/src/sched.rs
 index de40013..21461f5 100644
 --- a/src/sched.rs
@@ -821,7 +1010,7 @@ index 16b8238..67638e4 100644
      t.blk_kind = 0;
      t.pref_cpu = crate::smp::this_cpu() as u8;
 diff --git a/src/syscall.rs b/src/syscall.rs
-index 0e52449..63215f4 100644
+index 0e52449..45f3709 100644
 --- a/src/syscall.rs
 +++ b/src/syscall.rs
 @@ -240,6 +240,11 @@ pub const SYS_SUP_SETREGS: u64  = 131; // (tid, gpr_idx, value) -> 1/0
@@ -847,7 +1036,7 @@ index 0e52449..63215f4 100644
      // Relaxed: this is a statistics counter on the hot path; it needs no ordering
      // relative to other memory ops (SeqCst here just slowed every syscall).
      // Per-CPU non-atomic counter: each core bumps only its own slot, so this is
-@@ -1806,6 +1815,96 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
+@@ -1806,6 +1815,113 @@ pub fn dispatch(num: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
              // space at guest_va (e.g. deliver read() results to a guest).
              sup_copy_mem(a0 as usize, a1, a2, a3 as usize, true)
          }
@@ -870,23 +1059,40 @@ index 0e52449..63215f4 100644
 +                    // Map guest memory RW always: guests (esp. crt stack/heap) mmap PROT_NONE
 +                    // then mprotect(RW); without per-page perm updates a PROT_NONE-then-write
 +                    // faults. Mapping RW up front makes mprotect a safe no-op for bring-up.
-+                    let _ = prot;
++                    // prot bit 0x100 = MAP_FIXED semantics: replace any existing mapping
++                    // with a fresh zeroed frame (glibc ld.so uses MAP_FIXED to lay out
++                    // segments and bss over a previous probe/overlapping mapping; skipping
++                    // already-mapped pages leaves stale bytes -> wrong code/data).
++                    let force = prot & 0x100 != 0;
++                    // Lazy reservation: a PROT_NONE range (prot&7==0) or a huge anonymous
++                    // request (> 4 MiB, e.g. glibc's 1.25 GiB arena / Go's arenas) is
++                    // recorded as a reservation and NOT backed with frames now; the
++                    // guest's #PF handler backs pages on demand (SYS_SUP_MMAP 4 KiB).
++                    let lazy = (prot & 7) == 0 || len > (4 << 20);
++                    if lazy && !force {
++                        return va;
++                    }
 +                    let flags = crate::arch::map::READ | crate::arch::map::USER | crate::arch::map::WRITE;
 +                    let mut p = va;
 +                    while p < end {
-+                        // Skip pages already mapped (mprotect over an existing mapping):
-+                        // do not leak a fresh frame over a live page.
 +                        #[cfg(target_arch = "x86_64")]
 +                        let already = crate::arch::x86_64::paging::probe_pte(cr3, p)
 +                            .map(|e| e & crate::arch::x86_64::paging::PTE_PRESENT != 0).unwrap_or(false);
 +                        #[cfg(not(target_arch = "x86_64"))]
 +                        let already = false;
-+                        if !already {
++                        if force || !already {
 +                            let f = match crate::pmm::alloc_frame() { Some(f) => f, None => return u64::MAX };
 +                            unsafe { core::ptr::write_bytes(f as *mut u8, 0, ps as usize) };
 +                            crate::arch::map_page(cr3, p, f, flags);
 +                        }
 +                        p += ps;
++                    }
++                    #[cfg(target_arch = "x86_64")]
++                    if force {
++                        // Flush the guest's stale TLB entries for the remapped pages: the
++                        // supervisor runs in its own CR3, so reload CR3 on the next switch
++                        // by clearing NOFLUSH for this space (full flush is simplest).
++                        crate::arch::tlb_flush_all();
 +                    }
 +                    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 +                    crate::arch::tlb_flush_all();

@@ -127,7 +127,7 @@ jobs:
           sudo chmod 666 /dev/kvm
           fail=0
           for t in easyos-multi-os easyos-backend easyos-distro easyos-freebsd-abi \
-                   easyos-openbsd-ksh easyos-go-pie; do
+                   easyos-openbsd-ksh easyos-go-pie easyos-debian-dash easyos-nginx; do
             echo "===== $t ====="
             if bash "tests/$t.sh" 2>&1 | tee "$t.log"; then
               grep -qE "_PASS" "$t.log" || { echo "::error::$t did not report PASS"; fail=1; }
@@ -139,16 +139,6 @@ jobs:
           echo "===== easyos-alpine-musl ====="
           if bash tests/easyos-alpine-musl.sh 2>&1 | tee easyos-alpine-musl.log; then :; else fail=1; fi
           exit $fail
-
-      - name: Experimental — real Debian trixie dynamic dash on easyos
-        continue-on-error: true
-        env:
-          EASY_KERNEL: ${{ github.workspace }}/kernel-layout
-          EASYRT_DIR: ${{ github.workspace }}/easyrt
-        run: |
-          set -o pipefail
-          sudo chmod 666 /dev/kvm
-          bash tests/easyos-debian-dash.sh 2>&1 | tee easyos-debian-dash.log || true
 
       - name: Upload logs on failure
         if: failure()

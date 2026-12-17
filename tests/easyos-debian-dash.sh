@@ -23,9 +23,10 @@ if [ ! -f "$DEB_ROOTFS/bin/dash" ] || [ ! -f "$DEB_ROOTFS/lib/x86_64-linux-gnu/l
     python3 "$ROOT/tools/pull-debian-rootfs.py" "$DEB_ROOTFS" trixie-slim || { echo "SKIP: cannot pull Debian rootfs"; exit 0; }
 fi
 DASH="$DEB_ROOTFS/bin/dash"
+CAT="$DEB_ROOTFS/bin/cat"
 LIBC="$DEB_ROOTFS/lib/x86_64-linux-gnu/libc.so.6"
 LDSO="$DEB_ROOTFS/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
-for f in "$DASH" "$LIBC" "$LDSO"; do [ -f "$f" ] || { echo "SKIP: missing $f"; exit 0; }; done
+for f in "$DASH" "$CAT" "$LIBC" "$LDSO"; do [ -f "$f" ] || { echo "SKIP: missing $f"; exit 0; }; done
 
 echo "[eos-deb] assembling easyos backend with Debian ld.so + dash + libc"
 cp "$ROOT/src/backend/easyos_no_std.rs" "$WORK/src/main.rs"
@@ -70,17 +71,19 @@ fn main(){
     writeln!(f, "pub static GUEST_STDIN: &[u8] = &[];").unwrap();
     writeln!(f, "pub static CAT_BIN: &[u8] = &[];").unwrap();
     // Rootfs extra files: dash + libc + ld.so at their Debian paths.
+    let cat = std::fs::read(std::env::var("CAT_ELF").unwrap()).unwrap();
     let dashp = b"/bin/dash";
+    let catp = b"/bin/cat";
     let libcp = b"/lib/x86_64-linux-gnu/libc.so.6";
     let ldsop = b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2";
     let fmt = |p: &[u8], d: &[u8]| format!("(&[{}], &[{}])",
         p.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","),
         d.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(","));
-    writeln!(f, "pub static EXTRA_FILES: &[(&[u8], &[u8])] = &[{}, {}, {}];",
-        fmt(dashp, &dash), fmt(libcp, &libc), fmt(ldsop, &ldso)).unwrap();
+    writeln!(f, "pub static EXTRA_FILES: &[(&[u8], &[u8])] = &[{}, {}, {}, {}];",
+        fmt(dashp, &dash), fmt(catp, &cat), fmt(libcp, &libc), fmt(ldsop, &ldso)).unwrap();
 }
 CEOF
-( cd "$WORK" && export PATH="$HOME/.cargo/bin:$PATH" DASH_ELF="$DASH" LIBC_SO="$LIBC" LD_SO="$LDSO"; cargo build --release --target x86_64-unknown-none ) 2>&1 | grep -E '^error|Finished' | tail -2
+( cd "$WORK" && export PATH="$HOME/.cargo/bin:$PATH" DASH_ELF="$DASH" CAT_ELF="$CAT" LIBC_SO="$LIBC" LD_SO="$LDSO"; cargo build --release --target x86_64-unknown-none ) 2>&1 | grep -E '^error|Finished' | tail -2
 ELF="$WORK/target/x86_64-unknown-none/release/ezdebdash"
 [ -f "$ELF" ] || { echo "FAIL: build"; exit 1; }
 echo "[eos-deb] booting kernel + backend: Debian ld.so -> dash -c 'echo ...; cat /etc/os-release'"

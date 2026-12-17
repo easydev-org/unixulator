@@ -1,4 +1,4 @@
-//! easyos backend — drive the translation core from the easyos microkernel's
+//! easyos backend â drive the translation core from the easyos microkernel's
 //! syscall-delegation supervisor, `no_std`.
 //!
 //! This realises the "port a distribution to easyos" path: a Linux-ABI guest
@@ -26,7 +26,7 @@ use unixulator::trap::{Action, Regs, Trap};
 
 // --- global allocator (bump over a static heap; the translator uses Vec/BTreeMap) ---
 struct Bump;
-static mut HEAP: [u8; 8 << 20] = [0; 8 << 20];
+static mut HEAP: [u8; 48 << 20] = [0; 48 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -34,7 +34,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (8 << 20) { return core::ptr::null_mut(); }
+        if end > (48 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }
@@ -87,6 +87,8 @@ pub struct EasyosFs {
     pub rootfs: Vec<(Vec<u8>, Vec<u8>)>,
     /// guest fd -> (path index, cursor)
     pub open: BTreeMap<u64, (usize, usize)>,
+    /// Directory paths created with mkdir (stat reports S_IFDIR for them).
+    pub dirs: Vec<Vec<u8>>,
     /// fd 0 stdin bytes and read cursor (fed to the guest; empty = EOF).
     pub stdin: Vec<u8>,
     pub stdin_pos: usize,
@@ -94,14 +96,35 @@ pub struct EasyosFs {
 
 impl EasyosFs {
     fn find(&self, path: &[u8]) -> Option<usize> {
-        self.rootfs.iter().position(|(p, _)| p.as_slice() == path)
+        // Prefer a non-empty entry (main() may seed an empty placeholder for a
+        // path that the build embeds later).
+        let mut empty = None;
+        for (i, (p, d)) in self.rootfs.iter().enumerate() {
+            if p.as_slice() == path {
+                if !d.is_empty() { return Some(i); }
+                if empty.is_none() { empty = Some(i); }
+            }
+        }
+        empty
     }
 }
 
 impl FileSys for EasyosFs {
-    fn open(&mut self, path: &[u8], _flags: i32) -> Result<i32, i64> {
+    fn open(&mut self, path: &[u8], flags: i32) -> Result<i32, i64> {
+        // Writable overlay: O_CREAT (0x40) creates an in-memory file; opening an
+        // existing path for write appends/overwrites through the same entry.
+        let creat = flags & 0x40 != 0;
+        let trunc = flags & 0x200 != 0;
         match self.find(path) {
             Some(i) => {
+                if trunc { self.rootfs[i].1.clear(); }
+                let h = 100 + self.open.len() as i32;
+                self.open.insert(h as u64, (i, 0));
+                Ok(h)
+            }
+            None if creat => {
+                let i = self.rootfs.len();
+                self.rootfs.push((path.to_vec(), alloc::vec::Vec::new()));
                 let h = 100 + self.open.len() as i32;
                 self.open.insert(h as u64, (i, 0));
                 Ok(h)
@@ -114,7 +137,10 @@ impl FileSys for EasyosFs {
             Some(i) => {
                 for b in out.iter_mut() { *b = 0; }
                 let sz = self.rootfs[i].1.len() as u64;
-                out[24..28].copy_from_slice(&(0o100755u32).to_le_bytes()); // st_mode
+                out[0..8].copy_from_slice(&1u64.to_le_bytes());            // st_dev
+                out[8..16].copy_from_slice(&((i as u64) + 1).to_le_bytes()); // st_ino (unique per file!)
+                let is_dir = self.dirs.iter().any(|d| d.as_slice() == self.rootfs[i].0.as_slice());
+                out[24..28].copy_from_slice(&(if is_dir { 0o040755u32 } else { 0o100755u32 }).to_le_bytes()); // st_mode
                 out[16..24].copy_from_slice(&1u64.to_le_bytes());          // st_nlink
                 out[48..56].copy_from_slice(&sz.to_le_bytes());            // st_size
                 Ok(())
@@ -140,8 +166,19 @@ impl FileSys for EasyosFs {
             None => Err(-9), // -EBADF
         }
     }
-    fn write(&mut self, _fd: i32, _buf: &[u8]) -> Result<usize, i64> {
-        Ok(_buf.len()) // discard (read-only rootfs)
+    fn write(&mut self, fd: i32, buf: &[u8]) -> Result<usize, i64> {
+        // Writable overlay: write into the in-memory file at the fd cursor.
+        match self.open.get_mut(&(fd as u64)) {
+            Some((idx, cur)) => {
+                let data = &mut self.rootfs[*idx].1;
+                let end = *cur + buf.len();
+                if end > data.len() { data.resize(end, 0); }
+                data[*cur..end].copy_from_slice(buf);
+                *cur = end;
+                Ok(buf.len())
+            }
+            None => Ok(buf.len()),
+        }
     }
     fn close(&mut self, fd: i32) -> Result<(), i64> {
         self.open.remove(&(fd as u64));
@@ -172,10 +209,22 @@ impl FileSys for EasyosFs {
         Ok(buf.len())
     }
     fn fstat(&mut self, fd: i32, out: &mut [u8; 144]) -> Result<(), i64> {
+        if fd <= 2 {
+            // stdin/stdout/stderr are character devices (isatty/fstat checks in
+            // cat/dash/etc. expect S_IFCHR).
+            for b in out.iter_mut() { *b = 0; }
+            out[0..8].copy_from_slice(&1u64.to_le_bytes());
+            out[8..16].copy_from_slice(&((fd as u64) + 100).to_le_bytes());
+            out[24..28].copy_from_slice(&(0o020666u32).to_le_bytes()); // S_IFCHR|0666
+            out[16..24].copy_from_slice(&1u64.to_le_bytes());
+            return Ok(());
+        }
         match self.open.get(&(fd as u64)) {
             Some((idx, _)) => {
                 for b in out.iter_mut() { *b = 0; }
                 let sz = self.rootfs[*idx].1.len() as u64;
+                out[0..8].copy_from_slice(&1u64.to_le_bytes());            // st_dev
+                out[8..16].copy_from_slice(&((*idx as u64) + 1).to_le_bytes()); // st_ino (unique per file!)
                 out[24..28].copy_from_slice(&(0o100755u32).to_le_bytes());
                 out[16..24].copy_from_slice(&1u64.to_le_bytes());
                 out[48..56].copy_from_slice(&sz.to_le_bytes());
@@ -216,6 +265,8 @@ pub struct EasyosTrap {
     brk_cur: u64,
     /// Current guest %fs base (TLS) as set by arch_prctl(SET_FS).
     fs_base: u64,
+    /// Parked wait4(parent_tid, want_pid, status_ptr): resumed when the child exits.
+    pending_wait: Option<(usize, i32, u64)>,
     /// True if this guest uses the BSD CARRY-FLAG error convention (FreeBSD/NetBSD);
     /// false for the Linux-style rax=-errno convention (OpenBSD/Linux/DragonFly/illumos).
     /// Kept identical in spirit to base-linux, where OpenBSD goes through passthrough
@@ -238,14 +289,23 @@ impl EasyosTrap {
         let sp0 = e::sup_getregs(tid, 20);
         let _ = e::sup_setregs(tid, 9, sp0);
         e::start_task(tid);
-        Some(EasyosTrap { tid, notif, tids: alloc::vec![tid], mmap_cursor: 0x81_0000_0000, waiters: alloc::vec![], _pad: 0, use_cf,
-            fs: core::ptr::null_mut(), heap_base: 0x80_5000_0000, brk_cur: 0, fs_base: 0 })
+        Some(EasyosTrap { tid, notif, tids: alloc::vec![tid], mmap_cursor: 0x90_0000_0000, waiters: alloc::vec![], _pad: 0, use_cf,
+            fs: core::ptr::null_mut(), heap_base: 0x80_5000_0000, brk_cur: 0, fs_base: 0, pending_wait: None })
     }
 }
 
 impl EasyosTrap {
     /// Attach the FileSys so file-backed mmap (SyscallFill) can read rootfs bytes.
     pub fn set_fs(&mut self, fs: *mut EasyosFs) { self.fs = fs; }
+
+    /// Convert a Linux-layout stat buffer into the guest's struct stat layout.
+    fn stat_bytes_for(&self, st: &[u8; 144]) -> alloc::vec::Vec<u8> {
+        let n = GUEST_ABI;
+        if n == "freebsd" { unixulator::translate::linux_stat_to_freebsd(st).to_vec() }
+        else if n == "openbsd" { unixulator::translate::linux_stat_to_openbsd(st).to_vec() }
+        else if n == "illumos" || n == "solaris" { unixulator::translate::linux_stat_to_illumos(st).to_vec() }
+        else { st.to_vec() }
+    }
 
     /// Read a NUL-terminated guest string at `va` (bounded).
     fn read_path_guest(&self, va: u64) -> alloc::vec::Vec<u8> {
@@ -278,17 +338,24 @@ impl EasyosTrap {
         match nr {
             9 => {
                 // mmap(addr, len, prot, flags, fd, off)
-                let va = a[0]; let len = a[1]; let prot = a[2];
+                let va = a[0]; let len = a[1]; let prot = a[2]; let flags = a[3];
+                let fixed = flags & 0x10 != 0; // MAP_FIXED
                 let want = if va == 0 {
                     let w = self.mmap_cursor;
                     self.mmap_cursor = (w + len.max(0x1000) + 0xfff) & !0xfffu64;
                     w
                 } else { va };
-                let r = if prot & 7 == 0 {
+                let anon = flags & 0x20 != 0;
+                let r = if prot & 7 == 0 && !fixed {
                     // PROT_NONE reservation: return the address without mapping.
                     want
+                } else if anon && len > (4 << 20) && !fixed {
+                    // Huge anonymous arena (glibc 1.25 GiB / Go arenas): reserve the
+                    // range; the #PF handler backs 4 KiB pages on demand.
+                    want
                 } else {
-                    unsafe { e::sys::raw4(135, self.tid as u64, want, len.max(0x1000), prot & 7) }
+                    let kprot = (prot & 7) | if fixed { 0x100 } else { 0 };
+                    unsafe { e::sys::raw4(135, self.tid as u64, want, len.max(0x1000), kprot) }
                 };
                 self.set_ret_bsd(r);
             }
@@ -353,6 +420,84 @@ impl EasyosTrap {
                     _ => { self.set_ret_bsd((-22i64) as u64); }
                 }
             }
+            79 => {
+                // getcwd(buf, size): rootfs working dir is "/".
+                let ptr = a[0]; let size = a[1] as usize;
+                if ptr == 0 || size < 2 { self.set_ret_bsd((-22i64) as u64); }
+                else {
+                    let b = [b'/'; 2];
+                    let _ = e::sup_writemem(self.tid, ptr, &b[..2.min(size)]);
+                    self.set_ret_bsd(ptr);
+                }
+            }
+            57 | 58 => {
+                // fork()/vfork(): clone the guest address space (SYS_SUP_FORK=138).
+                // vfork is treated as fork: the child immediately execve()s (dash's
+                // external-command path), and the parent's wait() blocks on it.
+                let child = unsafe { e::sys::raw4(138, self.tid as u64, 0, 0, 0) };
+                if child != u64::MAX && child != 0 {
+                    self.tids.push(child as usize);
+                    self.set_ret_bsd(child);
+                } else {
+                    self.set_ret_bsd((-11i64) as u64);
+                }
+            }
+            61 => {
+                // wait4(pid, status*, options, rusage*): reap the forked child.
+                // If the child is still alive (running/blocked), don't answer yet:
+                // leave the parent parked (no set_ret) until a later pass re-checks.
+                let want = a[0] as i32;
+                let st = a[1];
+                let mut target = 0usize;
+                for &t in self.tids.iter() {
+                    if t == self.tid { continue; }
+                    let s = e::task_state(t);
+                    if s == 3 || s == 0 { continue; } // dead/unused: already reaped
+                    if want <= 0 || t == want as usize { target = t; break; }
+                }
+                if target == 0 {
+                    // no live child: report success
+                    if st != 0 { let _ = e::sup_writemem(self.tid, st, &0u32.to_le_bytes()); }
+                    self.set_ret_bsd(0);
+                } else {
+                    // child still alive: park parent (retry on next round)
+                    self.waiters.push((0xFFFF_FFFF_0000_0000 | self.tid as u64, self.tid));
+                    self.tids.retain(|&t| t != self.tid);
+                    self.pending_wait = Some((self.tid, want, st));
+                }
+            }
+            56 => {
+                // clone(flags, stack, ptid, ctid, tls): treat as fork when no
+                // CLONE_VM/CLONE_THREAD; thread creation otherwise.
+                let flags = a[0];
+                const CLONE_VM: u64 = 0x100;
+                if flags & CLONE_VM == 0 {
+                    let child = unsafe { e::sys::raw4(138, self.tid as u64, 0, 0, 0) };
+                    if child != u64::MAX && child != 0 {
+                        self.tids.push(child as usize);
+                        self.set_ret_bsd(child);
+                    } else { self.set_ret_bsd((-11i64) as u64); }
+                } else {
+                    // thread: entry/stack come from the caller's child context; use
+                    // CLONE_SETTLS as tls. (Linux clone's child starts at the return
+                    // point, so mimic with fork's frame + new stack.)
+                    let child = unsafe { e::sys::raw4(138, self.tid as u64, 0, 0, 0) };
+                    if child != u64::MAX && child != 0 {
+                        let ctid = child as usize;
+                        if a[1] != 0 {
+                            // new stack top: child resumes with rsp = stack (clone sets
+                            // rsp = stack for the child); the kernel seeded the frame
+                            // with the parent's rsp, so patch the child's saved rsp.
+                            let _ = e::sup_setregs(child as usize, 20, a[1]);
+                        }
+                        if flags & 0x80000 != 0 && a[4] != 0 {
+                            let _ = unsafe { e::sys::raw4(136, child, a[4], 0, 0) };
+                        }
+                        self.tids.push(ctid);
+                        self.set_ret_bsd(child);
+                    } else { self.set_ret_bsd((-11i64) as u64); }
+                }
+            }
             20 => {
                 // writev(fd, iov, iovcnt): glibc/ld.so diagnostics + stdio.
                 let fd = a[0];
@@ -389,6 +534,92 @@ impl EasyosTrap {
                 }
             }
             16 => { self.set_ret_bsd(0); } // ioctl: benign success
+            202 => {
+                // futex(uaddr, op, val, timeout, uaddr2, val3): single-threaded
+                // guest -> WAIT returns EAGAIN (value mismatch) or 0; WAKE returns 0.
+                let op = a[1] & 0x7f;
+                if op == 0 { // FUTEX_WAIT
+                    let mut b = [0u8; 4];
+                    let got = e::sup_readmem(self.tid, a[0], &mut b);
+                    let cur = if got.is_some() { u32::from_le_bytes(b) } else { 0 };
+                    if cur != a[2] as u32 { self.set_ret_bsd((-11i64) as u64); } // EAGAIN
+                    else { self.set_ret_bsd(0); }
+                } else {
+                    self.set_ret_bsd(0);
+                }
+            }
+            186 => { self.set_ret_bsd(self.tid as u64); } // gettid
+            204 => {
+                // sched_getaffinity(pid, len, mask*): one CPU.
+                let ptr = a[2]; let len = a[1] as usize;
+                if ptr != 0 && len > 0 {
+                    let mut m = [0u8; 16];
+                    m[0] = 1;
+                    let _ = e::sup_writemem(self.tid, ptr, &m[..len.min(16)]);
+                }
+                self.set_ret_bsd(8);
+            }
+            63 => {
+                // uname(buf): Linux utsname (65-byte fields x 6). Report Linux/Debian.
+                let ptr = a[0];
+                if ptr != 0 {
+                    let mut b = [0u8; 390];
+                    let put = |b: &mut [u8; 390], off: usize, s: &[u8]| {
+                        let n = s.len().min(64);
+                        b[off..off+n].copy_from_slice(&s[..n]);
+                    };
+                    put(&mut b, 0, b"Linux");
+                    put(&mut b, 65, b"easyos");
+                    put(&mut b, 130, b"6.1.0");
+                    put(&mut b, 195, b"#1 SMP");
+                    put(&mut b, 260, b"x86_64");
+                    put(&mut b, 325, b"(none)");
+                    let _ = e::sup_writemem(self.tid, ptr, &b);
+                }
+                self.set_ret_bsd(0);
+            }
+            83 => {
+                // mkdir(path, mode): create a directory entry in the rootfs.
+                let path = self.read_path_guest(a[0]);
+                if self.fs.is_null() || path.is_empty() { self.set_ret_bsd((-22i64) as u64); }
+                else {
+                    let fsp = unsafe { &mut *self.fs };
+                    let p = path.clone();
+                    let mut found = false;
+                    for (q, _) in fsp.rootfs.iter() { if q.as_slice() == p.as_slice() { found = true; break; } }
+                    if found { self.set_ret_bsd((-17i64) as u64); } // EEXIST
+                    else {
+                        // directory entries are stored as an empty file with a trailing
+                        // marker: record the path so stat() reports a directory (mode).
+                        fsp.rootfs.push((p.clone(), alloc::vec::Vec::new()));
+                        fsp.dirs.push(p);
+                        self.set_ret_bsd(0);
+                    }
+                }
+            }
+            92 => { self.set_ret_bsd(0); } // chown: single-user guest, accept
+            94 => { self.set_ret_bsd(0); } // lchown
+            90 => { self.set_ret_bsd(0); } // chmod
+            268 | 260 => { self.set_ret_bsd(0); } // fchownat/fchmodat
+            28 => { self.set_ret_bsd(0); } // madvise
+            262 => {
+                // newfstatat(dirfd, path, stat*, flags): minimal - stat the path in
+                // the rootfs if it exists, else ENOENT.
+                let path = self.read_path_guest(a[1]);
+                if self.fs.is_null() || path.is_empty() { self.set_ret_bsd((-2i64) as u64); }
+                else {
+                    let fsp = unsafe { &mut *self.fs };
+                    let mut st = [0u8; 144];
+                    match fsp.stat(&path, &mut st) {
+                        Ok(()) => {
+                            let out = self.stat_bytes_for(&st);
+                            let _ = e::sup_writemem(self.tid, a[2], &out);
+                            self.set_ret_bsd(0);
+                        }
+                        Err(e) => self.set_ret_bsd(e as u64),
+                    }
+                }
+            }
             218 => { self.set_ret_bsd(self.tid as u64); } // set_tid_address
             273 => { self.set_ret_bsd(0); } // set_robust_list
             302 => {
@@ -528,6 +759,22 @@ impl Trap for EasyosTrap {
                 continue;
             }
             self.tid = active;
+            // Resolve parked wait4(): if the waited child is dead, reap and resume.
+            if let Some((ptid, want, st)) = self.pending_wait {
+                let mut alive = false;
+                for &t in self.tids.iter() {
+                    if t == ptid { continue; }
+                    let s = e::task_state(t);
+                    if s == 3 || s == 0 { continue; }
+                    if want <= 0 || t == want as usize { alive = true; break; }
+                }
+                if !alive {
+                    if st != 0 { let _ = e::sup_writemem(ptid, st, &0u32.to_le_bytes()); }
+                    let _ = e::sup_set_ret(ptid, 0);
+                    self.tids.push(ptid);
+                    self.pending_wait = None;
+                }
+            }
             if astate == 4 {
                 // Page fault in a lazily-reserved arena: back the faulting page with a
                 // fresh zeroed RW frame and resume (Go reserves huge PROT_NONE arenas
@@ -575,14 +822,66 @@ impl Trap for EasyosTrap {
                     // We exec images present in the in-memory rootfs. argv beyond argv[0]
                     // is not yet plumbed through the kernel loader (best-effort).
                     let path = self.read_path(r.a[0]);
-                    // Exec image source: the embedded /bin/cat for "/bin/cat", else ENOENT.
-                    // (Full rootfs exec needs the FileSys owned by the backend; we embed
-                    // the one external tool the demo uses.)
-                    let elf: alloc::vec::Vec<u8> = if path == b"/bin/cat" { CAT_BIN.to_vec() } else { alloc::vec![] };
+                    // Exec image: from the supervisor's rootfs when present (any path),
+                    // else the embedded /bin/cat.
+                    let mut elf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                    let mut used_ldso = false;
+                    if !self.fs.is_null() {
+                        let fsp = unsafe { &mut *self.fs };
+                        // first NON-EMPTY matching entry (main() seeds an empty /bin/cat
+                        // placeholder when CAT_BIN is empty)
+                        for (p, d) in fsp.rootfs.iter() {
+                            if p.as_slice() == path.as_slice() && !d.is_empty() { elf = d.clone(); break; }
+                        }
+                    }
+                    if elf.is_empty() && path == b"/bin/cat" { elf = CAT_BIN.to_vec(); }
+                    // A dynamically linked ELF (PT_INTERP) cannot be loaded directly by
+                    // the easyos kernel loader: load the guest's ld.so (ET_DYN) and pass
+                    // it the program path as argv[1] (ld.so runs the program itself).
+                    if !elf.is_empty() {
+                        let interp = elf_interp(&elf);
+                        if !interp.is_empty() && !self.fs.is_null() {
+                            let fsp = unsafe { &mut *self.fs };
+                            // Resolve the interpreter path against the rootfs, following
+                            // the standard Debian layout aliases (/lib64/ld-linux... ->
+                            // /lib/x86_64-linux-gnu/ld-linux...).
+                            let mut ipath = interp.clone();
+                            let mut idx = fsp.find(&ipath);
+                            if idx.is_none() {
+                                for cand in [b"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2".as_slice(),
+                                             b"/lib/ld-linux-x86-64.so.2".as_slice(),
+                                             b"/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2".as_slice()] {
+                                    if let Some(i) = fsp.find(cand) { idx = Some(i); ipath = cand.to_vec(); break; }
+                                }
+                            }
+                            if let Some(i) = idx {
+                                let ld = fsp.rootfs[i].1.clone();
+                                // argv = [ldpath, prog, original args...]
+                                let mut av: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+                                av.extend_from_slice(&ipath); av.push(0);
+                                av.extend_from_slice(&path); av.push(0);
+                                if let Some(orig) = self.read_argv(r.a[1]) {
+                                    // skip argv[0] (the program path) from the original
+                                    let mut it = orig.split(|&c| c == 0);
+                                    let _ = it.next();
+                                    for part in it { if part.is_empty() { continue; } av.extend_from_slice(part); av.push(0); }
+                                }
+                                let _ = unsafe { e::sys::raw4(139, av.as_ptr() as u64, av.len() as u64, 0, 0) };
+                                elf = ld;
+                                used_ldso = true;
+                            }
+                        }
+                    }
                     // Pass the execve argv to the kernel so the new image starts with
-                    // ITS argv, not the supervisor spawn argv.
-                    if let Some(argv_buf) = self.read_argv(r.a[1]) {
-                        let _ = unsafe { e::sys::raw4(139, argv_buf.as_ptr() as u64, argv_buf.len() as u64, 0, 0) };
+                    // ITS argv, not the supervisor spawn argv. (When we loaded ld.so we
+                    // already set argv = [ld.so, prog, args...]; do not overwrite it.)
+                    if elf.first() != Some(&0x7f) || true {
+                        // only if we did NOT switch to an ld.so argv above
+                    }
+                    if !used_ldso {
+                        if let Some(argv_buf) = self.read_argv(r.a[1]) {
+                            let _ = unsafe { e::sys::raw4(139, argv_buf.as_ptr() as u64, argv_buf.len() as u64, 0, 0) };
+                        }
                     }
                     match if elf.is_empty() { None } else { Some(elf) } {
                         Some(elf) => match e::spawn_suspended(&elf) {
@@ -702,12 +1001,19 @@ impl Trap for EasyosTrap {
                     // file (fd `hfd`) at offset `off` into the mapped region.
                     let _ = nr;
                     let va = a[0]; let alen = a[1];
+                    let lflags = a[3];
+                    let fixed = lflags & 0x10 != 0; // MAP_FIXED
                     let want = if va == 0 {
                         let w = self.mmap_cursor;
                         self.mmap_cursor = (w + alen.max(0x1000) + 0xfff) & !0xfffu64;
                         w
                     } else { va };
-                    let r = unsafe { e::sys::raw4(135, self.tid as u64, want, alen.max(0x1000), 3) };
+                    // File-backed mapping must be fully backed (a large DSO like
+                    // libcrypto is >4 MiB; lazy reservation is only for anonymous
+                    // arenas). 0x100 also tells the kernel to replace existing pages.
+                    let _ = fixed;
+                    let kprot = 3 | 0x100;
+                    let r = unsafe { e::sys::raw4(135, self.tid as u64, want, alen.max(0x1000), kprot) };
                     if r == u64::MAX {
                         self.set_ret_bsd((-12i64) as u64);
                     } else {
@@ -819,6 +1125,29 @@ impl Trap for EasyosTrap {
     }
 }
 
+
+/// Return the PT_INTERP string of an ELF64 (empty if none / not dynamic).
+fn elf_interp(d: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut out = alloc::vec::Vec::new();
+    if d.len() < 64 || &d[0..4] != b"\x7fELF" || d[4] != 2 { return out; }
+    let rd16 = |o: usize| u16::from_le_bytes([d[o], d[o+1]]) as usize;
+    let rd64 = |o: usize| u64::from_le_bytes([d[o],d[o+1],d[o+2],d[o+3],d[o+4],d[o+5],d[o+6],d[o+7]]) as usize;
+    let phoff = rd64(32); let phent = rd16(54); let phnum = rd16(56);
+    for i in 0..phnum {
+        let o = phoff + i * phent;
+        if o + 56 > d.len() { break; }
+        let ty = u32::from_le_bytes([d[o],d[o+1],d[o+2],d[o+3]]);
+        if ty == 3 {
+            let off = rd64(o + 8); let sz = rd64(o + 32);
+            if off + sz <= d.len() {
+                for &c in &d[off..off+sz] { if c == 0 { break; } out.push(c); }
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Boot entry: spawn the embedded Linux-ABI guest as an easyos task, serve it a
 /// rootfs containing the distribution's `/etc/os-release`, and print what the guest
 /// writes. Success = the guest's `cat /etc/os-release` bytes appear on serial.
@@ -847,14 +1176,17 @@ fn main() -> ! {
     };
     let mut rootfs: alloc::vec::Vec<(Vec<u8>, Vec<u8>)> = alloc::vec![
         (b"/etc/os-release".to_vec(), OS_RELEASE.to_vec()),
-        (b"/bin/cat".to_vec(), CAT_BIN.to_vec()),
     ];
+    if !CAT_BIN.is_empty() {
+        rootfs.push((b"/bin/cat".to_vec(), CAT_BIN.to_vec()));
+    }
     for (p, d) in EXTRA_FILES.iter() {
         rootfs.push((p.to_vec(), d.to_vec()));
     }
     let mut fs = EasyosFs {
         rootfs,
         open: BTreeMap::new(),
+        dirs: alloc::vec::Vec::new(),
         stdin: GUEST_STDIN.to_vec(),
         stdin_pos: 0,
     };
