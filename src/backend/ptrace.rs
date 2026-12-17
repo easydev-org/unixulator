@@ -1061,6 +1061,19 @@ impl Trap for PtraceTrap {
 
             if handle_syscall {
                 let mut r = self.getregs(tid);
+                // Robust syscall-phase resync. On x86_64 Linux a syscall-ENTRY stop has
+                // rax == -ENOSYS (the kernel sets it before dispatch); a syscall-EXIT has
+                // rax == the real return. Forked/exec'd children and signal-delivery
+                // interleavings can leave our per-thread `in_syscall` flag out of phase,
+                // which previously skipped the path re-root (child opened the original
+                // path -> ENOENT). Correct it here using the rax sentinel.
+                {
+                    let st = self.threads.entry(tid).or_default();
+                    let looks_like_entry = r.rax == (-38i64 as u64); // -ENOSYS sentinel
+                    if looks_like_entry && !st.in_syscall {
+                        st.in_syscall = true; // resync: this is actually an entry
+                    }
+                }
                 let in_syscall = self.threads.entry(tid).or_default().in_syscall;
                 if in_syscall {
                     let mut regs = crate::arch::cur::extract(&r);

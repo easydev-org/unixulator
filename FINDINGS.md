@@ -1368,3 +1368,28 @@ NetBSD Go load, run their runtime, pass checkfds/newosproc, and reach Go's sched
 init (repeated sigprocmask(340)/sigaltstack(53) -> initsig). Finishing Go needs real signal
 semantics (sigaltstack/sigprocmask/sigreturn) and a true blocking futex scheduler; that is
 the next block. base-linux stays 6/6 (FreeBSD/OpenBSD/NetBSD/DragonFly/illumos).
+
+## base-linux FULLY GREEN: Linux/Alpine redirection fixed (DISTRO_LINUX_PASS 10/10) (2026-12)
+
+Root-caused and fixed the long-standing Linux/Alpine `redirection write+read` failure
+(`sh -c 'echo X > /tmp/o; cat /tmp/o'`, pre-existing since commit c1cc38f):
+
+**Cause:** the base-linux ptrace backend tracks a per-thread `in_syscall` flag to tell a
+syscall ENTRY stop from an EXIT stop (it must translate + re-root the path at ENTRY). For a
+forked/exec'd child (and around certain signal-delivery interleavings) that flag can be out
+of phase, so the child's `openat(/tmp/o)` ENTRY was misclassified as an EXIT: the path was
+NOT re-rooted into the rootfs, the kernel opened the host `/tmp/o` (ENOENT), and busybox's
+in-shell `cat` failed. (The direct `busybox cat /tmp/o` worked because it never forked.)
+
+**Fix:** robust syscall-phase resync using the x86_64 `rax == -ENOSYS` sentinel: on a
+syscall stop, if `in_syscall` says EXIT but `rax == -ENOSYS` (the value the kernel sets at
+ENTRY before dispatch), flip it back to ENTRY. This correctly re-roots forked/exec'd
+children.
+
+**Evidence:**
+  printf 'echo PIPED-DATA > /tmp/o; cat /tmp/o' via busybox sh -> PIPED-DATA (rc=0)
+  tests/distro-linux.sh -> DISTRO_LINUX_PASS (pass=10 fail=0)
+  (previously DISTRO_LINUX_FAIL, pass=9 fail=1)
+
+base-linux is now FULLY GREEN: Linux/Alpine (10/10) + FreeBSD static + FreeBSD dynamic +
+OpenBSD + NetBSD + DragonFly + illumos = all PASS. This closes phase 1 of the objective.

@@ -466,10 +466,9 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     // the mapped region; scanning down finds a writable slot.
                     let mut z = m.clone(); z.push(0);
                     let base = regs.sp & !0xf;
-                    for off in [0x800u64, 0x1000, 0x2000, 0x4000, 0x8000] {
+                    for off in [0x10000u64, 0x20000, 0x40000, 0x800, 0x1000, 0x2000, 0x4000, 0x8000] {
                         let scratch = base.wrapping_sub(off);
                         if trap.write_mem(scratch, &z) == z.len() {
-                            // verify the bytes actually landed (scratch may be unmapped)
                             let mut rb = vec![0u8; z.len()];
                             if trap.read_mem(scratch, &mut rb) == z.len() && rb == z {
                                 regs.a[argi] = scratch;
