@@ -101,6 +101,21 @@ http {
   server { listen 127.0.0.1:18080; location / { return 200 "NGINX-ON-EASYOS-OK\n"; } }
 }
 CONF
+cat > "$WORK/nginx-serve.conf" <<'CONF'
+worker_processes 1;
+error_log /tmp/nginx-err.log info;
+pid /tmp/nginx.pid;
+events { worker_connections 64; }
+http {
+  access_log off;
+  client_body_temp_path /tmp/ngx_body;
+  proxy_temp_path /tmp/ngx_proxy;
+  fastcgi_temp_path /tmp/ngx_fcgi;
+  uwsgi_temp_path /tmp/ngx_uwsgi;
+  scgi_temp_path /tmp/ngx_scgi;
+  server { listen 0.0.0.0:18080; location / { return 200 "NGINX-ON-EASYOS-SERVING\n"; } }
+}
+CONF
 EXTRA=""
 for p in "${LIBS[@]}"; do
     case "$p" in
@@ -121,8 +136,63 @@ timeout 40 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 512
     -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
     -kernel "$KERNEL" -initrd "$ELF" > "$LOG" 2>&1 || true
 tr -d '\000' < "$LOG" | grep -aiE 'test is successful|syntax is ok|emerg|error while|not found|#PF|#GP' | head -6
-if tr -d '\000' < "$LOG" | grep -q 'test is successful'; then
-    echo "EASYOS_NGINX_PASS (real nginx dynamic binary + Debian glibc + listen socket via supervisor smoltcp/virtio-net on easyos)"
+if ! tr -d '\000' < "$LOG" | grep -q 'test is successful'; then
+    echo "EASYOS_NGINX_FAIL (nginx -t)"; exit 1
+fi
+
+# Second build: serving mode (daemon off), hostfwd 127.0.0.1:18081 -> guest :18080.
+# The embedded argv runs nginx in the foreground so the guest stays alive and the
+# master forks a worker that accepts on the supervisor-hosted smoltcp socket.
+python3 - "$WORK/build.rs" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+s = s.replace("/usr/sbin/nginx\\0-t\\0-c\\0/tmp/nginx-test.conf\\0",
+              "/usr/sbin/nginx\\0-g\\0daemon off;\\0-c\\0/tmp/nginx-serve.conf\\0")
+s = s.replace('add("/tmp/nginx-test.conf",', 'add("/tmp/nginx-serve.conf",')
+open(p, "w").write(s)
+PYEOF
+( cd "$WORK" && export PATH="$HOME/.cargo/bin:$PATH" LD_SO="$LDSO" LIBC_SO="$LIBC" NGX_ELF="$NGX" NGX_CONF="$WORK/nginx-serve.conf" PASSWD="$WORK/passwd" GROUP="$WORK/group" EXTRA_LIBS="$EXTRA"; cargo build --release --target x86_64-unknown-none ) 2>&1 | grep -E '^error|Finished' | tail -2
+ELF2="$WORK/target/x86_64-unknown-none/release/eznginx"
+[ -f "$ELF2" ] || { echo "FAIL: build serve"; exit 1; }
+echo "[eos-ngx] booting kernel + backend: nginx daemon off, fetching HTTP via hostfwd"
+LOG2="$WORK/serial-serve.log"
+timeout 30 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 512M \
+    -nographic -no-reboot -global virtio-mmio.force-legacy=false \
+    -netdev user,id=n0,hostfwd=tcp:127.0.0.1:18081-:18080 \
+    -device virtio-net-device,netdev=n0 \
+    -kernel "$KERNEL" -initrd "$ELF2" > "$LOG2" 2>&1 &
+QP=$!
+RESP=""
+python3 - <<'PYEOF'
+import socket, time
+buf = b""
+for _ in range(20):
+    try:
+        s = socket.create_connection(("127.0.0.1", 18081), 2); break
+    except Exception:
+        time.sleep(0.5)
+else:
+    print("EASYOS_NGINX_HTTP_FAIL (connect)"); raise SystemExit(1)
+s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+s.settimeout(6)
+try:
+    while True:
+        d = s.recv(4096)
+        if not d: break
+        buf += d
+        if b"NGINX-ON-EASYOS-SERVING" in buf: break
+except Exception:
+    pass
+print("HTTP_RESPONSE:", buf.decode(errors="replace").split("\r\n\r\n")[0].replace("\r\n", " | "))
+if b"HTTP/1.1 200" not in buf or b"NGINX-ON-EASYOS-SERVING" not in buf:
+    raise SystemExit(1)
+PYEOF
+RC=$?
+kill $QP 2>/dev/null || true
+wait $QP 2>/dev/null || true
+if [ "$RC" -eq 0 ]; then
+    echo "EASYOS_NGINX_PASS (real nginx dynamic binary + Debian glibc + fork worker + HTTP 200 via supervisor smoltcp/virtio-net on easyos)"
 else
-    echo "EASYOS_NGINX_FAIL"; exit 1
+    echo "EASYOS_NGINX_FAIL (HTTP serving)"; exit 1
 fi

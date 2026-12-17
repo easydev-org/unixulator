@@ -336,6 +336,8 @@ mod netstack {
         pub used: [bool; NSOCK],
         pub fds: BTreeMap<u64, NetFd>,
         pub epolls: BTreeMap<u64, Vec<EpollEntry>>,
+        /// Paired AF_UNIX stream endpoints (socketpair): fd -> (peer_fd, pending bytes, closed).
+        pub unix: BTreeMap<u64, (u64, Vec<u8>, bool)>,
         pub next_fd: u64,
         pub poll_tick: u64,
     }
@@ -388,7 +390,7 @@ mod netstack {
             }
             Some(Net {
                 dev, iface, sockets, handles, used: [false; NSOCK],
-                fds: BTreeMap::new(), epolls: BTreeMap::new(), next_fd: FD_BASE, poll_tick: 0,
+                fds: BTreeMap::new(), epolls: BTreeMap::new(), unix: BTreeMap::new(), next_fd: FD_BASE, poll_tick: 0,
             })
         }
 
@@ -410,6 +412,37 @@ mod netstack {
             if domain == 1 { self.fds.insert(fd, NetFd::Unix); }
             else { self.fds.insert(fd, NetFd::Unbound { port: 0 }); }
             fd
+        }
+
+        /// socketpair(AF_UNIX, ...): two connected in-memory stream endpoints.
+        pub fn socketpair(&mut self) -> (u64, u64) {
+            let a = self.alloc_fd();
+            let b = self.alloc_fd();
+            self.fds.insert(a, NetFd::Unix);
+            self.fds.insert(b, NetFd::Unix);
+            self.unix.insert(a, (b, Vec::new(), false));
+            self.unix.insert(b, (a, Vec::new(), false));
+            (a, b)
+        }
+
+        pub fn unix_read(&mut self, fd: u64, buf: &mut [u8]) -> i64 {
+            let (peer, closed) = match self.unix.get(&fd) { Some((p, _, c)) => (*p, *c), None => return -88 };
+            let _ = peer;
+            let mut n = 0usize;
+            if let Some((_, q, _)) = self.unix.get_mut(&fd) {
+                n = core::cmp::min(buf.len(), q.len());
+                buf[..n].copy_from_slice(&q[..n]);
+                q.drain(..n);
+            }
+            if n > 0 { n as i64 } else if closed { 0 } else { -11 }
+        }
+
+        pub fn unix_write(&mut self, fd: u64, buf: &[u8]) -> i64 {
+            let peer = match self.unix.get(&fd) { Some((p, _, _)) => *p, None => return -88 };
+            match self.unix.get_mut(&peer) {
+                Some((_, q, _)) => { q.extend_from_slice(buf); buf.len() as i64 }
+                None => -32,
+            }
         }
 
         pub fn bind(&mut self, fd: u64, port: u16) -> i64 {
@@ -502,6 +535,9 @@ mod netstack {
         }
 
         pub fn close(&mut self, fd: u64) -> i64 {
+            if let Some((peer, _, _)) = self.unix.remove(&fd) {
+                if let Some((_, _, closed)) = self.unix.get_mut(&peer) { *closed = true; }
+            }
             match self.fds.remove(&fd) {
                 Some(NetFd::Listen { handle, .. }) | Some(NetFd::Connected { handle }) => {
                     let s = self.sock(handle);
@@ -570,6 +606,12 @@ mod netstack {
                     if matches!(st, TcpState::Closed | TcpState::CloseWait | TcpState::TimeWait) { ev |= 0x010 | 0x2000; }
                 }
                 Some(NetFd::Eventfd { counter }) => { if counter > 0 { ev |= 0x001; } }
+                Some(NetFd::Unix) => {
+                    if let Some((_, q, closed)) = self.unix.get(&fd) {
+                        if !q.is_empty() { ev |= 0x001; }
+                        if *closed { ev |= 0x010 | 0x2000; }
+                    }
+                }
                 _ => {}
             }
             ev & (interest | 0x010 | 0x2000 | 0x008)
@@ -881,6 +923,16 @@ impl EasyosTrap {
         let net = self.net.as_mut()?;
         if !is_sock_api && !net.is_net_fd(fd) { return None; }
         let ret: i64 = match nr {
+            53 => { // socketpair(domain, type, proto, sv[2])
+                let (x, y) = net.socketpair();
+                if a[3] != 0 {
+                    let mut sv = [0u8; 8];
+                    sv[0..4].copy_from_slice(&(x as u32).to_le_bytes());
+                    sv[4..8].copy_from_slice(&(y as u32).to_le_bytes());
+                    let _ = e::sup_writemem(tid, a[3], &sv);
+                }
+                0
+            }
             41 => { // socket(domain, type, proto)
                 let dom = a[0];
                 net.socket(dom) as i64
@@ -922,7 +974,7 @@ impl EasyosTrap {
             0 => { // read(fd, buf, len)
                 let len = (a[2] as usize).min(65536);
                 let mut buf = alloc::vec![0u8; len];
-                let r = net.recv(fd, &mut buf);
+                let r = if net.unix.contains_key(&fd) { net.unix_read(fd, &mut buf) } else { net.recv(fd, &mut buf) };
                 if r > 0 { let _ = e::sup_writemem(tid, a[1], &buf[..r as usize]); }
                 r
             }
@@ -931,6 +983,7 @@ impl EasyosTrap {
                 let mut buf = alloc::vec![0u8; len];
                 let _ = e::sup_readmem(tid, a[1], &mut buf);
                 if matches!(net.fds.get(&fd), Some(netstack::NetFd::Eventfd { .. })) { net.eventfd_write(fd, &buf) }
+                else if net.unix.contains_key(&fd) { net.unix_write(fd, &buf) }
                 else { net.send(fd, &buf) }
             }
             3 => net.close(fd), // close
@@ -944,7 +997,7 @@ impl EasyosTrap {
                     let len = u64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]) as usize;
                     if len == 0 { continue; }
                     let mut buf = alloc::vec![0u8; len.min(65536)];
-                    let r = net.recv(fd, &mut buf);
+                    let r = if net.unix.contains_key(&fd) { net.unix_read(fd, &mut buf) } else { net.recv(fd, &mut buf) };
                     if r <= 0 { break; }
                     let _ = e::sup_writemem(tid, base, &buf[..r as usize]);
                     total += r as usize;
@@ -963,7 +1016,7 @@ impl EasyosTrap {
                     if len == 0 { continue; }
                     let mut buf = alloc::vec![0u8; len.min(65536)];
                     let _ = e::sup_readmem(tid, base, &mut buf);
-                    let r = net.send(fd, &buf);
+                    let r = if net.unix.contains_key(&fd) { net.unix_write(fd, &buf) } else { net.send(fd, &buf) };
                     if r <= 0 { break; }
                     total += r as usize;
                 }
@@ -1131,7 +1184,7 @@ impl EasyosTrap {
                 let ts_ptr = a[1];
                 if ts_ptr != 0 {
                     let ms = e::clock_millis();
-                    let sec = ms / 1000; let nsec = (ms % 1000) * 1_000_000;
+                    let sec = 1704067200u64 + ms / 1000; let nsec = (ms % 1000) * 1_000_000;
                     let mut b = [0u8; 16];
                     b[0..8].copy_from_slice(&sec.to_le_bytes());
                     b[8..16].copy_from_slice(&nsec.to_le_bytes());
@@ -1158,6 +1211,9 @@ impl EasyosTrap {
                     _ => { self.set_ret_bsd((-22i64) as u64); }
                 }
             }
+            102 | 104 | 107 | 108 => { self.set_ret_bsd(0); } // getuid/getgid/geteuid/getegid: root
+            105 | 106 | 116 | 117 => { self.set_ret_bsd(0); } // setuid/setgid/setgroups/getgroups: accept
+            110 => { self.set_ret_bsd(1); } // getppid: supervisor-ish pid 1
             79 => {
                 // getcwd(buf, size): rootfs working dir is "/".
                 let ptr = a[0]; let size = a[1] as usize;
@@ -1373,12 +1429,20 @@ impl EasyosTrap {
                 }
                 self.set_ret_bsd(0);
             }
+            201 => {
+                // time(tloc): seconds since epoch. easyos clock_millis() starts near 0
+                // at boot; add a fixed epoch base (2024-01-01) so time() is a realistic
+                // nonzero value (glibc/nginx treat 0 specially).
+                let sec = 1704067200u64 + e::clock_millis() / 1000;
+                if a[0] != 0 { let _ = e::sup_writemem(self.tid, a[0], &sec.to_le_bytes()); }
+                self.set_ret_bsd(sec);
+            }
             96 => {
                 // gettimeofday(tv*, tz*): fill timeval from the easyos millisecond clock.
                 let tv = a[0];
                 if tv != 0 {
                     let ms = e::clock_millis();
-                    let sec = ms / 1000; let usec = (ms % 1000) * 1000;
+                    let sec = 1704067200u64 + ms / 1000; let usec = (ms % 1000) * 1000;
                     let mut b = [0u8; 16];
                     b[0..8].copy_from_slice(&sec.to_le_bytes());
                     b[8..16].copy_from_slice(&usec.to_le_bytes());
@@ -1386,7 +1450,13 @@ impl EasyosTrap {
                 }
                 self.set_ret_bsd(0);
             }
-            130 | 200 | 131 => { self.set_ret_bsd(0); } // tgkill/tkill/sigaltstack: accept
+            130 => {
+                // rt_sigsuspend: no signal delivery here; pause briefly and return
+                // -EINTR so the nginx master loop doesn't burn the CPU.
+                e::sleep(5);
+                self.set_ret_bsd((-4i64) as u64);
+            }
+            200 | 131 => { self.set_ret_bsd(0); } // tkill/sigaltstack: accept
             34 => { self.set_ret_bsd(0); } // pause
             334 => { self.set_ret_bsd((-38i64) as u64); } // rseq: ENOSYS (glibc falls back)
             131 => { self.set_ret_bsd(0); } // sigaltstack
