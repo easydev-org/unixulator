@@ -83,7 +83,7 @@ void bench_main(void) {
     int fail = 0;
 
     // 1) trivial syscall throughput
-    const long N_SYS = 10000;
+    const long N_SYS = 100000;
     long t0 = now_ns();
     long sink = 0;
     for (long i = 0; i < N_SYS; i++) sink += sc3(39 /*getpid*/, 0, 0, 0);
@@ -95,7 +95,7 @@ void bench_main(void) {
     char wbuf[64];
     for (int i = 0; i < 64; i++) wbuf[i] = (char)i;
     long t0w = now_ns();
-    const long N_WR = 10000;
+    const long N_WR = 50000;
     if (dn >= 0) {
         for (long i = 0; i < N_WR; i++) {
             long r = sc3(1 /*write*/, dn, (long)wbuf, 64);
@@ -107,7 +107,7 @@ void bench_main(void) {
 
     // 3) file open/read/close loop over the data file
     long t0f = now_ns();
-    const long N_FILE = 500;
+    const long N_FILE = 1500;
     unsigned long fsum = 0;
     for (long i = 0; i < N_FILE; i++) {
         long fd = sc3(2 /*open*/, (long)datapath, 0, 0);
@@ -123,7 +123,7 @@ void bench_main(void) {
 
     // 4) fork + execve(child) + wait4 loop
     long t0x = now_ns();
-    const long N_FE = 3;
+    const long N_FE = 30;
     long fe_ok = 0;
     for (long i = 0; i < N_FE; i++) {
         long pid = sc3(57 /*fork*/, 0, 0, 0);
@@ -146,7 +146,7 @@ void bench_main(void) {
 
     // 5) mmap + touch every page + munmap
     long t0m = now_ns();
-    const long N_MM = 4;
+    const long N_MM = 8;
     const unsigned long MM_LEN = 2UL * 1024 * 1024;
     unsigned long msum = 0;
     for (long i = 0; i < N_MM; i++) {
@@ -160,7 +160,7 @@ void bench_main(void) {
 
     // 6) pure CPU work (no syscalls)
     long t0c = now_ns();
-    unsigned long csum = cpu_work(2000000UL);
+    unsigned long csum = cpu_work(100000000UL);
     long t_cpu = now_ns() - t0c;
     wr("P6 ", 3); put_u64((unsigned long)t_cpu); wr("\n", 1);
 

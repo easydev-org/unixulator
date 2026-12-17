@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
 
 static char buf[65536];
 
@@ -74,26 +75,21 @@ static int unpack(int fd) {
     }
 }
 
-void _start(void) {
+int main(void) {
     mount("proc", "/proc", "proc", 0, 0);
     mount("sysfs", "/sys", "sysfs", 0, 0);
     mount("devtmpfs", "/dev", "devtmpfs", 0, 0);
     mkdir_p("/root");
     mount("tmpfs", "/root", "tmpfs", 0, "size=128m");
-    int fd = open("/dev/initrd", O_RDONLY);
-    if (fd < 0) {
-        write(1, "NO-INITRD\n", 10);
-        for (;;) pause();
+    (void)unpack;
+    // When the kernel boots with -initrd and no root=, the initramfs is already
+    // the root filesystem and /init runs from it: just exec /bench directly.
+    if (open("/bench", O_RDONLY) >= 0) {
+        chdir("/");
+        char *av[] = { "/bench", "/benchchild", "/bench.dat", 0 };
+        char *ep[] = { "PATH=/bin:/usr/bin", "HOME=/root", 0 };
+        execve("/bench", av, ep);
     }
-    if (unpack(fd) != 0) {
-        write(1, "UNPACK-FAIL\n", 12);
-        for (;;) pause();
-    }
-    close(fd);
-    chdir("/root");
-    char *av[] = { "/root/bench", "/root/benchchild", "/root/bench.dat", 0 };
-    char *ep[] = { "PATH=/bin:/usr/bin", "HOME=/root", 0 };
-    execve("/root/bench", av, ep);
-    write(1, "EXEC-FAIL\n", 10);
+    write(1, "NO-BENCH-IN-INITRAMFS\n", 22);
     for (;;) pause();
 }
