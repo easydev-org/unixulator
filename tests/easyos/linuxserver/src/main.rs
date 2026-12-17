@@ -181,6 +181,7 @@ fn fs_stat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
     out[16..24].copy_from_slice(&1u64.to_le_bytes());
     out[24..28].copy_from_slice(&(if is_dir { 0o040755u32 } else { 0o100755u32 }).to_le_bytes());
     out[48..56].copy_from_slice(&sz.to_le_bytes());
+    out[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
     Ok(())
 }
 fn fs_fstat(file_idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
@@ -193,6 +194,7 @@ fn fs_fstat(file_idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
     out[16..24].copy_from_slice(&1u64.to_le_bytes());
     out[24..28].copy_from_slice(&0o100755u32.to_le_bytes());
     out[48..56].copy_from_slice(&sz.to_le_bytes());
+    out[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
     Ok(())
 }
 
@@ -229,6 +231,7 @@ fn stat_mode(out: &mut [u8; 144], mode: u32, size: u64, ino: u64) {
     out[16..24].copy_from_slice(&1u64.to_le_bytes());
     out[24..28].copy_from_slice(&mode.to_le_bytes());
     out[48..56].copy_from_slice(&size.to_le_bytes());
+    out[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize: glibc stdio sizes its buffer from this
 }
 
 // ---- open file description ----
@@ -343,7 +346,7 @@ fn tf_store(p: &Proc, w: &[u64; 52]) {
 /// Build the initial Linux stack: argc/argv/envp/auxv at the top of the stack.
 /// Returns the initial rsp. Writes through `p`'s pages (which must include the
 /// stack pages).
-fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], auxv: &[(u64, u64)]) -> u64 {
+fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[Vec<u8>], auxv: &[(u64, u64)]) -> u64 {
     let mut sp = (stack_top - 16) & !0xfu64;
     let mut str_ptrs: Vec<u64> = Vec::new();
     for a in argv {
@@ -352,6 +355,14 @@ fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], auxv: &[(u64,
         sp &= !0x7u64;
         gwrite(p, sp, &s);
         str_ptrs.push(sp);
+    }
+    let mut env_ptrs: Vec<u64> = Vec::new();
+    for e in envp {
+        let mut s = e.clone(); s.push(0);
+        sp -= s.len() as u64;
+        sp &= !0x7u64;
+        gwrite(p, sp, &s);
+        env_ptrs.push(sp);
     }
     // AT_RANDOM 16 bytes
     sp -= 16; sp &= !0xfu64;
@@ -378,7 +389,8 @@ fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], auxv: &[(u64,
     entries.push((8, 0));           // AT_FLAGS
     entries.push((0, 0));           // AT_NULL
 
-    // Push auxv (highest of the block), then envp NULL, argv NULL, argv, argc.
+    // Push auxv (highest of the block), then envp ptrs + NULL, argv NULL,
+    // argv ptrs, argc.
     let mut i = entries.len();
     while i > 0 {
         i -= 1;
@@ -388,11 +400,16 @@ fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], auxv: &[(u64,
     }
     let aux_lo = sp;
     sp -= 8; gwrite(p, sp, &0u64.to_le_bytes()); // envp NULL
-    sp -= 8; gwrite(p, sp, &0u64.to_le_bytes()); // argv NULL
-    let mut j = str_ptrs.len();
+    let mut j = env_ptrs.len();
     while j > 0 {
         j -= 1;
-        sp -= 8; gwrite(p, sp, &str_ptrs[j].to_le_bytes());
+        sp -= 8; gwrite(p, sp, &env_ptrs[j].to_le_bytes());
+    }
+    sp -= 8; gwrite(p, sp, &0u64.to_le_bytes()); // argv NULL
+    let mut k2 = str_ptrs.len();
+    while k2 > 0 {
+        k2 -= 1;
+        sp -= 8; gwrite(p, sp, &str_ptrs[k2].to_le_bytes());
     }
     sp -= 8; gwrite(p, sp, &(str_ptrs.len() as u64).to_le_bytes()); // argc
     let block_lo = sp;
@@ -415,7 +432,11 @@ fn build_initial_stack(p: &Proc, stack_top: u64, argv: &[Vec<u8>], auxv: &[(u64,
         };
         let argc = str_ptrs.len();
         for k in 0..argc { fix(1 + k); }
-        let aux_base = 1 + argc + 2;
+        // envp starts after argv[argc] NULL; skip its NULL terminator too.
+        let env_base = 1 + argc + 1;
+        let envc = env_ptrs.len();
+        for k in 0..envc { fix(env_base + k); }
+        let aux_base = env_base + envc + 1;
         for k in 0..entries.len() {
             let key_idx = aux_base + k * 2;
             let mut kb = [0u8; 8];
@@ -610,6 +631,20 @@ fn elf_interp(d: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Conservative guest environment. The kernel does not enable AVX state saving
+/// yet (easy-os-kernel #14): the CPUID still advertises AVX2, so glibc's ifunc
+/// selects AVX2 string routines that #UD inside the guest. GLIBC_TUNABLES makes
+/// glibc's dynamic loader disable AVX/AVX2 ifuncs before they are used.
+fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
+    let mut env: Vec<Vec<u8>> = Vec::new();
+    env.push(b"GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-AVX".to_vec());
+    env.push(b"PATH=/bin:/usr/bin".to_vec());
+    env.push(b"HOME=/root".to_vec());
+    env.push(b"TERM=dumb".to_vec());
+    let _ = elf;
+    env
+}
+
 /// Create a new process executing `path` with argv. Handles static ELF and
 /// dynamic ELF (loads the PT_INTERP ld.so as the initial image and passes the
 /// program as its argv[1]). Returns the new Proc (started).
@@ -671,7 +706,8 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     auxv.push((4, loaded.phent));     // AT_PHENT
     auxv.push((5, loaded.phnum));     // AT_PHNUM
     auxv.push((7, loaded.base));      // AT_BASE
-    let rsp = build_initial_stack(&p, stack_top, &args, &auxv);
+    let envp = default_env(&elf);
+    let rsp = build_initial_stack(&p, stack_top, &args, &envp, &auxv);
     if !start_proc(&mut p, loaded.entry, rsp) { return None; }
     Some(p)
 }
@@ -1245,7 +1281,8 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     auxv.push((4, loaded.phent));
     auxv.push((5, loaded.phnum));
     auxv.push((7, loaded.base));
-    let rsp = build_initial_stack(p, stack_top, &args, &auxv);
+    let envp = default_env(&elf);
+    let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
     p.argv0 = args.first().cloned().unwrap_or_default();
     Ok((loaded.entry, rsp))
 }
