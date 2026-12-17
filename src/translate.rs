@@ -460,6 +460,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 let p = Self::read_path(trap, ptr);
                 if p.first() == Some(&b'/') {
                     let m = self.reroot(&p);
+                    if trace_on!("UX_RR") { #[cfg(feature="std")] eprintln!("[rr] op arg{} path={} -> {}", argi, String::from_utf8_lossy(&p), String::from_utf8_lossy(&m)); }
                     // scratch below guest sp (guest stack has room), page-safe margin
                     let scratch = regs.sp.wrapping_sub(0x800) & !0xf;
                     let mut z = m.clone(); z.push(0);
@@ -473,6 +474,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Some(Op::Open) => (true, 0),
                 Some(Op::OpenAt) => (true, 1),
                 Some(Op::Stat) => (true, 0),        // stat(path,buf)/lstat(path,buf)
+                Some(Op::Chdir) => (true, 0),       // chdir(path)
                 Some(Op::Newfstatat) => (true, 1),  // newfstatat(dirfd,path,buf,flags)
                 _ => (false, 0),
             };
@@ -988,6 +990,18 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Action::Return(0)
             }
             crate::guest::Op::Setrlimit => Action::Return(0),
+            crate::guest::Op::Chdir => {
+                // chdir(path): reroot into guest scratch and issue Linux chdir(80).
+                let path = Self::read_path(trap, regs.a[0]);
+                let m = self.reroot(&path);
+                let scratch = regs.sp.wrapping_sub(0x800) & !0xf;
+                let mut z = m.clone(); z.push(0);
+                if trap.write_mem(scratch, &z) == z.len() {
+                    Action::Syscall(80, [scratch, 0, 0, 0, 0, 0])
+                } else {
+                    Action::Return((-12i64) as u64)
+                }
+            }
             crate::guest::Op::Unlink => {
                 ILL_UNLINK_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // unlink(path): reroot into guest scratch and issue Linux unlink(87).

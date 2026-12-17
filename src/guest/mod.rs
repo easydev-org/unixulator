@@ -24,7 +24,7 @@ pub enum Op {
     Getrlimit, Setrlimit,
     /// illumos systeminfo(cmd, buf, len): return architecture/ISA strings.
     Systeminfo,
-    Ftruncate, Fchmod, Fchown, Fchdir, Fsync, Fdatasync, Flock, Fcntl,
+    Ftruncate, Fchmod, Fchown, Fchdir, Chdir, Fsync, Fdatasync, Flock, Fcntl,
     Pread64, Pwrite64,
     Dup, Dup2, Dup3,
     Ioctl, Sendfile, Poll, Ppoll,

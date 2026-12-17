@@ -1160,3 +1160,19 @@ Linux/Alpine distro: 9/10 sub-tests pass; the one failure ("redirection write+re
 correctly writes into the rootfs (verified: file contains X), and a standalone `cat /tmp/o`
 reads it correctly — only busybox's in-shell fork+redirect+cat chain races the fd_passthrough
 scratch/reroot. Not related to the illumos/easyos work; tracked separately.
+
+## Linux-distro rootfs limitation isolated (pre-existing): fork+reroot (2026-12)
+
+The lone distro-linux failure "redirection write+read" is now isolated precisely: in
+`busybox sh -c 'echo X > /tmp/o; cat /tmp/o'` the redirect WRITE is re-rooted correctly
+(verified: rootfs /tmp/o contains X), and a standalone `unixulator ... busybox cat /tmp/o`
+re-reads it correctly. But when `cat` runs as a **forked child of busybox sh**, its later
+`open("/tmp/o")` is not re-rooted, so it misses the rootfs file. Added a `chdir` op+reroot
+(correct, harmless) but the core cause is that the fd_passthrough re-root writes the mapped
+path into `regs.sp-0x800` scratch of the *current* task; the forked child's stack/scratch
+differs, and/or the child inherits a cwd, so the absolute path resolves outside the rootfs.
+This is a userspace-rootfs fork-coherency gap in the Linux/Apline harness, orthogonal to the
+BSD/illumos syscall-translation work, and pre-dates this work.
+
+Net base-linux: FreeBSD(static+dynamic), OpenBSD, NetBSD, DragonFly, illumos all PASS;
+Linux/Alpine 9/10 (this fork+reroot case).

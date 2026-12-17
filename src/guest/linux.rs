@@ -13,7 +13,7 @@ mod n {
     pub const LSEEK: u64 = 8; pub const EXIT: u64 = 60; pub const EXIT_GROUP: u64 = 231;
     pub const OPEN: u64 = 2; pub const OPENAT: u64 = 257; pub const GETDENTS64: u64 = 217;
     pub const STAT: u64 = 4; pub const LSTAT: u64 = 6; pub const NEWFSTATAT: u64 = 262; pub const FSTAT: u64 = 5; pub const FTRUNCATE: u64 = 77;
-    pub const FCHMOD: u64 = 91; pub const FCHOWN: u64 = 93; pub const FCHDIR: u64 = 81;
+    pub const FCHMOD: u64 = 91; pub const FCHOWN: u64 = 93; pub const FCHDIR: u64 = 81; pub const CHDIR: u64 = 80;
     pub const FSYNC: u64 = 74; pub const FDATASYNC: u64 = 75; pub const FLOCK: u64 = 73;
     pub const FCNTL: u64 = 72; pub const PREAD64: u64 = 17; pub const PWRITE64: u64 = 18;
     pub const DUP: u64 = 32; pub const DUP2: u64 = 33; pub const DUP3: u64 = 292;
@@ -60,6 +60,7 @@ impl GuestAbi for Linux {
             x if x == n::FCHMOD => Op::Fchmod,
             x if x == n::FCHOWN => Op::Fchown,
             x if x == n::FCHDIR => Op::Fchdir,
+            x if x == n::CHDIR => Op::Chdir,
             x if x == n::FSYNC => Op::Fsync,
             x if x == n::FDATASYNC => Op::Fdatasync,
             x if x == n::FLOCK => Op::Flock,
