@@ -840,7 +840,7 @@ impl Trap for PtraceTrap {
                                 }
                             }
                             let lnr = self.threads.get(&tid).map(|t| t.last_nr).unwrap_or(0);
-                            eprintln!("[pt] sig={} rip={:#x} (in {}) last_nr={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, vm, lnr, q.rsp, q.rax, unsafe { si.si_addr() });
+                            eprintln!("[pt] sig={} rip={:#x} (in {}) last_nr={:#x} fs_base={:#x} fault={:?}", sig, q.rip, vm, lnr, q.fs_base, unsafe { si.si_addr() });
                             eprintln!("[pt] rbx={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rdi={:#x} rsi={:#x}", q.rbx, q.r12, q.r13, q.r14, q.r15, q.rdi, q.rsi);
                             if std::env::var_os("UX_MAPS").is_some() {
                                 if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
