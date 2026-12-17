@@ -14,7 +14,7 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     Read, Write, Close, Lseek,
-    Open, OpenAt,
+    Open, OpenAt, Execve,
     Exit, ExitGroup,
     Getdents64, Fstat, Newfstatat,
     Stat,

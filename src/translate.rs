@@ -461,11 +461,21 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 if p.first() == Some(&b'/') {
                     let m = self.reroot(&p);
                     if trace_on!("UX_RR") { #[cfg(feature="std")] eprintln!("[rr] op arg{} path={} -> {}", argi, String::from_utf8_lossy(&p), String::from_utf8_lossy(&m)); }
-                    // scratch below guest sp (guest stack has room), page-safe margin
-                    let scratch = regs.sp.wrapping_sub(0x800) & !0xf;
+                    // Scratch below guest sp. Try progressively lower offsets: a freshly
+                    // exec'd child may have a shallower stack where sp-0x800 is still above
+                    // the mapped region; scanning down finds a writable slot.
                     let mut z = m.clone(); z.push(0);
-                    if trap.write_mem(scratch, &z) == z.len() {
-                        regs.a[argi] = scratch;
+                    let base = regs.sp & !0xf;
+                    for off in [0x800u64, 0x1000, 0x2000, 0x4000, 0x8000] {
+                        let scratch = base.wrapping_sub(off);
+                        if trap.write_mem(scratch, &z) == z.len() {
+                            // verify the bytes actually landed (scratch may be unmapped)
+                            let mut rb = vec![0u8; z.len()];
+                            if trap.read_mem(scratch, &mut rb) == z.len() && rb == z {
+                                regs.a[argi] = scratch;
+                                break;
+                            }
+                        }
                     }
                 }
             };
@@ -475,6 +485,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Some(Op::OpenAt) => (true, 1),
                 Some(Op::Stat) => (true, 0),        // stat(path,buf)/lstat(path,buf)
                 Some(Op::Chdir) => (true, 0),       // chdir(path)
+                Some(Op::Execve) => (true, 0),      // execve(path,...)
                 Some(Op::Newfstatat) => (true, 1),  // newfstatat(dirfd,path,buf,flags)
                 _ => (false, 0),
             };
