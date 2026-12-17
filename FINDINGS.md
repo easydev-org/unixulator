@@ -909,3 +909,30 @@ libc builds its ulwp_t, sets curthread/TLS, installs %fs, and malloc/arena/stdio
 initialise). The bounded next step is emulating illumos's thread trampoline start/exit
 contract used by `setup_context`/`_thrp_setup`. All earlier fixes are correct and
 shipped; 5 distros + FreeBSD-dynamic still PASS.
+
+## illumos: crash point pinned to ld.so CI-interface dispatch (call *0x10(%rax)=0) (2026-12)
+
+Using a crash-time stack scan (return addresses into sort/.text, ld.so/.text, libc), the
+final fault is pinned exactly:
+
+  sort `_start` (sort+0x6810 = .text start) -> ld.so CI/init path ->
+  ld.so 0x36981: `call *0x10(%rax)`   where rax = an object built from libc globals
+                                          and [rax+0x10] == 0  => call to NULL => rip=0
+
+rax points at what looks like the CI interface table area (`[rax]=0x100000001` = tag 1
+CI_VERSION + value 1). So ld.so, while processing libc's CI interfaces (installed via
+`_ld_libc(rtld_funcs)` and the RTLDINFO handshake), dispatches through a function-pointer
+slot that is still 0. This is ld.so's internal `lm_lcs[]` / Rt_map interface layer, one
+level BELOW the syscall-translation layer: the SVM/syscall side is fully correct (libc
+main-thread bootstrap completes, curthread/TLS/%fs established, malloc works), but the
+libc<->rtld capability wiring the dynamic linker expects is not fully reproduced for a
+foreign (non-illumos-native-kernel) chain.
+
+Verification: ksh (`ksh -c 'echo hi'`) reaches the identical point — same last syscalls
+(mmapobj libc -> Mmap -> Getsetcontext x2 -> Getrlimit -> Getpid -> LwpPrivate ->
+Getrandom -> Getsetcontext SETUSTACK) then faults, so it is one shared interface-layer
+gap, not sort-specific.
+
+Next step for full illumos: reproduce ld.so's `get_lcinterface`/`lm_lcs` setup so every CI
+tag the linker dispatches through is a valid function pointer (the RTLDINFO-provided
+CI_THRINIT etc. must be installed before ld.so calls through them).
