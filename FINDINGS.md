@@ -836,3 +836,29 @@ remaining fault is a NULL-ish deref (si_addr=0x110) in libc malloc-arena/stdio b
 code reached after the CI init — the last illumos wall, unrelated to brk/malloc sizing now.
 5 distros still pass; base-linux Linux distro redirection case is a pre-existing env flake
 (reproduces at the pre-change baseline, not a regression).
+
+## illumos: last wall narrowed to lwp_private 3-arg + %fs ulwp bootstrap (2026-12)
+
+Further ABI bugs found and fixed after the malloc unblock:
+
+6. **lwp_private is 3-arg: (cmd, which, base).** illumos `syslwp_private(int cmd,
+   int which, uintptr_t base)` (uts/intel/syscall/lwp_private.c:207). libc's
+   `_thr_setup` calls `___lwp_private(_LWP_SETPRIVATE, _LWP_FSBASE, self)`
+   (lib/libc/port/threads/thr.c:1423) — the %fs base pointer is **a2 (`base`)**, NOT
+   a1. The old handler used a1 (which==_LWP_FSBASE==0) as the base, so it always set
+   %fs to 0 → libc's `___errno` (`curthread->ul_errnop`, curthread=`%fs:0`) NULL-
+   dereferenced at 0x110. Handler fixed to read a2 and honour which==FSBASE.
+
+7. **%fs at exec.** On illumos `pcb_fsbase` is 0 at exec; libc's `libc_init` does
+   `oldself = __curthread()` (=`%fs:0`) and expects NULL on first init (handled at
+   libc 0x116260), then builds the ulwp and INSTALLS %fs via lwp_private. We point %fs
+   at a mapped zeroed page (so `%fs:0` reads 0 = NULL, not an unmapped fault) and let
+   libc install the real base. (A self-pointer at %fs:0 is WRONG — it forces libc's
+   "oldself != NULL" path and memcpys uberdata from an uninitialised ulwp.)
+
+Remaining: libc's ulwp bootstrap (`_thr_setup`/CI_THRINIT via the ld.so RTLDINFO
+handshake) still hits `___errno` with curthread==NULL *before* the lwp_private install,
+i.e. some libc-init code path calls errno inside the pre-curthread window. Everything
+up to and including malloc/arena/sort's command-line processing now works; this is the
+final bounded wall (exact CI_THRINIT/_thr_setup ordering). All fixes above are
+independent and correct (verified: no regression in the 5 distros / FreeBSD-dynamic).

@@ -448,12 +448,18 @@ impl PtraceTrap {
                     // AT_* (AT_HWCAP, AT_PAGESZ, ...). Go binaries don't need it.
                     if guest.eq_ignore_ascii_case("illumos") {
                         augment_illumos_auxv(main_tid, argc_ptr);
-                        // %fs must point at mapped memory: `mov %fs:0,%rax` reads the
-                        // ulwp self-ptr; a zeroed region => 0 => libc's graceful no-tcb path.
+                        // %fs is 0 at exec, so `mov %fs:0,%rax` (__curthread) would read
+                        // the unmapped NULL page and fault. Point %fs at a MAPPED ZEROED
+                        // page whose [0] == 0: __curthread() then reads NULL, and libc's
+                        // libc_init/_thr_setup takes the "build ulwp from scratch" path,
+                        // finally installing the real %fs via lwp_private(SETPRIVATE,
+                        // FSBASE, self) (handled 3-arg correctly in translate). We must NOT
+                        // make [0] a self-pointer: that forces libc's "oldself" path and
+                        // memcpys uberdata from an uninitialised struct.
                         let tcb = (argc_ptr - 0x8000) & !0xf;
                         let poke = |a:u64,v:u64| unsafe { libc::ptrace(libc::PTRACE_POKEDATA, main_tid, a as *mut libc::c_void, v as *mut libc::c_void); };
-                        for i in 0..2048u64 { poke(tcb + i*8, 0); }  // 16 KiB: covers ulwp_t %fs:offsets (~0x2980)
-                        r.fs_base = tcb;
+                        for i in 0..2048u64 { poke(tcb + i*8, 0); }  // 16 KiB zeroed scratch
+                        r.fs_base = tcb;   // %fs:0 reads 0 => __curthread()==NULL (correct)
                         unsafe { libc::ptrace(libc::PTRACE_SETREGS, main_tid, 0 as *mut libc::c_void, &r as *const _ as *mut libc::c_void); }
                         if let Some(ip) = elf_interp(prog) {
                             use std::os::unix::fs::FileExt;

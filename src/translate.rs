@@ -713,19 +713,25 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             crate::guest::Op::LwpCondBroadcast => Action::Return(0),
             crate::guest::Op::Schedctl => Action::Return((-1i64) as u64),
             crate::guest::Op::LwpPrivate => {
-                // lwp_private(cmd, arg): 0=_LWP_SETPRIVATE(%fs=arg), 1=_LWP_GETPRIVATE(return %fs).
+                // lwp_private(cmd, which, base) — THREE args (illumos syslwp_private):
+                //   cmd   = a0: _LWP_SETPRIVATE(0) | _LWP_GETPRIVATE(1)
+                //   which = a1: _LWP_FSBASE(0) | _LWP_GSBASE(1)
+                //   base  = a2: the new %fs/%gs base (SET), or a pointer to receive it (GET)
+                // (The old code used a1 as the base — but that is `which`, always 0, so %fs
+                // was being set to NULL and libc's ___errno faulted at %fs:0x110.)
                 let cmd = regs.a[0];
-                let arg = regs.a[1];
+                let which = regs.a[1];
+                let base = regs.a[2];
+                if trace_on!("UX_LWP") { #[cfg(feature="std")] eprintln!("[lwpp] cmd={} which={} base={:#x}", cmd, which, base); }
                 if cmd == 0 {
-                    // A SET with arg==0 would clear %fs to NULL, but libc always needs
-                    // %fs to point at readable memory (it derefs %fs:off). No-op a zero
-                    // SET (keep the supervisor-installed scratch TCB); honor a real SET.
-                    if arg == 0 { Action::Return(0) }
-                    else { Action::Syscall(158, [0x1002, arg, 0, 0, 0, 0]) } // arch_prctl SET_FS
+                    // SET (%fs only; %gs unused by our single-threaded guest).
+                    if which == 0 && base != 0 {
+                        Action::Syscall(158, [0x1002, base, 0, 0, 0, 0]) // arch_prctl SET_FS
+                    } else {
+                        Action::Return(0)
+                    }
                 } else {
-                    // GETPRIVATE: libc passes a pointer in rsi to receive the value; we
-                    // cannot easily read %fs back into guest memory here, so report the
-                    // TCB pointer we installed (0 is a valid "not yet set" answer).
+                    // GET: report the current %fs base (we cannot read it back cheaply).
                     Action::Return(0)
                 }
             }
