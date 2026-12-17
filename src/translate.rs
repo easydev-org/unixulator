@@ -1032,6 +1032,16 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                     Action::Return((-12i64) as u64) // -ENOMEM
                 }
             }
+            crate::guest::Op::Access => {
+                // access(path, mode): succeed if the path exists in the fs (mode X_OK/R_OK
+                // are honoured by treating a present file as accessible).
+                let path = self.reroot(&Self::read_path(trap, regs.a[0]));
+                let mut st = [0u8; 144];
+                match self.fs.stat(&path, &mut st) {
+                    Ok(()) => Action::Return(0),
+                    Err(e) => Action::Return(e as u64),
+                }
+            }
             crate::guest::Op::Stat => {
                 // stat(path, buf) / lstat(path, buf): reroot the path, stat it.
                 let path_ptr = regs.a[0];

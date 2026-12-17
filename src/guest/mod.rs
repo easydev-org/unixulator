@@ -20,6 +20,8 @@ pub enum Op {
     Fork, ExitGroup,
     Getdents64, Fstat, Newfstatat,
     Stat,
+    /// access(path, mode): file accessibility check (mode X_OK etc.).
+    Access,
     /// unlink(path): remove a file (translated to Linux unlinkat on the rerooted path).
     Unlink,
     /// getrlimit/setrlimit (resource limits; libthr/libc init needs these).
