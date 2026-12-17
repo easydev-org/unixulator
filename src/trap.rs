@@ -97,6 +97,9 @@ pub enum Action {
     /// NetBSD getcontext(uc): fill ucontext gregs from the current registers. The
     /// backend knows the live regs; it writes them at the NetBSD/amd64 offsets.
     GetcontextFill(u64),
+    /// execve(path, argv, envp): the backend replaces the current image with the ELF at
+    /// `path`. easyos: spawn the target as a new guest task and kill the caller.
+    Execve,
     /// fork(): the backend duplicates the guest address space into a new task, returns
     /// 0 in the child and the child tid in the parent.
     Fork,

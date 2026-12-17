@@ -1115,6 +1115,11 @@ impl Trap for PtraceTrap {
                             st.in_syscall = false;
                             st.pending_brk = Some(nva);
                         }
+                        Action::Execve => {
+                            // Let the guest's own kernel perform the execve (the args are
+                            // already in place). No register rewrite needed.
+                            self.threads.entry(tid).or_default().in_syscall = false;
+                        }
                         Action::Fork => {
                             // Real fork: Linux clone(SIGCHLD) with a fresh address space
                             // (no CLONE_VM). The Linux kernel copies the guest's memory and

@@ -1570,3 +1570,30 @@ NOTE on consistency: the easyos backends share the identical translate core and 
 with base-linux (one Op::Fork, one Action::Fork); the per-Action *effect* differs only because
 easyos has no host kernel (SYS_SUP_* supervisor calls vs the host's own syscalls), which is
 the intended, single-source design.
+
+## easyos multi-tid backend fixed: BSD CF convention is per-GUEST, not universal (2026-12)
+
+Root cause of "the multi-tid easyos backend silently dropped OpenBSD ksh output": the backend
+applied the FreeBSD/NetBSD CARRY-FLAG error convention to EVERY guest. But OpenBSD (like
+Linux) uses the plain rax=negative-errno convention — its crt stubs do NOT read CF. Setting CF
+on OpenBSD syscall returns made ksh's write()/exec path believe the call failed, so `echo`
+produced nothing and external commands reported EACCES. Fix: the backend's set-ret helper is
+now guest-aware (`use_cf: bool`, set at spawn): freebsd/netbsd => CF on error (needed by their
+Go runtimes' checkfds etc.); openbsd/linux/dragonfly/illumos => plain rax (CF untouched). This
+matches base-linux exactly, where OpenBSD goes through passthrough (rax=errno) and FreeBSD/
+NetBSD stubs read CF. With this, the multi-tid backend runs OpenBSD ksh correctly again
+(KSH-EASYOS-OK) while still servicing multiple guest threads.
+
+Also added this turn (shared core, both backends):
+- Op::Execve (OpenBSD execve=59) -> Action::Execve; base-linux backend runs it as a passthrough
+  (guest's own kernel execs); easyos backend spawns the target ELF as a new guest task
+  (SYS_SPAWN_SUSPEND + same delegation + %rdi=rsp) then kills the caller to transfer control.
+- Op::Fork -> Action::Fork already added (OpenBSD fork=2): base-linux clone(SIGCHLD), easyos
+  SYS_SUP_FORK (address-space clone).
+- easyos EasyosFs::stat (Linux-layout regular-file 0755 + size) so a shell can judge a command
+  executable.
+
+Remaining to make `ksh -c '/bin/cat file'` fully run on easyos: ksh resolves the command and
+still fails "cannot execute - Permission denied" before forking (its access/stat/execve
+resolution path); needs the exec image plumbed by-path from the FileSys (currently the backend
+only embeds one target) plus matching argv. base-linux stays 6/6 fully green (verified).
