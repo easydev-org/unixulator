@@ -334,9 +334,9 @@ fn errno() -> i32 {
 /// The translation state: guest-fd table + console + fs backend.
 /// Counts illumos getsetcontext(SETUSTACK) calls; the base-linux backend reads it to
 /// arm one-shot single-stepping that pinpoints the first null-jump after TLS setup.
-pub static ILL_SETUSTACK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static ILL_W1_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-pub static ILL_UNLINK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static ILL_SETUSTACK_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static ILL_W1_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+pub static ILL_UNLINK_HITS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 pub struct Linuxulator<C: Console, F: FileSys> {
     pub console: C,
@@ -489,7 +489,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         match op {
             crate::guest::Op::Write => {
                 let gfd = regs.a[0];
-                if gfd == 1 { ILL_W1_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+                if gfd == 1 { ILL_W1_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
                 let ptr = regs.a[1];
                 let len = regs.a[2] as usize;
                 let mut cap = vec![0u8; len.min(64 * 1024)];
@@ -813,7 +813,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                         Action::Return(0)
                     }
                     // SETCONTEXT(1) / SETUSTACK(3): success no-op.
-                    3 => { ILL_SETUSTACK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Action::Return(0) }
+                    3 => { ILL_SETUSTACK_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed); Action::Return(0) }
                     _ => Action::Return(0),
                 }
             }
@@ -989,7 +989,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             crate::guest::Op::Setrlimit => Action::Return(0),
             crate::guest::Op::Unlink => {
-                ILL_UNLINK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ILL_UNLINK_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 // unlink(path): reroot into guest scratch and issue Linux unlink(87).
                 let path = Self::read_path(trap, regs.a[0]);
                 let m = self.reroot(&path);
