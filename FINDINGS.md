@@ -1691,3 +1691,52 @@ Note: existing `src/backend/easyos_no_std.rs` still targets the old kernel
 ABI v2 removed those, so the old easyos backend needs migration to the new
 mechanisms (or a rebased patch). The new `tests/easyos-linux-server.sh` is the
 first server on the new ABI.
+
+## Route B: user-space Linux server runs real Debian dynamic userland (2026-12)
+
+The route-B Linux ABI server (`tests/easyos/linuxserver/src/main.rs`, pure
+no_std Rust, MIT) now runs real Debian trixie dynamic binaries on easyos using
+only the kernel's ABI v2 mechanisms (no SUP_* debugger syscalls):
+
+- multi-process model (Proc table: VSpace, trap-frame Frame, guest VA->Frame
+  map, fds, brk/mmap cursors, fs_base, wait state);
+- ELF loader in userspace: ET_EXEC + ET_DYN (PIE) at a chosen bias, PT_LOAD
+  segments mapped as Frame objects, PT_INTERP -> load ld.so with
+  `--library-path /lib/x86_64-linux-gnu <prog> ...`;
+- Linux initial stack: argc/argv/envp/auxv (AT_PAGESZ/ENTRY/PHDR/PHENT/PHNUM/
+  BASE/RANDOM/PLATFORM/EXECFN/CLKTCK/HWCAP/UID..), 16-byte aligned;
+- syscalls: read/write/open/openat/close/lseek/pread64/pwrite64/readv/writev/
+  stat/fstat/lstat/newfstatat/mmap/mprotect/munmap/brk/access/dup/dup2/
+  getpid/getppid/getuid/getgid/geteuid/getegid/gettid/set_tid_address/
+  set_robust_list/uname/getcwd/chdir/mkdir/unlink/gettimeofday/getrlimit/
+  time/clock_gettime/arch_prctl(FS)/sigaltstack/rt_sigprocmask/rt_sigaction/
+  sched_getaffinity/prlimit64/getrandom/poll/ioctl/fcntl/futex/execve/
+  exit/exit_group/fork/vfork/clone(no CLONE_VM)/wait4 + demand pager;
+- fork: copies every guest Frame into a new VSpace, starts the child through a
+  79-byte in-guest trampoline that restores the parent's full register set
+  (incl. callee-saved r12-r15/rbx/rbp via the regs page) and jumps to the
+  parent's saved RIP with rax=0;
+- wait4 blocks the parent (no resume) until a child exits, then reaps and
+  wakes it with the pid; scheduler round-robins parked tasks;
+- guest memory access is FRAME_MAP-based (map the guest Frame cap into the
+  server, read/write, unmap) — zero-copy, no cross-address-space memcpy.
+
+Verified on pod qemu+KVM with kernel 44cf3f5 (ABI v2 + shared trap frames):
+
+```
+[eos-lsrv] phase 1: static raw Linux guest (write/mmap/brk/getpid/pager)
+HELLO-FROM-LINUX-GUEST / MMAP-OK / BRK-OK / PID-OK / PAGER-OK / BYE-FROM-LINUX-GUEST
+[eos-lsrv] phase 2: Debian trixie dynamic /bin/dash -> fork/exec /bin/cat /etc/os-release
+DEBIAN-ON-LINUXSERVER
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+ID=debian
+VERSION_ID="13"
+EASYOS_LINUX_SERVER_PASS
+```
+
+Kernel gaps found while doing this are filed as easy-os-kernel issues #9-#12
+(callee-saved regs not saved by the syscall fastpath; VSpace TLB flush on
+non-current address spaces + 256 FRAME_MAP VA slots; VSpace/Frame ownership and
+reclaim; shared-VSpace threads / initial full register frame / clock page /
+wait status / GET_TLS). The server works around #9 with the in-guest
+trampoline and #10 by running one guest per VSpace until the kernel fixes it.
