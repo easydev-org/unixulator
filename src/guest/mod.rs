@@ -63,6 +63,8 @@ pub enum Op {
     Getsetcontext,
     /// illumos memcntl(addr,len,cmd,arg,...): best-effort success (no-op).
     Memcntl,
+    /// illumos sysconfig(name): return a system-config scalar (phys pages, pagesize, ...).
+    Sysconfig,
     /// OpenBSD __set_tcb(tcb): set %fs via arch_prctl(SET_FS).
     SetFsTcb,
     /// BSD `__syscall(nr, args...)` indirect gate: re-dispatch a[0] as the real nr.

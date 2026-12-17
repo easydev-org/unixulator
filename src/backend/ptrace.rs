@@ -1422,7 +1422,7 @@ impl Trap for PtraceTrap {
             // UX_SSTEP: once we've serviced getsetcontext(SETUSTACK), single-step the
             // guest and log RIPs until it faults, to pinpoint the exact null-jump.
             if std::env::var_os("UX_SSTEP").is_some() && self.guest_is_illumos {
-                let hits = crate::translate::ILL_UNLINK_HITS.load(std::sync::atomic::Ordering::Relaxed);
+                let hits = crate::translate::ILL_W1_HITS.load(std::sync::atomic::Ordering::Relaxed);
                 if hits > 0 && self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0) == 0 {
                     let rq = self.getregs(tid);
                     let mut loc = String::from("?");

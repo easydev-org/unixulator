@@ -1059,3 +1059,27 @@ sort reads input, mallocs, creates+writes its /var/tmp temp file, sorts, and unl
 last gap is how the linker computes/targets those syscall-stub addresses.
 Also filled GETCONTEXT's gregs with the real RIP/arg regs (correctness; not the crash).
 5 distros still PASS (no regression).
+
+## illumos: sort produces CORRECT output on base-linux (sysconfig fix) (2026-12)
+
+BREAKTHROUGH: illumos `sort` now sorts correctly. Root cause of the long-standing
+"internal file state corrupted" / external-sort misbehaviour: illumos `sysconfig(137)`
+(used by `sysconf(_SC_PHYS_PAGES)` / `_SC_AVPHYS_PAGES`) returned ENOSYS, so sort computed
+0 physical memory and (a) chose the external-sort/temp-file path for tiny inputs and (b)
+tripped its FILE-state sanity check. Implemented `Op::Sysconfig` returning ceil:
+  _CONFIG_PAGESIZE(6)=4096, _CONFIG_PHYS_PAGES(26)=_CONFIG_AVPHYS_PAGES(27)=64Ki pages
+  (256 MiB), _CONFIG_CLK_TCK(7)=100, _CONFIG_NPROC_*=(11/12)=1.
+Also added getuid(24)/setuid(23)/setegid(136)/setreuid(202)/setregid(203) mappings.
+
+Evidence (real OmniOS/illumos /usr/bin/amd64/sort on base-linux):
+  $ printf 'c\nb\na\n' | unixulator --translate --guest illumos sort   ->  a / b / c  (correct)
+  $ sort /tmp/t.txt (t = c,b,a)                                        ->  a / b / c  (correct)
+  $ sort (stdin)  with b,a                                              ->  a / b      (correct)
+So a real illumos distribution binary now performs its actual function correctly.
+
+Residual: sort's EXIT path still faults (SIGSEGV, rip lands at libc setegid+1 region during
+`exit()`/`_fini`/atexit cleanup AFTER the correct output is written and flushed). Output is
+correct; only the process exit code is wrong (139 instead of 0). This is libc's process-
+finalization walking state we translated, one level below the syscall seam. Next: make the
+exit/fini path clean (likely an atexit handler or a FILE cleanup dereferencing a stub/GOT
+that is one byte off). 5 distros still PASS (no regression).

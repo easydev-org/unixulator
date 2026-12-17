@@ -19,7 +19,7 @@ mod n {
     pub const IOCTL: u64 = 54; pub const DUP: u64 = 41; pub const DUP2: u64 = 90;
     pub const MMAP: u64 = 115; pub const MUNMAP: u64 = 117; pub const FTRUNCATE: u64 = 130;
     pub const FSYNC: u64 = 58; pub const OPENAT: u64 = 68; pub const FSTATAT: u64 = 66;
-    pub const CLOCK_GETTIME: u64 = 191; pub const SYSTEMINFO: u64 = 139; pub const MEMCNTL: u64 = 131;
+    pub const CLOCK_GETTIME: u64 = 191; pub const SYSCONFIG: u64 = 137; pub const SYSTEMINFO: u64 = 139; pub const MEMCNTL: u64 = 131;
     pub const STAT: u64 = 18; pub const LSTAT: u64 = 88; pub const GETPID: u64 = 20; pub const GETUID: u64 = 24; pub const SETUID: u64 = 23; pub const SETEGID: u64 = 136; pub const SETREUID: u64 = 202; pub const SETREGID: u64 = 203;
     pub const GETGID: u64 = 47; pub const GETDENTS: u64 = 81; pub const READLINK: u64 = 90;
     pub const GETRANDOM: u64 = 126; pub const GETCWD: u64 = 229; pub const RESOLVEPATH: u64 = 209; pub const MMAPOBJ: u64 = 127; pub const LWP_PRIVATE: u64 = 166;
@@ -62,6 +62,7 @@ impl GuestAbi for Illumos {
             x if x == n::MUNMAP => Op::Munmap,
             x if x == n::CLOCK_GETTIME => Op::ClockGettime,
             x if x == n::SYSTEMINFO => Op::Systeminfo,
+            x if x == n::SYSCONFIG => Op::Sysconfig,
             x if x == n::MEMCNTL => Op::Memcntl,
             x if x == n::RESOLVEPATH => Op::Resolvepath,
             x if x == n::MMAPOBJ => Op::Mmapobj,

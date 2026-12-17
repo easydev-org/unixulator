@@ -335,6 +335,7 @@ fn errno() -> i32 {
 /// Counts illumos getsetcontext(SETUSTACK) calls; the base-linux backend reads it to
 /// arm one-shot single-stepping that pinpoints the first null-jump after TLS setup.
 pub static ILL_SETUSTACK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static ILL_W1_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static ILL_UNLINK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub struct Linuxulator<C: Console, F: FileSys> {
@@ -488,6 +489,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
         match op {
             crate::guest::Op::Write => {
                 let gfd = regs.a[0];
+                if gfd == 1 { ILL_W1_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
                 let ptr = regs.a[1];
                 let len = regs.a[2] as usize;
                 let mut cap = vec![0u8; len.min(64 * 1024)];
@@ -739,6 +741,23 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Action::Syscall(10, [regs.a[0], regs.a[1], prot, regs.a[3], regs.a[4], regs.a[5]])
             }      // Linux mprotect
             crate::guest::Op::Memcntl => Action::Return(0),
+            crate::guest::Op::Sysconfig => {
+                // illumos sysconfig(name) -> scalar. Without it ENOSYS makes sort think
+                // phys mem is 0 and external-sort everything. Give 256 MiB.
+                let name = regs.a[0];
+                let pagesize: u64 = 4096;
+                let pages: u64 = (256u64 * 1024 * 1024) / pagesize;
+                let v: u64 = match name {
+                    6 => pagesize,        // _CONFIG_PAGESIZE
+                    26 => pages,          // _CONFIG_PHYS_PAGES
+                    27 => pages,          // _CONFIG_AVPHYS_PAGES
+                    7 => 100,             // _CONFIG_CLK_TCK
+                    11 | 12 => 1,         // _CONFIG_NPROC_CONF/ONLN
+                    _ => 0,
+                };
+                Action::Return(v)
+            }
+
             crate::guest::Op::LwpCondBroadcast => Action::Return(0),
             crate::guest::Op::Schedctl => Action::Return((-1i64) as u64),
             crate::guest::Op::Getsetcontext => {
