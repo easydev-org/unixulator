@@ -65,14 +65,14 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 02:35:59.376886557 +0000
++++ src/arch/x86_64/user.rs	2026-12-17 03:40:01.570365509 +0000
 @@ -99,25 +99,43 @@
  }
  
  pub fn build(image: &[u8]) -> Option<(u64, u64)> {
 -    let (base, end, entry, _segs) = crate::elf::layout(image).ok()?;
 -    if base < USER_BASE {
-+    build_with(image, &[b"/bin/cat" as &[u8]])
++    build_with(image, &[b"/bin/cat" as &[u8], b"/etc/os-release" as &[u8]])
 +}
 +
 +/// Build a task address space from an ELF image. For ET_DYN (static-PIE, no
@@ -204,14 +204,16 @@
 +}
 
 # ----------------------------------------------------------------------------
-# src/syscall.rs: new supervisor memory-map primitive (for the easyos backend,
-# which has no host kernel to service guest mmap/brk):
-#   pub const SYS_SUP_MMAP: u64 = 135;  // (tid, guest_va, len, prot) -> va | u64::MAX
-#   SYS_SUP_MMAP => { alloc fresh frames via pmm::alloc_frame(), zero them, map them
-#     at [va, va+len) in target task cr3 with flags = arch::map::READ(PRESENT)|USER
-#     (|WRITE if prot&2), return va. }
-# NOTE: arch::map::READ doubles as PTE_PRESENT on x86; it MUST be set or the page
-# is non-present (was a #GP/#PF when omitted). Also: the guest-side scratch VA for
-# mmap(NULL) must be CANONICAL (< 0x0000800000000000); 0x900000000000 is non-canonical
-# and faults with #GP. The easyos backend now uses 0x8100000000 (below stack top).
+# Additional easyos kernel additions for running REAL distro guests (all in the
+# local fork /tmp/kbuild2):
+#  * src/syscall.rs: SYS_SUP_MMAP=135 (supervisor maps fresh zeroed RW frames at a
+#      given VA in a supervised task; READ bit doubles as PRESENT, must be set) and
+#      SYS_SUP_SETFS=136 (set a supervised task %fs base).
+#  * src/sched.rs: Task.fs_base field + SwitchMeta.fs_base + switch_to installs it;
+#      switch_context asm writes MSR_FS_BASE(0xC0000100) from meta[5] (preserving
+#      rcx/rdx which carry new_fpu/old_fpu).
+#  * src/arch/x86_64/user.rs: build_with loads ET_DYN at USER_BASE, builds a real
+#      argc/argv/auxv stack; argv now ["/bin/cat","/etc/os-release"] for the demo.
+# Result: a real OpenBSD /bin/cat on easyos prints the served /etc/os-release
+# (ID=openbsd) and exits cleanly.
 # ----------------------------------------------------------------------------

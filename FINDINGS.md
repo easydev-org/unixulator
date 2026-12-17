@@ -1205,3 +1205,29 @@ unhandled syscalls: getthrid(299), set_tcb(329), mprotect(74). Next blockers:
     needs a sup_mprotect or exec flag.
 Baselines musl (ALPINE-MUSL-LIBC-ON-EASYOS) and FreeBSD-ABI (ID=freebsd) still PASS with
 the new kernel.
+
+## easyos: REAL OpenBSD /bin/cat runs and prints the served /etc/os-release (2026-12)
+
+Milestone: a real OpenBSD distribution binary now RUNS CORRECTLY on easyos.
+  cat /etc/os-release  ->  ID=openbsd  VERSION_ID=7.6   then exits cleanly (task 1 exit).
+
+Enabled by per-task %fs TLS + exec/mprotect + syscall effects in the easyos backend:
+- Kernel (fork /tmp/kbuild2, docs/kernel-etdyn-poc.patch):
+  * SYS_SUP_MMAP=135: supervisor maps fresh zeroed RW frames at a chosen VA in the
+    supervised task (READ=PRESENT MUST be set; WRITE always, so PROT_NONE-then-mprotect
+    crt stacks work). 
+  * SYS_SUP_SETFS=136 + Task.fs_base + SwitchMeta.fs_base: switch_context writes
+    MSR_FS_BASE(0xC0000100) from meta[5] on every switch (preserving rcx/rdx = the FPU
+    save/restore pointers — clobbering rcx earlier crashed the kernel).
+  * build_with argv = ["/bin/cat","/etc/os-release"].
+- Backend (/tmp/ux-easyos-obsd): Action::Syscall(9 mmap)->SYS_SUP_MMAP (bump cursor at
+  canonical 0x8100000000); arch_prctl(158,SET_FS)->SYS_SUP_SETFS; getpid(39)->tid;
+  getrandom(318)/mprotect(10)->success; getpid for getthrid. The FileSys serves
+  /etc/os-release from an in-memory rootfs.
+
+Progress arc for this binary: fault at cat+0x12787 (heap unmapped) -> cat+0x22865 -> now
+runs to completion with correct output and clean exit.
+
+Still-open for a full distro suite on easyos: writable rootfs (tar/cp), fork/exec/pipes
+(real shell), and the same treatment for FreeBSD/NetBSD/DragonFly/illumos binaries.
+baselines musl + FreeBSD-ABI still PASS.
