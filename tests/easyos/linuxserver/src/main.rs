@@ -844,7 +844,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut st = [0u8; 144];
             let r = if nr == 5 {
                 let fd = a[0] as i32;
-                if fd <= 2 { stat_mode(&mut st, 0o020666, 0, 100 + fd as u64); Ok(()) }
+                if fd <= 2 { stat_mode(&mut st, 0o010600, 0, 100 + fd as u64); Ok(()) } // FIFO (pipe), not a tty: matches the real serial/pipe stdout
                 else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) }
             } else {
                 let (ptr, outptr) = if nr == 262 { (a[1], a[2]) } else { (a[0], a[1]) };
@@ -1109,7 +1109,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             gwrite(p, fds_ptr, &out);
             ret = ready;
         }
-        16 => { ret = 0; } // ioctl
+        16 => { // ioctl: stdout/stderr/stdin are NOT ttys here -> ENOTTY for
+            // terminal queries (TCGETS 0x5401, TCSETS 0x5402, TIOCGWINSZ 0x5413,
+            // TIOCSPGRP 0x5410, FIONREAD 0x541B, etc). Returning success with an
+            // uninitialised buffer makes programs (jq, glibc isatty) think they
+            // are on a tty and block or misbehave.
+            let req = a[1];
+            if a[0] <= 2 && (req == 0x5401 || req == 0x5402 || req == 0x5403 || req == 0x5404
+                || req == 0x5413 || req == 0x5410 || req == 0x541B || req == 0x5421) {
+                ret = -25; // ENOTTY
+            } else {
+                ret = 0;
+            }
+        }
         72 => { // fcntl
             match a[1] {
                 1 | 2 => { ret = 0; }
