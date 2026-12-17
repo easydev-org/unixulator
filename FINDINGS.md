@@ -1441,3 +1441,21 @@ here.
 
 Baselines verified intact with the current kernel+backend: OpenBSD ksh (KSH-EASYOS-OK -> task
 1 exit) and Alpine musl (ALPINE-MUSL-LIBC-ON-EASYOS). base-linux remains fully green (6/6).
+
+## easyos: thread %rdi arg was clobbered — fixed (real Go m threads) (2026-12)
+
+While chasing the "all Go m-threads park in umtx, none releases the semaphore" wall, found a
+real bug in the kernel entry path: `enter_user_iretq` did `mov rdi, rcx; mov rdi, rdx`,
+overwriting %rdi (= start_arg, the thread argument) with the user RSP for EVERY task. Go's
+thread entry (`mstart`) reads the `m*` from %rdi, so every spawned m started with a garbage
+argument. Fixed: only set %rdi = rsp when start_arg == 0 (the initial process image, where
+Go's _rt0 reads argc via `mov (%rdi),%rdi`); for spawned threads (start_arg != 0) keep
+%rdi = start_arg (the m pointer). Kernel-fork change (docs/kernel-etdyn-poc.patch).
+
+This is a genuine correctness fix for guest threads (FreeBSD thr_new / NetBSD _lwp_create /
+SYS_SUP_THREAD all pass an entry arg in %rdi). FreeBSD Go still does not reach main: all 3 m's
+end up parked in _umtx_op and the supervisor's cooperative wake spins them without Go's
+scheduler making progress — Go needs either (a) the m's to actually run their scheduler loop
+(now possible with the correct %rdi arg, but still blocked because the semaphore the m waits
+on is held by a goroutine that has not been scheduled) or (b) instruction-level preemption.
+Baselines intact: OpenBSD ksh (KSH-EASYOS-OK, task 1 exit), Alpine musl. base-linux 6/6.
