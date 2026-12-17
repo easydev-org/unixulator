@@ -18,6 +18,8 @@ pub enum Op {
     Exit, ExitGroup,
     Getdents64, Fstat, Newfstatat,
     Stat,
+    /// unlink(path): remove a file (translated to Linux unlinkat on the rerooted path).
+    Unlink,
     /// getrlimit/setrlimit (resource limits; libthr/libc init needs these).
     Getrlimit, Setrlimit,
     /// illumos systeminfo(cmd, buf, len): return architecture/ISA strings.

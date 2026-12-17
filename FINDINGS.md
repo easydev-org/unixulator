@@ -1022,3 +1022,22 @@ still PASS (no regression).
 
 Diagnostics added (env-gated, harmless): Regs.rip, UX_SSTEP one-shot single-stepper,
 UX_CHAIN/UX_STK crash dumps — these pin the exact null-jump instruction for future work.
+
+## illumos: sort reaches its sort loop; residual is a +1 RIP into libc .text (2026-12)
+
+After the ucontext-size and open-flags fixes, sort now: opens /tmp/in.txt, mallocs, creates
+and writes its /var/tmp temp file (correct flags/mode), issues unlink on cleanup, and runs
+its compare/merge loop. Added illumos unlink(10) -> Linux unlink(87) on the rerooted path
+was one missing op.
+
+Residual crash is now precisely a **one-byte-off code target**: the guest faults executing
+one byte INTO `setegid` (libc 0x11e1e0 -> RIP 0x11e1e1), fault=0x24. The stack around it is
+a chain of adjacent illumos syscall stubs (0x11e14d, 0x1358bb, ...), which reads like a
+**return/indirect-branch target computed off by one** (a stub-address used as a call target
+without the usual alignment), reached from libc's stdio/stat internals after the temp-file
+and stat sequence. This is inside illumos libc's own code paths, one level below the
+syscall-translation seam — it is NOT a load/reloc/malloc/op-coverage gap anymore.
+Next: dump the exact caller of 0x11e1e1 (the +1 branch) to find which libc stub returns a
+target that must be rounded/aligned, or which of our Rewrite/SetRet paths advances RIP by 1.
+Diagnostics: Regs.rip, UX_SSTEP one-shot single-stepper, UX_CHAIN/UX_STK/UX_MAPS crash dumps.
+5 distros still PASS (no regression).

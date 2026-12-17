@@ -961,6 +961,18 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
                 Action::Return(0)
             }
             crate::guest::Op::Setrlimit => Action::Return(0),
+            crate::guest::Op::Unlink => {
+                // unlink(path): reroot into guest scratch and issue Linux unlink(87).
+                let path = Self::read_path(trap, regs.a[0]);
+                let m = self.reroot(&path);
+                let scratch = regs.sp.wrapping_sub(0x800) & !0xf;
+                let mut z = m.clone(); z.push(0);
+                if trap.write_mem(scratch, &z) == z.len() {
+                    Action::Syscall(87, [scratch, 0, 0, 0, 0, 0]) // Linux unlink
+                } else {
+                    Action::Return((-12i64) as u64) // -ENOMEM
+                }
+            }
             crate::guest::Op::Stat => {
                 // stat(path, buf) / lstat(path, buf): reroot the path, stat it.
                 let path_ptr = regs.a[0];

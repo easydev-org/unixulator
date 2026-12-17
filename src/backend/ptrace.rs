@@ -827,6 +827,12 @@ impl Trap for PtraceTrap {
                             let _ = unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) };
                             let prev = self.threads.get(&tid).map(|t| t.prev_sstep_rip).unwrap_or(0);
                             eprintln!("[pt] sig={} rip={:#x} prev_sstep_rip={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, prev, q.rsp, q.rax, unsafe { si.si_addr() });
+                            eprintln!("[pt] rbx={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rdi={:#x} rsi={:#x}", q.rbx, q.r12, q.r13, q.r14, q.r15, q.rdi, q.rsi);
+                            if std::env::var_os("UX_MAPS").is_some() {
+                                if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                                    for line in maps.lines() { if line.contains("rwxp") || line.contains("sort") { eprintln!("[map] {}", line); } }
+                                }
+                            }
                             if std::env::var_os("UX_CHAIN").is_some() {
                                 if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
                                     for line in maps.lines() {
