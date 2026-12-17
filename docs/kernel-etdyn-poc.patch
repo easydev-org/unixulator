@@ -65,14 +65,14 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 02:32:20.104541367 +0000
++++ src/arch/x86_64/user.rs	2026-12-17 02:35:59.376886557 +0000
 @@ -99,25 +99,43 @@
  }
  
  pub fn build(image: &[u8]) -> Option<(u64, u64)> {
 -    let (base, end, entry, _segs) = crate::elf::layout(image).ok()?;
 -    if base < USER_BASE {
-+    build_with(image, &[])
++    build_with(image, &[b"/bin/cat" as &[u8]])
 +}
 +
 +/// Build a task address space from an ELF image. For ET_DYN (static-PIE, no
@@ -202,3 +202,18 @@
 +    let _ = end;
 +    sp
 +}
+
+# ----------------------------------------------------------------------------
+# asm/interrupts.S: syscall_entry (fastpath, used by OpenBSD `syscall` 0f05)
+# only saved caller-saved regs (rax,rdi,rsi,rdx,r8,r9,r10) + rip/rflags/rsp.
+# The unixulator supervisor reads the FULL register file via trapwords (22 u64
+# words: r15,r14,r13,r12,r11,r10,r9,r8,rbp,rdi,rsi,rdx,rcx,rbx,rax,...). The
+# callee-saved r15/r14/r13/r12/rbp/rbx (TrapFrame offsets 0,8,16,24,64,104) were
+# left as stale kernel stack zeros, so the translator saw r12-r15=0. Fixed by
+# saving/restoring those six in syscall_entry:
+#   subq $176,%rsp
+#   movq %r15,0(%rsp); movq %r14,8(%rsp); movq %r13,16(%rsp)
+#   movq %r12,24(%rsp); movq %rbp,64(%rsp); movq %rbx,104(%rsp)
+#   ...existing saves...
+# and the matching restores before sysretq.
+# ----------------------------------------------------------------------------

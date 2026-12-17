@@ -968,3 +968,27 @@ syscalls that write via %fs.
 
 Baselines unchanged with the new kernel: musl `ALPINE-MUSL-LIBC-ON-EASYOS` and
 FreeBSD-ABI `ID=freebsd` both still PASS.
+
+## easyos OpenBSD: callee-saved regs lost on syscall fastpath (fixed) + residual (2026-12)
+
+After the ET_DYN loader PoC, OpenBSD /bin/cat ran to its own code (0x12787) but faulted at
+cr2=0x38 because r12/r14 read as 0. Root cause found in the kernel: the `syscall`
+instruction fastpath (`asm/interrupts.S: syscall_entry`, used by OpenBSD — it emits
+`syscall` 0f05, never `int 0x80`) saved only caller-saved GPRs into the TrapFrame. The
+unixulator supervisor reads the FULL register file (`trapwords`, 22 words incl
+r15,r14,r13,r12,rbp,rbx at offsets 0,8,16,24,64,104); those six were stale kernel-stack
+zeros, so the translator saw r12-r15=0 → null pointer derefs in the guest.
+
+Fixed in the fork (patch appended to docs/kernel-etdyn-poc.patch): syscall_entry now
+saves/restores r15,r14,r13,r12,rbp,rbx too. Baselines (musl, FreeBSD-ABI) still PASS.
+
+Residual for full OpenBSD-on-easyos:
+  * Only ONE guest syscall (nr=0x31) reaches the supervisor before the fault; cat's crt
+    emits many `syscall`s (0x6c etc.) that are NOT delegated. The delegation path
+    (unix_syscall_park) needs to cover every `syscall`-fastpath trap for the guest (it is
+    wired for `int 0x80`; the fastpath delegation must be verified/forced for OpenBSD).
+  * OpenBSD crt0 establishes %fs (TLS) and errno (writes %fs:0x20) very early; on easyos
+    the kernel doesn't pre-set %fs, so the guest's TLS bootstrap must run through the
+    delegated translator (an OpenBSD set-tcb path) before user code touches %fs.
+This is now a syscall-delegation-coverage + TLS-bootstrap contract on the easyos side, not
+an ELF-loading gap (ET_DYN load + self-relocation + initial stack all proven working).
