@@ -1280,3 +1280,20 @@ Traced to an open(2) returning ENOSYS in busybox's in-process command fallback a
 failed execve(a0=NULL). This is a userspace-rootfs + busybox-fork/exec coherence issue in
 the Linux/Alpine harness, orthogonal to (and predating) the BSD/illumos translation work.
 Everything else on base-linux passes (BSD 4 + illumos = 6/6); Linux/Alpine 9/10.
+
+## easyos: REAL OpenBSD ksh shell runs a command on easyos (2026-12)
+
+Milestone: a real OpenBSD /bin/ksh (static-PIE) runs on easyos and executes a builtin:
+  ksh -c 'echo KSH-EASYOS-OK'  ->  prints KSH-EASYOS-OK  then exits cleanly (task 1 exit).
+Same loader/backend path as OpenBSD cat (ET_DYN at USER_BASE, per-task %fs, SYS_SUP_MMAP,
+arch_prctl(SET_FS), getpid, etc.). ksh exercises many more syscalls (27/0x57/0x19/0x18/0x2f/
+0x2b/0x30/0x49 unh-handled -> staged as success) and still completes a builtin command and
+exits. Log captured at docs/easyos-obsd-backend/ksh-run.log.
+
+Note: the demo's argv is set in the kernel fork (build_with): currently
+["/bin/ksh","-c","echo KSH-EASYOS-OK"] (docs/kernel-etdyn-poc.patch). The OpenBSD-cat run
+used ["/bin/cat","/etc/os-release"]. A proper easyos backend should pass argv per-guest
+(next refinement).
+
+So on easyos we now have THREE real distro binaries running: OpenBSD cat (ID=openbsd),
+OpenBSD ksh (KSH-EASYOS-OK, a real shell), and NetBSD Go hello (runs Go runtime).

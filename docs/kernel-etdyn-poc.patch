@@ -66,7 +66,7 @@
 +    Ok((entry.wrapping_add(bias), base.wrapping_add(bias), end.wrapping_add(bias), done.max(segments)))
 +}
 --- /tmp/user.rs.orig	2026-12-17 02:26:25.470733000 +0000
-+++ src/arch/x86_64/user.rs	2026-12-17 03:55:34.624252215 +0000
++++ src/arch/x86_64/user.rs	2026-12-17 04:07:44.802031893 +0000
 @@ -75,7 +75,11 @@
      let pml4 = paging::new_kernel_space();
      let span = end - base;
@@ -86,7 +86,7 @@
  pub fn build(image: &[u8]) -> Option<(u64, u64)> {
 -    let (base, end, entry, _segs) = crate::elf::layout(image).ok()?;
 -    if base < USER_BASE {
-+    build_with(image, &[b"/bin/cat" as &[u8], b"/etc/os-release" as &[u8]])
++    build_with(image, &[b"/bin/ksh" as &[u8], b"-c" as &[u8], b"echo KSH-EASYOS-OK" as &[u8]])
 +}
 +
 +/// Build a task address space from an ELF image. For ET_DYN (static-PIE, no

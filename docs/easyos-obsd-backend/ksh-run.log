@@ -1,0 +1,57 @@
+c[?7l[2J[0mSeaBIOS (version 1.17.0-debian-1.17.0-1ubuntu1)
+Booting from ROM..
+[mk] Rust microkernel M0 booting on qemu -machine microvm
+[mk] long mode + identity map (1 GiB, 2 MiB pages) OK
+RUST-MK-OK
+
+[mk] M2a: PVH boot info / memory map
+[mk]   hvm_start_info @ 0x21c0 magic=0x336ec578 memmap_entries=7
+[mk]   RAM 0x0 + 0x9fc00
+[mk]   RAM 0x100000 + 0xfeff000
+[mk]   RAM regions=2 total=268037120 bytes
+[mk]   PASS PVH memory map reports RAM
+[mk] M2b: physical page allocator + heap
+[mk]   PMM free=65111 / total=65111 frames (260444 KiB free, cap_frames=65535)
+[mk]   PASS PMM has free frames
+[mk]   platform: dtb_slots source=DeviceTree, fallback source=Fixed
+[mk]   PASS device-tree platform: boot falls back to fixed window, and platform::init(dtb) enumerates slots from the tree
+[mk]   PASS alloc_frame returns distinct frames
+[mk]   PASS alloc_contiguous(16) succeeds
+[mk]   PASS heap alloc: Box + Vec(1000) round-trip
+[mk]   heap steady: free_before=65080 after_warm=65080 after_2nd=65080 pooled=10
+[mk]   PASS heap free-list: repeated alloc/free reuses pooled blocks (steady PMM frame count, no leak)
+[mk]   PMM free=65080 / total=65111 frames (260320 KiB free, cap_frames=65535)
+[mk] CPU: GenuineIntel sig=0x0x606a6 PGE=1 PCID=1 INVPCID=1
+[mk] SYSCALL=1
+[mk]   PIT @100Hz, IRQ0 -> vector 0x20, interrupts enabled
+[mk] product boot: loading bootstrap from PVH module
+[mk]   bootstrap module paddr=0xff2d000 size=863144
+[mk]   spawned root task init tid=1
+[mk]   granted root task service endpoint caps
+[ez] notif ok, spawning guest
+[ez] guest spawned, running
+[mm] va=0000000000000000 len=0000000000000040 prot=0000000000000003
+[mm] va=0000000000000000 len=0000000000001000 prot=0000000000000003
+[mm] va=0000000000000000 len=0000000000000450 prot=0000000000000003
+[mm] va=0000000000000000 len=000000000000e000 prot=0000000000000000
+[mm] va=0000000000000000 len=0000000000002200 prot=0000000000000003
+[mm] va=0000000000000000 len=0000000000040000 prot=0000000000000003
+[mm] va=0000000000000000 len=0000000000040000 prot=0000000000000003
+[mm] va=0000000000000000 len=0000000000003000 prot=0000000000000003
+[unh] 0000000000000027
+[unh] 0000000000000057
+[unh] 0000000000000057
+[unh] 0000000000000019
+[unh] 0000000000000018
+[unh] 000000000000002f
+[unh] 000000000000002b
+[unh] 0000000000000030
+KSH-EASYOS-OK
+[unh] 0000000000000030
+[unh] 0000000000000030
+[unh] 0000000000000049
+[ez] guest exited
+[mk]   task 1 exit
+
+RUST-MK-M1-OK
+qemu-system-x86_64: terminating on signal 15 from pid 193004 (timeout)
