@@ -335,6 +335,7 @@ fn errno() -> i32 {
 /// Counts illumos getsetcontext(SETUSTACK) calls; the base-linux backend reads it to
 /// arm one-shot single-stepping that pinpoints the first null-jump after TLS setup.
 pub static ILL_SETUSTACK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static ILL_UNLINK_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub struct Linuxulator<C: Console, F: FileSys> {
     pub console: C,
@@ -962,6 +963,7 @@ impl<C: Console, F: FileSys> Linuxulator<C, F> {
             }
             crate::guest::Op::Setrlimit => Action::Return(0),
             crate::guest::Op::Unlink => {
+                ILL_UNLINK_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // unlink(path): reroot into guest scratch and issue Linux unlink(87).
                 let path = Self::read_path(trap, regs.a[0]);
                 let m = self.reroot(&path);

@@ -826,7 +826,19 @@ impl Trap for PtraceTrap {
                             let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
                             let _ = unsafe { libc::ptrace(libc::PTRACE_GETSIGINFO, tid, 0 as *mut libc::c_void, &mut si as *mut _ as *mut libc::c_void) };
                             let prev = self.threads.get(&tid).map(|t| t.prev_sstep_rip).unwrap_or(0);
-                            eprintln!("[pt] sig={} rip={:#x} prev_sstep_rip={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, prev, q.rsp, q.rax, unsafe { si.si_addr() });
+                            let mut vm = String::from("?");
+                            if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
+                                for line in maps.lines() {
+                                    if let Some(rng)=line.split_whitespace().next() {
+                                        if let Some((lo,hi))=rng.split_once('-') {
+                                            let lo=u64::from_str_radix(lo,16).unwrap_or(0);
+                                            let hi=u64::from_str_radix(hi,16).unwrap_or(0);
+                                            if q.rip>=lo && q.rip<hi { vm=format!("{} +{:#x}", line.split_whitespace().last().unwrap_or("anon"), q.rip-lo); }
+                                        }
+                                    }
+                                }
+                            }
+                            eprintln!("[pt] sig={} rip={:#x} (in {}) prev={:#x} rsp={:#x} rax={:#x} fault={:?}", sig, q.rip, vm, prev, q.rsp, q.rax, unsafe { si.si_addr() });
                             eprintln!("[pt] rbx={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x} rdi={:#x} rsi={:#x}", q.rbx, q.r12, q.r13, q.r14, q.r15, q.rdi, q.rsi);
                             if std::env::var_os("UX_MAPS").is_some() {
                                 if let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", self.child.id())) {
@@ -1403,7 +1415,7 @@ impl Trap for PtraceTrap {
             // UX_SSTEP: once we've serviced getsetcontext(SETUSTACK), single-step the
             // guest and log RIPs until it faults, to pinpoint the exact null-jump.
             if std::env::var_os("UX_SSTEP").is_some() && self.guest_is_illumos {
-                let hits = crate::translate::ILL_SETUSTACK_HITS.load(std::sync::atomic::Ordering::Relaxed);
+                let hits = crate::translate::ILL_UNLINK_HITS.load(std::sync::atomic::Ordering::Relaxed);
                 if hits > 0 && self.threads.get(&tid).map(|t| t.sstep_budget).unwrap_or(0) == 0 {
                     let rq = self.getregs(tid);
                     let mut loc = String::from("?");
@@ -1421,7 +1433,7 @@ impl Trap for PtraceTrap {
                         }
                     }
                     eprintln!("[sstep] arming after SETUSTACK hits={} cur_rip={:#x} in {}", hits, rq.rip, loc);
-                    self.threads.entry(tid).or_default().sstep_budget = 200000;
+                    self.threads.entry(tid).or_default().sstep_budget = 6000;
                 }
             }
 
@@ -1432,6 +1444,7 @@ impl Trap for PtraceTrap {
                 let q = self.getregs(tid);
                 let st = self.threads.entry(tid).or_default();
                 st.prev_sstep_rip = q.rip;
+                if std::env::var_os("UX_SSTEPV").is_some() { eprintln!("[sv] {:#x}", q.rip); }
                 st.sstep_budget = sstep_budget - 1;
                 unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, tid, 0 as *mut libc::c_void, resume_sig as *mut libc::c_void); }
             } else {
