@@ -1944,3 +1944,50 @@ of 1.32 G total. `ppalloc` 257 M and `ppmap` 279 M are dominated by per-page
 FRAME_MAP/VSPACE_MAP invokes (~1.3k / ~1.0k cycles each; pooled frame hits
 6365, misses 1420). Next: batch the VSPACE_MAP invokes (one command for N
 pages) and 2 MiB huge pages for anonymous mmap/brk.
+
+## Round 5: kernel bdd0e10 / 034ff7c + NX/EXEC + FRAME_MAP collision fix
+
+Kernel commits adopted:
+- `bdd0e10`: FRAME_MAP supports 4K/2M/1G (size-aligned VAs), explicit
+  VSPACE_SPLIT (method 14), NX-by-default (map::EXEC = bit 3), user-pointer
+  page-table walks, aarch64/riscv FPU, self-test removal.
+- `c77b01d`: SMP on x86_64/aarch64/riscv64 + TCB_SET_AFFINITY/CPU_COUNT/CORE_ID
+  (65-67).
+- `034ff7c` (fixes issue #19): map_frame_into scans 4096 VA slots for a free VA
+  (idempotent re-map of the same Frame), vspace_map_frame_into_root refuses to
+  overwrite a different Frame's mapping (no more wrong frame_refs decrement).
+  Before this fix a server with >256 live Frames got VA collisions: a cached
+  server VA aliased another Frame and live Frames were freed early (trap-frame
+  page filled with code bytes -> intermittent gzip SIGSEGV).
+
+easyrt: `b5b0628` set_affinity/cpu_count/core_id wrappers.
+
+linuxserver: `1a7c265` requests P_EXEC (map::EXEC bit 3) for PF_X ELF segments,
+vDSO pages and mmap PROT_EXEC (required by the NX-by-default kernel ABI).
+Pooled Frames keep their server FRAME_MAP (fmap_forget only on explicit
+unmap/exit), and the kernel now gives each live FRAME_MAP a unique VA.
+
+Microbench (bench.c, KVM, 1 iteration, kernel 034ff7c):
+
+| arm | syscall | write | file | forkexec | mmap | cpu | total |
+|---|---|---|---|---|---|---|---|
+| native | 12.3 ms | 7.3 ms | 3.7 ms | 4.8 ms | 1.5 ms | 356 ms | 386 ms |
+| base-linux + linuxserver | 180 ms | 90 ms | 8.9 ms | 90 ms | 418 ms | 356 ms | 1.14 s |
+| QEMU/KVM easyos + linuxserver | 279 ms | 140 ms | 17.3 ms | 46 ms | 55 ms | 354 ms | 880 ms |
+
+(easyos total was 1.13-1.15 s in round 3; mmap 140 -> 55 ms, syscall 288 -> 279 ms.)
+
+Real workloads (KVM, kernel 034ff7c, wall-clock ms incl. fork+exec of dash):
+
+| workload | native | easyos round 4 (ac5a43d) | easyos round 5 (034ff7c) |
+|---|---|---|---|
+| jq `length` | 32 | 296-399 | 252-255 |
+| rg `-c NEEDLE` | 4 | 184-215 | 117 |
+| gzip `-c text > /dev/null` | 16 | 117-154 | 98-101 |
+| dash 40x cat text > /dev/null | 119 | 2086-2969 | 1396-1445 |
+
+easyos dash 10x profile (rdtsc): total 855 M cycles; fwork (server fault
+handling) 53 M, fwait (guest run + trap round trip) 399 M, swork 49 M, swait
+240 M; 601 faults / 7476 pages populated (rootfs 6172, anon 1304), ppalloc
+19 M, ppmap 38 M, ppcopy 10 M. Remaining cost is now dominated by guest
+execution + trap round-trip latency, not by the pager.
