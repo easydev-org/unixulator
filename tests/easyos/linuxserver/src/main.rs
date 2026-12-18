@@ -511,7 +511,10 @@ fn frame_pool() -> &'static mut Vec<(usize, u64)> {
     unsafe { if FRAME_POOL.is_none() { FRAME_POOL = Some(Vec::new()); } FRAME_POOL.as_mut().unwrap() }
 }
 fn free_frame(slot: usize, objid: u64) {
-    fmap_forget(slot);
+    // Keep the server's FRAME_MAP of a pooled Frame alive: forgetting it costs
+    // an UNMAP_FRAME invoke and reusing it costs a FRAME_MAP invoke per page.
+    // The mapping is still valid for the pooled Frame; the VA is revalidated by
+    // fmap_va() (which handles VA collisions with other live Frames).
     frame_pool().push((slot, objid));
 }
 /// Allocate a Frame, reusing a pooled one when available, zeroed.
@@ -1937,12 +1940,13 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
         // Already mapped and writable (or a read fault): re-execute.
         return true;
     }
-    // Lazy first touch: materialise a 32-page window of the VMA around the
-    // faulting page in one trap (amortises the trap + server round-trip and
-    // still avoids mapping untouched regions like spare stack).
+    // Lazy first touch: materialise a forward window of the VMA from the
+    // faulting page in one trap. File-backed (rootfs) segments are dense and
+    // read through at startup, so they get a much larger window than anonymous
+    // mappings (which may be large and sparse, e.g. a 2 MiB heap or a mmap).
+    let win_pages: u64 = match vma.backing { Backing::Rootfs { .. } => 512, Backing::Anon => 64 };
     if populate_page(p, page).is_none() { return false; }
-    let win_start = page & !(31u64 * 0x1000);
-    let win_end = core::cmp::min(win_start + 32 * 0x1000, vma.end);
+    let win_end = core::cmp::min(page + win_pages * 0x1000, vma.end);
     let mut q = page + 0x1000;
     while q < win_end {
         if !p.pages.contains_key(&q) {
