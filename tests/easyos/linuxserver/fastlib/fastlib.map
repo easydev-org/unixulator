@@ -1,0 +1,6 @@
+EASYFAST_1.0 {
+  global:
+    getpid; getppid; gettid; getuid; getgid; geteuid; getegid;
+    getpgrp; getpgid; sched_getcpu; getpagesize;
+  local: *;
+};

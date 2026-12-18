@@ -68,6 +68,18 @@ include!(concat!(env!("OUT_DIR"), "/lsrv_embed.rs"));
 
 static mut ROOTFS: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
 static mut VDSO_IMAGE: Option<Vec<u8>> = None;
+/// Guest-side fast path library (LD_PRELOAD): answers getpid/getuid/... from a
+/// read-only info page the server maps into every guest (Wine's "keep the
+/// server out of the hot path").
+static mut FASTLIB_IMAGE: Option<Vec<u8>> = None;
+fn fastlib_image() -> &'static [u8] {
+    unsafe {
+        if FASTLIB_IMAGE.is_none() { FASTLIB_IMAGE = Some(FASTLIB_ELF.to_vec()); }
+        FASTLIB_IMAGE.as_ref().unwrap().as_slice()
+    }
+}
+const EASYINFO_VA: u64 = 0x7f00_0000_1000;
+const FASTLIB_GUEST_PATH: &[u8] = b"/lib/x86_64-linux-gnu/libeasyfast.so";
 fn vdso_image() -> &'static [u8] {
     unsafe {
         if VDSO_IMAGE.is_none() {
@@ -75,6 +87,32 @@ fn vdso_image() -> &'static [u8] {
             VDSO_IMAGE = Some(img.unwrap_or_default());
         }
         VDSO_IMAGE.as_ref().unwrap().as_slice()
+    }
+}
+
+/// Map the read-only identity page at EASYINFO_VA and fill it. Returns true on
+/// success (base-linux returns false: its guest monitor uses its own info page).
+fn map_info_page(p: &mut Proc) -> bool {
+    #[cfg(target_os = "linux")]
+    { let _ = p; return false; }
+    #[allow(unreachable_code)]
+    {
+        if map_fresh_page(p, EASYINFO_VA, P_READ | P_USER).is_none() { return false; }
+        let mut info = [0u64; 16];
+        info[0] = 0x45415359494e464f; // "EASYINFO"
+        info[1] = p.pid;              // pid
+        info[2] = p.parent_pid;       // ppid
+        info[3] = 0;                  // uid
+        info[4] = 0;                  // gid
+        info[5] = 0;                  // euid
+        info[6] = 0;                  // egid
+        info[7] = p.pid;              // tid
+        info[8] = 4096;               // pagesize
+        info[9] = 1;                  // ncpu
+        let mut b = [0u8; 128];
+        for i in 0..16 { b[i*8..i*8+8].copy_from_slice(&info[i].to_le_bytes()); }
+        gwrite(p, EASYINFO_VA, &b);
+        true
     }
 }
 
@@ -136,6 +174,7 @@ fn rootfs() -> &'static mut Vec<(Vec<u8>, Vec<u8>)> {
         if ROOTFS.is_none() {
             let mut v: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             for (p, d) in ROOTFS_FILES.iter() { v.push((p.to_vec(), d.to_vec())); }
+            if !FASTLIB_ELF.is_empty() { v.push((FASTLIB_GUEST_PATH.to_vec(), FASTLIB_ELF.to_vec())); }
             ROOTFS = Some(v);
         }
         ROOTFS.as_mut().unwrap()
@@ -971,6 +1010,9 @@ fn elf_interp(d: &[u8]) -> Vec<u8> {
 /// glibc's dynamic loader disable AVX/AVX2 ifuncs before they are used.
 fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
     let mut env: Vec<Vec<u8>> = Vec::new();
+    if !FASTLIB_ELF.is_empty() {
+        env.push(b"LD_PRELOAD=/lib/x86_64-linux-gnu/libeasyfast.so".to_vec());
+    }
     env.push(b"GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-AVX".to_vec());
     env.push(b"PATH=/bin:/usr/bin".to_vec());
     env.push(b"HOME=/root".to_vec());
@@ -1046,6 +1088,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     auxv.push((4, loaded.phent));     // AT_PHENT
     auxv.push((5, loaded.phnum));     // AT_PHNUM
     auxv.push((7, loaded.base));      // AT_BASE
+    let _ = map_info_page(&mut p);
     let vdso = map_vdso(&mut p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
     let envp = default_env(&elf);
@@ -1608,6 +1651,7 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     auxv.push((4, loaded.phent));
     auxv.push((5, loaded.phnum));
     auxv.push((7, loaded.base));
+    let _ = map_info_page(p);
     let vdso = map_vdso(p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
     let envp = default_env(&elf);
@@ -1768,8 +1812,22 @@ fn main() -> ! {
                 let pi2 = if j < pi { pi - 1 } else { pi };
                 let _ = e::resume_and_wait(procs[pi2].tid, notif);
             } else {
-                // block the parent until a child exits
-                procs[pi].wait_for = Some((want, st_ptr));
+                // No exited child yet: if the caller has NO matching child at
+                // all, Linux returns -ECHILD instead of blocking (dash waits in
+                // a loop until wait4 reports ECHILD). Also honour WNOHANG.
+                let has_child = procs.iter().enumerate().any(|(j, cp)| {
+                    j != pi && cp.parent_pid == procs[pi].pid
+                        && (want <= 0 || cp.pid == want as u64)
+                });
+                let nohang = (a[2] as i32) & 1 != 0;
+                if !has_child || nohang {
+                    w[R_RAX] = if has_child { 0 } else { (-10i64) as u64 }; // 0 / -ECHILD
+                    tf_store(&procs[pi], &w);
+                    let _ = e::resume_and_wait(procs[pi].tid, notif);
+                } else {
+                    // block the parent until a child exits
+                    procs[pi].wait_for = Some((want, st_ptr));
+                }
             }
             continue;
         }
@@ -1878,23 +1936,20 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, vdso_base: 0,
     };
-    // Copy each materialised page into a fresh Frame for the child (pooled
-    // frames make this cheap: ~0.7 ms per fork+exec in the bench). COW sharing
-    // via RO parent remap is still under investigation: on kernel cf76bcc the
-    // forked child's subsequent trap frame comes back corrupted after the
-    // parent/child COW breaks (reproducible with the bench guest; the kernel's
-    // own cowver test passes, so it looks like a VSPACE_PROTECT/TCB_RESUME
-    // interaction when two tasks share the same Frame).
-    for (&va, pg) in parent.pages.iter() {
-        let (nslot, nobjid) = alloc_frame_zeroed()?;
-        let rights = vma_for(parent, va & !0xfff).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
-        if !e::vspace_map_rights(vspace, nslot, va, rights) { let _ = e::obj_destroy(nobjid); return None; }
-        let mut tmp = [0u8; 4096];
-        frame_read(pg.slot, 0, &mut tmp);
-        frame_write(nslot, 0, &tmp);
-        frame_ref_inc(nobjid);
-        child.pages.insert(va, Page { slot: nslot, objid: nobjid, cow: false });
+    // COW fork: share the parent's materialised Frames read-only with the child
+    // and protect the parent's PTEs read-only. The first write in either process
+    // faults and handle_fault copies the page. Kernel c035a4f fixed the #PF
+    // shared-IST stack bug that corrupted the child's trap frame (#18), and
+    // #16 (cf76bcc) made VSPACE_PROTECT invalidate the parent's writable TLB.
+    for (&va, pg) in parent.pages.iter_mut() {
+        let ro = P_READ | P_USER;
+        if !e::vspace_map_rights(vspace, pg.slot, va, ro) { return None; }
+        frame_ref_inc(pg.objid);
+        pg.cow = true;
+        child.pages.insert(va, Page { slot: pg.slot, objid: pg.objid, cow: true });
+        let _ = e::vspace_protect(parent.vspace, va, ro);
     }
+    let _ = map_info_page(&mut child);
     let _ = map_vdso(&mut child);
     // Child starts from its shared trap-frame page: the kernel's task_bootstrap
     // loads the full register frame (enter_user_frame) when RIP != 0.
