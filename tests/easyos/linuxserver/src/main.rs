@@ -1322,7 +1322,8 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         // multi-MB files per read would exhaust the heap).
         let rf = rootfs();
         let data = &rf[fdinfo.file].1;
-        let n = core::cmp::min(len, data.len().saturating_sub(fdinfo.pos));
+        if fdinfo.pos >= data.len() { return 0; }
+        let n = core::cmp::min(len, data.len() - fdinfo.pos);
         let written = gwrite(p, ptr, &data[fdinfo.pos..fdinfo.pos + n]);
         if let Some(f) = p.fds.get_mut(&fd) { f.pos += written; }
         return written as i64;
@@ -1410,9 +1411,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if let Some(f) = p.fds.get(&fd).copied() {
                 let rf = rootfs();
                 let data = &rf[f.file].1;
-                let n = if off >= data.len() { 0 } else { core::cmp::min(len, data.len() - off) };
-                let mut tmp = Vec::new(); tmp.extend_from_slice(&data[off..off + n]);
-                ret = gwrite(p, ptr, &tmp) as i64;
+                if off >= data.len() { ret = 0; }
+                else {
+                    let n = core::cmp::min(len, data.len() - off);
+                    let written = gwrite(p, ptr, &data[off..off + n]) as i64;
+                    ret = written;
+                }
             } else { ret = -9; }
         }
         18 => { // pwrite64
