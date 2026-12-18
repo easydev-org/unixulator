@@ -2166,14 +2166,20 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let exec_pages: Vec<u64> = parent.pages.keys().copied()
         .filter(|&va| vma_for(parent, va).map(|v| v.rights & P_EXEC != 0).unwrap_or(false))
         .collect();
+    let writable_pages: Vec<u64> = parent.pages.keys().copied()
+        .filter(|&va| vma_for(parent, va).map(|v| v.rights & P_WRITE != 0).unwrap_or(true))
+        .collect();
     for (&va, pg) in parent.pages.iter_mut() {
         let x = if exec_pages.contains(&va) { P_EXEC } else { 0 };
         let ro = P_READ | P_USER | x;
         if !e::vspace_map_rights(vspace, pg.slot, va, ro) { return None; }
         frame_ref_inc(pg.objid);
+        // Pages whose VMA is already read-only (or already COW-shared) need no
+        // VSPACE_PROTECT on the parent: saves one invoke per code page.
+        let need_protect = pg.cow || writable_pages.contains(&va);
         pg.cow = true;
-        child.pages.insert(va, Page { slot: pg.slot, objid: pg.objid, cow: true });
-        let _ = e::vspace_protect(parent.vspace, va, ro);
+        child.pages.insert(va, Page { slot: pg.slot, objid: pg.objid, cow: need_protect });
+        if need_protect { let _ = e::vspace_protect(parent.vspace, va, ro); }
     }
     let _ = map_info_page(&mut child);
     let _ = map_vdso(&mut child);
