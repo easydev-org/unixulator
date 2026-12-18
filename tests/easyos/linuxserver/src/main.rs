@@ -132,7 +132,10 @@ fn map_vdso(p: &mut Proc) -> u64 {
     // Map VDSO_PAGES zero pages at VDSO_BASE; copy each PT_LOAD segment in.
     let mut va = VDSO_BASE;
     while va < VDSO_BASE + VDSO_PAGES * 0x1000 {
-        if map_fresh_page(p, va, P_READ | P_USER | P_EXEC).is_none() { return 0; }
+        // vDSO pages are mapped RWX: a self-relocating static glibc (static-pie)
+        // adjusts the vDSO's dynamic section (RW segment) at startup, and the
+        // RELRO/GNU_RELRO mprotect then makes it read-only.
+        if map_fresh_page(p, va, P_READ | P_WRITE | P_USER | P_EXEC).is_none() { return 0; }
         va += 0x1000;
     }
     let e_phoff = rd64(img, 32) as usize;
@@ -993,6 +996,7 @@ fn load_elf_into(p: &mut Proc, image: &[u8], elf_idx: Option<usize>, load_bias: 
     let mut bias = 0u64;
     if e_type == 3 { bias = load_bias.unwrap_or(0x6000_0000_0000); }
     let mut brk_end = 0u64;
+    let mut phdr = 0u64;
     for i in 0..e_phnum {
         let o = e_phoff as usize + i as usize * e_phent as usize;
         if o + 56 > image.len() { break; }
@@ -1003,6 +1007,13 @@ fn load_elf_into(p: &mut Proc, image: &[u8], elf_idx: Option<usize>, load_bias: 
         let p_vaddr = rd64(image, o + 16) + bias;
         let p_filesz = rd64(image, o + 32);
         let p_memsz = rd64(image, o + 40);
+        // AT_PHDR: the virtual address of the program headers. For a non-PIE
+        // ET_EXEC not linked at the same base as its file offset (e.g. a static
+        // binary at 0x40000000) this is NOT e_phoff; compute it from the load
+        // segment that contains e_phoff.
+        if phdr == 0 && e_phoff >= p_offset && e_phoff < p_offset + core::cmp::max(p_filesz, p_memsz) {
+            phdr = p_vaddr + (e_phoff - p_offset);
+        }
         let mut rights = P_READ | P_USER;
         if p_flags & 2 != 0 { rights |= P_WRITE; }
         if p_flags & 1 != 0 { rights |= P_EXEC; }
@@ -1015,10 +1026,11 @@ fn load_elf_into(p: &mut Proc, image: &[u8], elf_idx: Option<usize>, load_bias: 
             backing: Backing::Rootfs { idx: elf_idx, vaddr: p_vaddr, off: p_offset, filesz: p_filesz },
         });
     }
+    if phdr == 0 { phdr = bias.wrapping_add(e_phoff); }
     Some(Loaded {
         vspace: p.vspace,
         entry: e_entry.wrapping_add(bias),
-        phdr: bias.wrapping_add(e_phoff),
+        phdr,
         phent: e_phent, phnum: e_phnum, base: bias,
         brk_end: (brk_end + 0x1000) & !0xfff,
     })
@@ -1455,6 +1467,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 match fs_stat(&path, &mut st) { Ok(()) => { gwrite(p, outptr, &st); Ok(()) } Err(e) => Err(e) }
             };
             ret = match r { Ok(()) => { if nr == 5 { gwrite(p, a[1], &st); } 0 } Err(e) => e };
+        }
+        89 | 267 => { // readlink / readlinkat(path, buf, bufsiz)
+            let (ptr, outptr, len) = if nr == 267 { (a[1], a[2], a[3] as usize) } else { (a[0], a[1], a[2] as usize) };
+            let path = gread_cstr(p, ptr, 256);
+            let val: Vec<u8> = if path == b"/proc/self/exe" { p.argv0.clone() } else { Vec::new() };
+            let n = core::cmp::min(core::cmp::min(val.len(), len), 4000);
+            if n > 0 { gwrite(p, outptr, &val[..n]); }
+            ret = n as i64;
         }
         9 => { // mmap(addr, len, prot, flags, fd, off)
             let addr = a[0]; let len = (a[1] + 0xfff) & !0xfff;
