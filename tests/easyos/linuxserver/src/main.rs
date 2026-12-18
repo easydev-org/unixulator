@@ -464,6 +464,14 @@ struct Page {
     cow: bool,
 }
 
+/// A 2 MiB huge page (Frame of FRAME_SIZE_2M) mapped at a 2 MiB-aligned VA.
+#[derive(Clone, Copy)]
+struct HugePage {
+    slot: usize,
+    objid: u64,
+    rights: u8,
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -472,6 +480,9 @@ struct Proc {
     tf_objid: u64,
     /// guest VA -> Page (page granularity)
     pages: BTreeMap<u64, Page>,
+    /// 2 MiB huge pages: 2 MiB-aligned VA -> HugePage (anonymous mmap/brk only;
+    /// split back into 4 KiB Pages on partial munmap/mprotect or fork)
+    huge: BTreeMap<u64, HugePage>,
     /// lazy memory regions
     vmas: Vec<Vma>,
     brk_base: u64,
@@ -520,6 +531,101 @@ fn free_frame(slot: usize, objid: u64) {
     // fmap_va() (which handles VA collisions with other live Frames).
     frame_pool().push((slot, objid));
 }
+/// 2 MiB Frame pool (slots of retyped 2 MiB frames, kept for reuse).
+static mut HUGE_POOL: Option<Vec<(usize, u64)>> = None;
+fn huge_pool() -> &'static mut Vec<(usize, u64)> {
+    unsafe { if HUGE_POOL.is_none() { HUGE_POOL = Some(Vec::new()); } HUGE_POOL.as_mut().unwrap() }
+}
+/// Cached untyped region for carving 2 MiB frames: (untyped cap slot, next
+/// byte offset, total bytes). One 16 MiB untyped yields eight 2 MiB frames.
+static mut HUGE_UNTYPED: Option<(usize, u64, u64)> = None;
+fn alloc_huge_frame() -> Option<(usize, u64)> {
+    #[cfg(target_os = "linux")]
+    { return None; }
+    #[allow(unreachable_code)]
+    {
+        if let Some((slot, objid)) = huge_pool().pop() {
+            if let Some(va) = fmap_va(slot) {
+                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 0x20_0000); }
+                return Some((slot, objid));
+            }
+        }
+        let (uslot, off, total) = unsafe {
+            match HUGE_UNTYPED {
+                Some((u, o, t)) if o + 0x20_0000 <= t => (u, o, t),
+                _ => {
+                    let u = e::untyped_create(4096)?; // 16 MiB, 2 MiB aligned
+                    HUGE_UNTYPED = Some((u, 0, 4096 * 4096));
+                    (u, 0, 4096 * 4096)
+                }
+            }
+        };
+        let _ = total;
+        let slot = e::untyped_retype_frame_sized(uslot, off, e::FRAME_SIZE_2M)?;
+        unsafe { HUGE_UNTYPED = Some((uslot, off + 0x20_0000, 4096 * 4096)); }
+        let objid = e::cap_objid(slot)?;
+        // ensure the server can access the 2 MiB frame (FRAME_MAP supports 2M
+        // on kernel bdd0e10+; failure is not fatal: the guest mapping is what
+        // matters, server-side reads/writes will just skip).
+        let _ = fmap_va(slot);
+        Some((slot, objid))
+    }
+}
+/// True if objid belongs to a 2 MiB Frame (kept in the huge pool on free).
+static mut HUGE_OBJIDS: Option<BTreeMap<u64, bool>> = None;
+fn huge_objids() -> &'static mut BTreeMap<u64, bool> {
+    unsafe { if HUGE_OBJIDS.is_none() { HUGE_OBJIDS = Some(BTreeMap::new()); } HUGE_OBJIDS.as_mut().unwrap() }
+}
+fn free_frame_maybe_huge(slot: usize, objid: u64) {
+    if huge_objids().remove(&objid).is_some() {
+        huge_pool().push((slot, objid));
+    } else {
+        free_frame(slot, objid);
+    }
+}
+/// Try to map the 2 MiB huge page covering `page` for an anonymous VMA.
+/// Returns true if the whole 2 MiB range is now mapped (via a huge Frame).
+fn try_map_huge(p: &mut Proc, page: u64, vma: &Vma) -> bool {
+    if !matches!(vma.backing, Backing::Anon) { return false; }
+    if p.pages.contains_key(&page) || p.huge.contains_key(&(page & !0x1f_ffff)) { return false; }
+    let hb = page & !(0x20_0000u64 - 1);
+    // The whole 2 MiB range must lie inside the VMA.
+    if hb < vma.start || hb + 0x20_0000 > vma.end { return false; }
+    // No 4 KiB page may already be materialised inside the range.
+    for (&va, _) in p.pages.range(hb..hb + 0x20_0000) { let _ = va; return false; }
+    let (slot, objid) = match alloc_huge_frame() { Some(x) => x, None => return false };
+    if !e::vspace_map_rights(p.vspace, slot, hb, vma.rights) {
+        free_frame_maybe_huge(slot, objid);
+        return false;
+    }
+    huge_objids().insert(objid, true);
+    frame_ref_inc(objid);
+    p.huge.insert(hb, HugePage { slot, objid, rights: vma.rights });
+    true
+}
+/// Split a 2 MiB huge page into 512 materialised 4 KiB Pages (keeps the same
+/// Frame object; kernel VSPACE_SPLIT installs the 512 PTEs and bumps the
+/// frame's mapping refs to 512). Returns false if the split failed.
+fn split_huge_page(p: &mut Proc, hb: u64) -> bool {
+    let hp = match p.huge.get(&hb).copied() { Some(h) => h, None => return false };
+    if !e::vspace_split(p.vspace, hb) { return false; }
+    p.huge.remove(&hb);
+    // server-side refcount: one mapping ref per 4 KiB leaf now.
+    {
+        let rf = frame_refs();
+        rf.insert(hp.objid, 512);
+    }
+    for k in 0..512u64 {
+        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false });
+    }
+    true
+}
+/// Split every huge page of `p` (used before fork, which COW-shares 4 KiB
+/// pages).
+fn split_all_huge(p: &mut Proc) {
+    let bases: Vec<u64> = p.huge.keys().copied().collect();
+    for hb in bases { let _ = split_huge_page(p, hb); }
+}
 /// Allocate a Frame, reusing a pooled one when available, zeroed.
 fn alloc_frame_zeroed() -> Option<(usize, u64)> {
     if let Some((slot, objid)) = frame_pool().pop() {
@@ -548,6 +654,8 @@ fn gread(p: &mut Proc, va: u64, out: &mut [u8]) -> usize {
     while done < out.len() {
         let cur = va + done as u64;
         let page = cur & !0xfff;
+        let hb = page & !(0x20_0000u64 - 1);
+        if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
         if !p.pages.contains_key(&page) { let _ = populate_page(p, page); }
         let slot = match p.pages.get(&page) { Some(pg) => pg.slot, None => break };
         let off = (cur & 0xfff) as usize;
@@ -562,6 +670,8 @@ fn gwrite(p: &mut Proc, va: u64, data: &[u8]) -> usize {
     while done < data.len() {
         let cur = va + done as u64;
         let page = cur & !0xfff;
+        let hb = page & !(0x20_0000u64 - 1);
+        if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
         if !p.pages.contains_key(&page) {
             // Materialise from VMA if present, else create a plain RW page
             // (guest writes to brk/mmap/stack regions always have a VMA;
@@ -939,6 +1049,8 @@ fn set_vma_prot(p: &mut Proc, start: u64, end: u64, rights: u8) {
 
 /// Drop a materialised page: unmap from VSpace, release its Frame reference.
 fn remove_page(p: &mut Proc, page: u64) {
+    let hb = page & !(0x20_0000u64 - 1);
+    if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
     if let Some(pg) = p.pages.remove(&page) {
         let _ = e::vspace_unmap_va(p.vspace, page);
         // drop this Proc's reference; destroy the Frame at 0 refs
@@ -955,6 +1067,16 @@ fn remove_page(p: &mut Proc, page: u64) {
 
 /// Destroy every mapping of a Proc (used by exec/exit).
 fn clear_proc_mem(p: &mut Proc) {
+    let hbases: Vec<u64> = p.huge.keys().copied().collect();
+    for hb in hbases {
+        if let Some(hp) = p.huge.remove(&hb) {
+            let _ = e::vspace_unmap_va(p.vspace, hb);
+            let rf = frame_refs();
+            let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+            if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+            else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+        }
+    }
     let pages: Vec<u64> = p.pages.keys().copied().collect();
     for page in pages { remove_page(p, page); }
     p.vmas.clear();
@@ -1096,7 +1218,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let tf_objid = e::cap_objid(tf_slot).unwrap_or(0);
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut p = Proc {
-        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), vmas: Vec::new(),
+        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: Vec::new(),
         brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0,
         fds: BTreeMap::new(), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
@@ -1344,6 +1466,16 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
             if prot & 4 != 0 { rights |= P_EXEC; }
+            let hbases: Vec<u64> = p.huge.keys().copied()
+                .filter(|&hb| hb < addr + len && hb + 0x20_0000 > addr).collect();
+            for hb in hbases {
+                if hb >= addr && hb + 0x20_0000 <= addr + len {
+                    let _ = e::vspace_protect(p.vspace, hb, rights);
+                    if let Some(hp) = p.huge.get_mut(&hb) { hp.rights = rights; }
+                } else {
+                    let _ = split_huge_page(p, hb);
+                }
+            }
             set_vma_prot(p, addr, addr + len, rights);
             let mut va = addr;
             while va < addr + len {
@@ -1357,6 +1489,24 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         11 => { // munmap(addr, len)
             let addr = a[0] & !0xfff; let len = (a[1] + 0xfff) & !0xfff;
+            // Split any huge page partially covered by this munmap; a fully
+            // covered huge page is unmapped whole below.
+            let hbases: Vec<u64> = p.huge.keys().copied()
+                .filter(|&hb| hb < addr + len && hb + 0x20_0000 > addr).collect();
+            for hb in hbases {
+                if hb >= addr && hb + 0x20_0000 <= addr + len {
+                    // whole huge page removed: unmap it directly
+                    if let Some(hp) = p.huge.remove(&hb) {
+                        let _ = e::vspace_unmap_va(p.vspace, hb);
+                        let rf = frame_refs();
+                        let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+                        if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+                        else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+                    }
+                } else {
+                    let _ = split_huge_page(p, hb);
+                }
+            }
             remove_vmas(p, addr, addr + len);
             // only walk pages that actually exist in this range
             let victims: Vec<u64> = p.pages.keys().copied()
@@ -1922,6 +2072,9 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
         }
     };
     if is_write && vma.rights & P_WRITE == 0 { return false; }
+    // A page already covered by a 2 MiB huge page: mapping is installed, just
+    // re-execute (the kernel refuses to map a 4 KiB page over a huge leaf).
+    if p.huge.contains_key(&(page & !(0x20_0000u64 - 1))) { return true; }
     if let Some(pg) = p.pages.get(&page).copied() {
         if pg.cow && is_write {
             // COW break: copy the shared Frame into a fresh writable Frame.
@@ -1947,6 +2100,9 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
         // Already mapped and writable (or a read fault): re-execute.
         return true;
     }
+    // Anonymous VMAs that fully cover a 2 MiB-aligned range get one huge Frame
+    // (one fault for 512 pages). Otherwise fall through to the 4 KiB path.
+    if try_map_huge(p, page, &vma) { return true; }
     // Lazy first touch: materialise a forward window of the VMA from the
     // faulting page in one trap. File-backed (rootfs) segments are dense and
     // read through at startup, so they get a much larger window than anonymous
@@ -1972,7 +2128,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let tf_objid = e::cap_objid(tf_slot).unwrap_or(0);
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut child = Proc {
-        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), vmas: parent.vmas.clone(),
+        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, vdso_base: 0,
@@ -1982,6 +2138,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     // faults and handle_fault copies the page. Kernel c035a4f fixed the #PF
     // shared-IST stack bug that corrupted the child's trap frame (#18), and
     // #16 (cf76bcc) made VSPACE_PROTECT invalidate the parent's writable TLB.
+    split_all_huge(parent);
     let exec_pages: Vec<u64> = parent.pages.keys().copied()
         .filter(|&va| vma_for(parent, va).map(|v| v.rights & P_EXEC != 0).unwrap_or(false))
         .collect();
