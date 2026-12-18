@@ -1878,3 +1878,34 @@ TSC counter/hz/ns, Frame deferred-free, TCB_RESUME_WAIT) and easyrt 4c81da8
 
 easyos total 1.08 s (was 1.13-1.32 s in round 1): syscall 390->328 ms,
 write 200->138 ms, forkexec 20-42 ms, mmap 140-234 ms (noisy).
+
+## Round 3: guest vDSO + base-linux spin/pinning
+
+- linuxserver acc866d: tiny no-libc vDSO (tests/easyos/linuxserver/vdso/vdso.c)
+  compiled by build.rs and mapped at 0x7f00_0000_0000 (8 pages) into every guest
+  VSpace (spawn/exec/fork), AT_SYSINFO_EHDR in auxv. Exports __vdso_clock_gettime,
+  __vdso_gettimeofday, __vdso_time, __vdso_clock_getres, __vdso_getcpu reading
+  the easyos clock page (CLOCK_VA 0x80_2000_0000: ns + TSC counter/hz). glibc
+  resolves clock_gettime/gettimeofday/time via vDSO -> no syscall trap.
+  Verified: clocktest prints vdso=7f0000000000 with valid timestamp; two-phase
+  test PASS; bench fail=0.
+- easyrt 8d220fe (base-linux): spin ~20k iterations before futex_wait on both
+  sides of the trap handshake; guest pinned to CPU 1, server to CPU 0. On a
+  multi-core host the trap->server->resume handshake now completes in parallel
+  without a context switch.
+
+4-way bench (same guest, same checksum; kernel cf76bcc, easyrt 8d220fe):
+
+| arm | syscall | write | file | forkexec | mmap | cpu | total |
+|---|---|---|---|---|---|---|---|
+| native | 12.3 ms | 7.2 ms | 3.9 ms | 7.7 ms | 1.5 ms | 359 ms | 391 ms |
+| QEMU/KVM Linux VM | 13.3 ms | 8.0 ms | 1.8 ms | 3.0 ms | 6.6 ms | 364 ms | 399 ms |
+| base-linux + linuxserver (SUD, pinned+spin) | 189 ms | 94 ms | 9 ms | 87 ms | 230 ms | 360 ms | 968 ms |
+| QEMU/KVM easyos + linuxserver (vDSO) | 288 ms | 147 ms | 9-20 ms | 32-43 ms | 220-288 ms | 362 ms | 1.07-1.15 s |
+
+base-linux arm improved ~2.5x (2.39 s -> 0.97 s; syscall 11.4 us -> 1.9 us per
+syscall) and is now slightly faster than easyos on syscall-bound phases, since
+both sides spin on separate cores instead of paying a scheduler switch. easyos
+syscall 328->288 ms (resume_and_wait + fewer server invokes), write 138->147 ms
+(noise). forkexec in base-linux rose because fork now also copies the vDSO
+pages.
