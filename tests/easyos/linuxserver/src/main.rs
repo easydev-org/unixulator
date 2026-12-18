@@ -198,6 +198,13 @@ fn stdin_buf() -> &'static mut Vec<u8> {
 }
 
 fn console(s: &[u8]) { e::console_write(s); }
+
+/// Tell the base-linux v2 monitor that a task is blocked inside the server
+/// (wait4) so its trap does not look like a pending event (no-op on easyos).
+#[cfg(target_os = "linux")]
+fn set_blocked(tid: usize, blocked: bool) { e::linux::set_task_blocked(tid, blocked); }
+#[cfg(not(target_os = "linux"))]
+fn set_blocked(_tid: usize, _blocked: bool) {}
 fn hex(v: u64) {
     let h = b"0123456789abcdef";
     let mut b = [0u8; 16];
@@ -353,6 +360,11 @@ fn fs_stat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
     out[24..28].copy_from_slice(&(if is_dir { 0o040755u32 } else { 0o100755u32 }).to_le_bytes());
     out[48..56].copy_from_slice(&sz.to_le_bytes());
     out[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+
+    let t = 1704067200u64;
+    out[72..80].copy_from_slice(&t.to_le_bytes());
+    out[88..96].copy_from_slice(&t.to_le_bytes());
+    out[104..112].copy_from_slice(&t.to_le_bytes());
     Ok(())
 }
 fn fs_fstat(file_idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
@@ -366,6 +378,11 @@ fn fs_fstat(file_idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
     out[24..28].copy_from_slice(&0o100755u32.to_le_bytes());
     out[48..56].copy_from_slice(&sz.to_le_bytes());
     out[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+
+    let t = 1704067200u64;
+    out[72..80].copy_from_slice(&t.to_le_bytes());
+    out[88..96].copy_from_slice(&t.to_le_bytes());
+    out[104..112].copy_from_slice(&t.to_le_bytes());
     Ok(())
 }
 
@@ -1010,6 +1027,10 @@ fn elf_interp(d: &[u8]) -> Vec<u8> {
 /// glibc's dynamic loader disable AVX/AVX2 ifuncs before they are used.
 fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
     let mut env: Vec<Vec<u8>> = Vec::new();
+    // The fast path lib reads the EASYINFO page that map_info_page maps; on
+    // base-linux that page is not mapped (the guest monitor has its own info
+    // path), so only preload it on easyos.
+    #[cfg(not(target_os = "linux"))]
     if !FASTLIB_ELF.is_empty() {
         env.push(b"LD_PRELOAD=/lib/x86_64-linux-gnu/libeasyfast.so".to_vec());
     }
@@ -1110,7 +1131,7 @@ fn set_ret(p: &mut Proc, w: &mut [u64; 52], v: i64) {
 
 
 fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
-    if fd == 0 {
+    if fd == 0 && !p.fds.contains_key(&fd) {
         let st = stdin_buf();
         let n = core::cmp::min(len, st.len());
         let mut tmp = Vec::new(); tmp.extend_from_slice(&st[..n]);
@@ -1129,11 +1150,13 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        // Copy straight from the rootfs slice into guest pages: no per-read
+        // heap allocation (the server's bump allocator never frees, so cloning
+        // multi-MB files per read would exhaust the heap).
         let rf = rootfs();
         let data = &rf[fdinfo.file].1;
         let n = core::cmp::min(len, data.len().saturating_sub(fdinfo.pos));
-        let mut tmp = Vec::new(); tmp.extend_from_slice(&data[fdinfo.pos..fdinfo.pos + n]);
-        let written = gwrite(p, ptr, &tmp);
+        let written = gwrite(p, ptr, &data[fdinfo.pos..fdinfo.pos + n]);
         if let Some(f) = p.fds.get_mut(&fd) { f.pos += written; }
         return written as i64;
     }
@@ -1142,7 +1165,9 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
 
 fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     let len = len.min(1 << 20);
-    if fd == 1 || fd == 2 {
+    // A dup2'ed fd 1/2 (e.g. `cat file > /dev/null`) refers to a real file/dev,
+    // not the console.
+    if (fd == 1 || fd == 2) && !p.fds.contains_key(&fd) {
         // console: stream in 256-byte chunks without a big heap buffer
         let mut chunk = [0u8; 256];
         let mut done = 0usize;
@@ -1155,10 +1180,12 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         }
         return done as i64;
     }
-    let mut tmp = alloc::vec![0u8; len];
-    let got = gread(p, ptr, &mut tmp);
     if let Some(fdinfo) = p.fds.get(&fd).copied() {
-        if fdinfo.is_dev == 1 { return got as i64; }
+        if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
+        if len > 65536 { return 0; }
+        let mut tmp = alloc::vec![0u8; len];
+        let got = gread(p, ptr, &mut tmp);
+        if got == 0 { return 0; }
         let rf = rootfs();
         let d = &mut rf[fdinfo.file].1;
         let end = fdinfo.pos + got;
@@ -1719,8 +1746,10 @@ fn main() -> ! {
                         tf_store(&procs[i], &w);
                         let tid = procs[i].tid;
                         procs[i].wait_for = None;
+                        set_blocked(tid, false);
                         let _ = e::resume_and_wait(tid, notif);
                         let mut dead = procs.remove(j);
+                        set_blocked(dead.tid, false);
                         destroy_proc_space(&mut dead);
                         woken = true;
                         break 'scan;
@@ -1826,6 +1855,7 @@ fn main() -> ! {
                     let _ = e::resume_and_wait(procs[pi].tid, notif);
                 } else {
                     // block the parent until a child exits
+                    set_blocked(procs[pi].tid, true);
                     procs[pi].wait_for = Some((want, st_ptr));
                 }
             }
