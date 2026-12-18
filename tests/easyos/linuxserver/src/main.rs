@@ -737,8 +737,18 @@ fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
 
 /// Find the VMA covering `page`.
 fn vma_for<'a>(p: &'a Proc, page: u64) -> Option<Vma> {
-    for v in p.vmas.iter() {
-        if page >= v.start && page < v.end { return Some(*v); }
+    // VMAs are kept sorted by start (push_vma/remove_vmas/set_vma_prot all
+    // rebuild in order), so binary search instead of a linear scan: a process
+    // with dozens of mappings (libc, libs, stack, heap, mmaps) hits this on
+    // every fault and every server-side memory access.
+    let mut lo = 0usize;
+    let mut hi = p.vmas.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let v = p.vmas[mid];
+        if page < v.start { hi = mid; }
+        else if page >= v.end { lo = mid + 1; }
+        else { return Some(v); }
     }
     None
 }
@@ -1036,6 +1046,8 @@ fn push_vma(p: &mut Proc, v: Vma) {
         if oe > v.end { out.push(Vma { start: v.end, end: oe, ..*old }); }
     }
     out.push(v);
+    // Keep the list sorted by start for vma_for's binary search.
+    out.sort_by_key(|v| v.start);
     p.vmas = out;
 }
 
@@ -1048,6 +1060,7 @@ fn remove_vmas(p: &mut Proc, start: u64, end: u64) {
         if os < start { out.push(Vma { start: os, end: start, ..*old }); }
         if oe > end { out.push(Vma { start: end, end: oe, ..*old }); }
     }
+    out.sort_by_key(|v| v.start);
     p.vmas = out;
 }
 
@@ -1063,6 +1076,7 @@ fn set_vma_prot(p: &mut Proc, start: u64, end: u64, rights: u8) {
         out.push(Vma { start: ls, end: le, rights, ..*old });
         if oe > end { out.push(Vma { start: end, end: oe, ..*old }); }
     }
+    out.sort_by_key(|v| v.start);
     p.vmas = out;
 }
 
@@ -1141,10 +1155,15 @@ fn find_executable(path: &[u8]) -> Option<Option<usize>> {
     if path == INIT_PROG && !INIT_GUEST_ELF.is_empty() { return Some(None); }
     None
 }
-fn executable_bytes(which: Option<usize>) -> Vec<u8> {
+/// Borrow an ELF image from the rootfs (or INIT_GUEST_ELF) WITHOUT cloning it:
+/// the server's bump allocator never frees, and cloning libc (~2 MiB) on every
+/// execve leaked megabytes and cost ~3-4 M cycles per exec. The returned slice
+/// is valid while the rootfs entries are not mutated (the caller must not
+/// write to the rootfs while holding it).
+fn executable_slice(which: Option<usize>) -> &'static [u8] {
     match which {
-        Some(i) => rootfs()[i].1.clone(),
-        None => INIT_GUEST_ELF.to_vec(),
+        Some(i) => { let v = &rootfs()[i].1; unsafe { core::slice::from_raw_parts(v.as_ptr(), v.len()) } }
+        None => INIT_GUEST_ELF,
     }
 }
 
@@ -1196,11 +1215,11 @@ fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
 /// program as its argv[1]). Returns the new Proc (started).
 fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let which = find_executable(path)?;
-    let mut elf = executable_bytes(which);
+    let mut elf: &[u8] = executable_slice(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     let mut used_ldso = false;
     let mut ld_idx: Option<usize> = None;
-    let interp = elf_interp(&elf);
+    let interp = elf_interp(elf);
     if !interp.is_empty() {
         // Resolve the interpreter against the rootfs (Debian layout aliases).
         let mut ipath = interp.clone();
@@ -1213,7 +1232,6 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
             }
         }
         if let Some(i) = idx {
-            let ld = rootfs()[i].1.clone();
             let mut av: Vec<Vec<u8>> = Vec::new();
             av.push(ipath.clone());
             av.push(b"--library-path".to_vec());
@@ -1223,7 +1241,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
             let _ = it.next(); // skip argv[0]
             for a in it { av.push(a.clone()); }
             args = av;
-            elf = ld;
+            elf = executable_slice(Some(i));
             used_ldso = true;
             ld_idx = Some(i);
         }
@@ -1245,7 +1263,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
-    let loaded = load_elf_into(&mut p, &elf, elf_idx, None)?;
+    let loaded = load_elf_into(&mut p, elf, elf_idx, None)?;
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     // stack: 64 pages (256 KiB) at top 0x80_2000_0000
@@ -1261,7 +1279,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let _ = map_info_page(&mut p);
     let vdso = map_vdso(&mut p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
-    let envp = default_env(&elf);
+    let envp = default_env(elf);
     let rsp = build_initial_stack(&mut p, stack_top, &args, &envp, &auxv);
     if !start_proc(&mut p, loaded.entry, rsp) { return None; }
     Some(p)
@@ -1815,11 +1833,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
 /// execve into an existing Proc: unmap all pages, load the ELF, build stack.
 fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), i64> {
     let which = find_executable(path).ok_or(-2i64)?;
-    let mut elf = executable_bytes(which);
+    let mut elf: &[u8] = executable_slice(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     if args.is_empty() { args.push(path.to_vec()); }
     let mut elf_idx = which;
-    let interp = elf_interp(&elf);
+    let interp = elf_interp(elf);
     if !interp.is_empty() {
         let mut ipath = interp.clone();
         let mut idx = fs_find(&ipath);
@@ -1831,7 +1849,6 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
             }
         }
         if let Some(i) = idx {
-            let ld = rootfs()[i].1.clone();
             let mut av: Vec<Vec<u8>> = Vec::new();
             av.push(ipath.clone());
             av.push(b"--library-path".to_vec());
@@ -1839,13 +1856,13 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
             av.push(path.to_vec());
             for a in args.iter().skip(1) { av.push(a.clone()); }
             args = av;
-            elf = ld;
+            elf = executable_slice(Some(i));
             elf_idx = Some(i);
         }
     }
     // unmap all existing pages
     clear_proc_mem(p);
-    let loaded = load_elf_into(p, &elf, elf_idx, None).ok_or(-12i64)?;
+    let loaded = load_elf_into(p, elf, elf_idx, None).ok_or(-12i64)?;
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     let stack_top = 0x80_2000_0000u64;
@@ -1860,7 +1877,7 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     let _ = map_info_page(p);
     let vdso = map_vdso(p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
-    let envp = default_env(&elf);
+    let envp = default_env(elf);
     let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
     p.argv0 = args.first().cloned().unwrap_or_default();
     Ok((loaded.entry, rsp))
