@@ -586,14 +586,28 @@ fn free_frame_maybe_huge(slot: usize, objid: u64) {
 /// Try to map the 2 MiB huge page covering `page` for an anonymous VMA.
 /// Returns true if the whole 2 MiB range is now mapped (via a huge Frame).
 fn try_map_huge(p: &mut Proc, page: u64, vma: &Vma) -> bool {
+    // Anonymous VMAs only: file-backed segments are copied lazily and eagerly
+    // filling a whole 2 MiB frame per segment costs more than it saves.
     if !matches!(vma.backing, Backing::Anon) { return false; }
     if p.pages.contains_key(&page) || p.huge.contains_key(&(page & !0x1f_ffff)) { return false; }
     let hb = page & !(0x20_0000u64 - 1);
     // The whole 2 MiB range must lie inside the VMA.
     if hb < vma.start || hb + 0x20_0000 > vma.end { return false; }
     // No 4 KiB page may already be materialised inside the range.
-    for (&va, _) in p.pages.range(hb..hb + 0x20_0000) { let _ = va; return false; }
+    if p.pages.range(hb..hb + 0x20_0000).next().is_some() { return false; }
     let (slot, objid) = match alloc_huge_frame() { Some(x) => x, None => return false };
+    // WORKAROUND kernel map_page_size(2M) bug (issue #20): a newly allocated
+    // PML4 entry for the 2M VA lacks PTE_USER (user access faults with a U/S
+    // violation). A 4 KiB map+unmap in another PDPT slot of the same PML4
+    // entry creates the PML4 entry with USER set.
+    {
+        if let Some((pslot, pobj)) = alloc_frame_zeroed() {
+            let probe = hb + 0x4000_0000;
+            let _ = e::vspace_map_rights(p.vspace, pslot, probe, P_READ | P_WRITE | P_USER);
+            let _ = e::vspace_unmap_va(p.vspace, probe);
+            free_frame(pslot, pobj);
+        }
+    }
     if !e::vspace_map_rights(p.vspace, slot, hb, vma.rights) {
         free_frame_maybe_huge(slot, objid);
         return false;
@@ -732,6 +746,11 @@ fn vma_for<'a>(p: &'a Proc, page: u64) -> Option<Vma> {
 /// Materialise a lazy page from its VMA (if any). Returns the Frame slot.
 fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
     let vma = vma_for(p, page)?;
+    // If the page is covered by a 2 MiB huge page, split it so a 4 KiB Frame
+    // slot exists (gread/gwrite already split before calling; handle_fault
+    // returns early for huge pages).
+    let hb = page & !(0x20_0000u64 - 1);
+    if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
     let slot = map_fresh_page(p, page, vma.rights)?;
     match vma.backing {
         Backing::Anon => {}
