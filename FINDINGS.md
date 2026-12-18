@@ -1991,3 +1991,47 @@ handling) 53 M, fwait (guest run + trap round trip) 399 M, swork 49 M, swait
 240 M; 601 faults / 7476 pages populated (rootfs 6172, anon 1304), ppalloc
 19 M, ppmap 38 M, ppcopy 10 M. Remaining cost is now dominated by guest
 execution + trap round-trip latency, not by the pager.
+
+## Round 6: final numbers (kernel d5369f4, 2 MiB huge pages, fastlib extension)
+
+Kernel: `d5369f4` (includes FRAME_MAP unique-VA fix #19, NX/EXEC, 2 MiB PML4
+PTE_USER fix #20, SMP + affinity, MAX_EP=1024 which regresses delegated
+syscalls — issue #21). easyrt: `c31836e` (vspace_split, affinity).
+
+linuxserver commits in this round:
+- `596081a` 2 MiB huge pages for anonymous mmap/brk (untyped 2M frames, split
+  on partial munmap/mprotect/fork)
+- `d9fc75d` huge-page guard in populate_page; anon-only huge policy
+  (file-backed huge copies 2 MiB/segment eagerly and was slower: 431 vs 371 ms)
+- `b91c906` fastlib: uname/getrlimit/sched_yield
+- `406ce47` execve borrows the ELF from rootfs (no per-exec libc clone), VMA
+  list sorted + binary search in vma_for
+- `adee912` drop 2M PML4 PTE_USER workaround (kernel #20 fixed)
+
+Real workloads (KVM, wall-clock ms incl. fork+exec of dash, same Debian
+userland/data; VM arm uses the same binaries in a Linux initramfs):
+
+| workload | native | QEMU/KVM Linux VM | base-linux+linuxserver | easyos+linuxserver |
+|---|---|---|---|---|
+| jq `length` | 27 | 28 | 599* (308-358 earlier) | 257 |
+| rg `-c NEEDLE` | 3 | 3 | 210* (140-208 earlier) | 117 |
+| gzip `-c text > /dev/null` | 13 | 26 (status 512: initramfs ts warning) | 155* (116-155) | 101 |
+| dash 40x cat text > /dev/null | 87 | 27-28 | 3926* (2792-3652) | 1368 |
+
+(* base-linux numbers taken while the host was loaded; earlier quiet runs shown
+in parentheses. VM runs from a RAM initramfs so its I/O is memory-speed; native
+and base-linux read the files from the pod's /tmp.)
+
+Microbench bench.c (KVM, 1 iteration):
+
+| arm | syscall | write | file | forkexec | mmap | cpu | total |
+|---|---|---|---|---|---|---|---|
+| native | 12.1 ms | 7.1 ms | 3.5 ms | 6.2 ms | 1.3 ms | 355.9 ms | 386 ms |
+| base-linux + linuxserver | 181 ms | 87-92 ms | 8.2-9.2 ms | 53-61 ms | 225 ms | 356 ms | 911-925 ms |
+| easyos + linuxserver (034ff7c) | 276 ms | 140 ms | 17.3 ms | 45.7 ms | 55.9 ms | 354 ms | 877 ms |
+| easyos + linuxserver (d5369f4) | 478 ms | 230 ms | 25.3 ms | 45.5 ms | 52.1 ms | 355 ms | 1187 ms |
+
+The d5369f4 regression is kernel issue #21 (MAX_EP=1024 makes
+dequeue_from_eps scan ~1 MiB per delegated syscall, +2 us/syscall). easyos
+mmap is 52-56 ms (2 MiB huge pages, ~4x better than the 225 ms base-linux arm).
+cpu is identical to native on both arms (guest code runs on hardware).
