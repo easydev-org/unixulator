@@ -2063,3 +2063,41 @@ dash 40x (2211–3458 ms vs 1373–1409 ms): the guest spin loop and the server'
 trap path still contend on the common server state and scheduler, and only
 fresh-map TLB IPIs were removed (protect/unmap stay synchronous). Ring code is
 not committed; design stays in docs/DOORBELL-RING.md.
+
+## Round 8: kernel 7f3ceeb (issue #24 x86 start_arg) + SQLite workload
+
+Kernel `9116639` (in `7f3ceeb`, issue #24): x86_64 `enter_user_iretq` now loads
+`start_arg` (`rcx`) into both guest `%rdi` and `%rdx` (Linux process-entry
+`rtld_fini`). Before, `%rdx` held `stack_top`, so static glibc `_start` passed
+the stack pointer to `__libc_start_main` as `rtld_fini`; `__cxa_atexit`
+registered it and exit jumped to the NX stack -> `#PF addr=0x801ffffdc0`,
+stdio unflushed. Verified with minimal static glibc (`hello static` + malloc
+prints and exits cleanly) and the SQLite workload (server clean, no workaround).
+
+Server fixes found while bringing up static glibc + SQLite:
+- `4aa04b2`: AT_PHDR computed from the PT_LOAD covering `e_phoff` (not `e_phoff`;
+  static non-PIE linked at `0x40000000`), `readlink/readlinkat` for
+  `/proc/self/exe`, vDSO pages RWX for static glibc self-relocation.
+- `3fdafc2`: `pread64`/`read` at/past EOF return 0 without slicing an empty
+  rootfs entry — SQLite probes past EOF on a freshly created empty DB; the
+  out-of-range slice panicked the server (exit code 1, silent).
+- base-linux (easyrt `0584d20`, `src/linux.rs`): Syscall User Dispatch allowed
+  region was `[64 KiB, 4 GiB)`, which exempted guests linked below 4 GiB
+  (`0x40000000`) from trapping: the guest executed REAL host syscalls with its
+  own pointers, silently corrupting SQLite results (`qsum` differed per run).
+  Now the allowed region is only the `rt_sigreturn` trampoline page; monitor
+  syscalls run with SELECTOR=0. base-linux SQLite now deterministically matches
+  native (`qsum=29188047090`, db FNV hash `17864490353629323247`).
+
+SQLite workload (`tests/easyos/bench/real_sqlite.c`): 5000 inserts in 50 txns
+with text+blob, index, 200 indexed queries, 500 updates + 100 deletes in a txn,
+count/sum. KVM pod, smp 1:
+
+| arm | ms | rows | qsum | db hash |
+|---|---|---|---|---|
+| native (static, KVM host) | 30–35 | 4900 | 29188047090 | matches |
+| easyos + linuxserver (kernel 7f3ceeb) | 45–46 | 4900 | 29188047090 | matches |
+| base-linux + linuxserver (easyrt 0584d20) | 66–69 | 4900 | 29188047090 | matches |
+
+Real-workload regression on kernel 7f3ceeb (smp 1, KVM): jq 266 ms,
+rg 123 ms, gzip 99 ms, dash 40x cat 1403 ms, all status=0.
