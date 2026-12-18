@@ -2035,3 +2035,31 @@ The d5369f4 regression is kernel issue #21 (MAX_EP=1024 makes
 dequeue_from_eps scan ~1 MiB per delegated syscall, +2 us/syscall). easyos
 mmap is 52-56 ms (2 MiB huge pages, ~4x better than the 225 ms base-linux arm).
 cpu is identical to native on both arms (guest code runs on hardware).
+
+## Round 7: kernel d7ea33e (issue #23 fresh-map TLB split) + bench re-check
+
+Kernel `d7ea33e` (on top of `8f7c671` + `677b05a` #22):
+- fresh VSPACE_MAP (slot previously non-present) only bumps the per-VSpace TLB
+  generation — no remote shootdown IPI when the server materialises guest
+  pages while the guest runs on another core;
+- unmap/protect/split/replace are synchronous (global TLB epoch + per-core ack);
+- VSPACE_GENS lock; ktest x86 291 / aarch64 261 / riscv64 261 pass.
+
+Microbench (bench.c, KVM, smp 1, kernel d7ea33e):
+
+| arm | syscall | write | file | forkexec | mmap | cpu | total |
+|---|---|---|---|---|---|---|---|
+| native | 12.1 | 7.1 | 3.5 | 6.2 | 1.3 | 355.9 | 386 |
+| easyos+linuxserver | 244.7 | 109.7 | 13.5 | 49.8 | 40.2 | 367.4 | 827 |
+
+Real workloads (kernel d7ea33e, smp 1, KVM): jq 255 ms, rg 115 ms, gzip 97 ms,
+dash 40x cat 1373 ms (all status=0).
+
+Doorbell ring: prototyped three ways on d7ea33e (user-space spin in the main
+loop; reduced notify_try polling; dedicated ring thread via TCB_THREAD_CREATE
+with a software lock on the shared `procs`). Functionally works (1640 ring
+requests served, status 0) but each variant is slower than the trap path on
+dash 40x (2211–3458 ms vs 1373–1409 ms): the guest spin loop and the server's
+trap path still contend on the common server state and scheduler, and only
+fresh-map TLB IPIs were removed (protect/unmap stay synchronous). Ring code is
+not committed; design stays in docs/DOORBELL-RING.md.
