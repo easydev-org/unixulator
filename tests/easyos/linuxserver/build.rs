@@ -45,4 +45,23 @@ fn main() {
     // Optional embedded static guest ELF (when not in the rootfs table).
     let guest = std::env::var("LSRV_GUEST_ELF").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
     writeln!(f, "pub static INIT_GUEST_ELF: &[u8] = {};", arr(&guest)).unwrap();
+
+    // vDSO image: compile vdso/vdso.c (or use the committed prebuilt blob).
+    println!("cargo:rerun-if-changed=vdso/vdso.c");
+    println!("cargo:rerun-if-changed=vdso/vdso.map");
+    let vdso = {
+        let out_vdso = format!("{}/vdso.so", out);
+        let ok = std::process::Command::new("gcc")
+            .args(["-O2", "-fPIC", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
+                   "-nostdlib", "-shared", "-Wl,-soname,linux-vdso.so.1", "-Wl,--hash-style=both",
+                   "-Wl,--version-script=vdso/vdso.map", "-Wl,-z,now", "-o", &out_vdso,
+                   "vdso/vdso.c"])
+            .status().map(|s| s.success()).unwrap_or(false);
+        if ok {
+            std::fs::read(&out_vdso).unwrap_or_default()
+        } else {
+            std::fs::read("vdso/vdso.bin").unwrap_or_default()
+        }
+    };
+    writeln!(f, "pub static VDSO_ELF: &[u8] = {};", arr(&vdso)).unwrap();
 }

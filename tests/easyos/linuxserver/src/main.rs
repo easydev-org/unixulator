@@ -67,6 +67,67 @@ const P_USER: u8 = 4;
 include!(concat!(env!("OUT_DIR"), "/lsrv_embed.rs"));
 
 static mut ROOTFS: Option<Vec<(Vec<u8>, Vec<u8>)>> = None;
+static mut VDSO_IMAGE: Option<Vec<u8>> = None;
+fn vdso_image() -> &'static [u8] {
+    unsafe {
+        if VDSO_IMAGE.is_none() {
+            let img = if VDSO_ELF.is_empty() { None } else { Some(VDSO_ELF.to_vec()) };
+            VDSO_IMAGE = Some(img.unwrap_or_default());
+        }
+        VDSO_IMAGE.as_ref().unwrap().as_slice()
+    }
+}
+
+/// Map the vDSO image into the process at VDSO_BASE (a fixed high VA, 16 pages
+/// reserved for the ELF's segments) and return the base VA, or 0 if no image.
+const VDSO_BASE: u64 = 0x7f00_0000_0000;
+const VDSO_PAGES: u64 = 8;
+fn map_vdso(p: &mut Proc) -> u64 {
+    #[cfg(target_os = "linux")]
+    { let _ = p; return 0; }
+    #[allow(unreachable_code)]
+    let img = vdso_image();
+    if img.len() < 64 || &img[0..4] != b"\x7fELF" || img[4] != 2 { return 0; }
+    // Map VDSO_PAGES zero pages at VDSO_BASE; copy each PT_LOAD segment in.
+    let mut va = VDSO_BASE;
+    while va < VDSO_BASE + VDSO_PAGES * 0x1000 {
+        if map_fresh_page(p, va, P_READ | P_USER).is_none() { return 0; }
+        va += 0x1000;
+    }
+    let e_phoff = rd64(img, 32) as usize;
+    let e_phent = rd16(img, 54) as usize;
+    let e_phnum = rd16(img, 56) as usize;
+    for i in 0..e_phnum {
+        let o = e_phoff + i * e_phent;
+        if o + 56 > img.len() { break; }
+        if rd32(img, o) != 1 { continue; } // PT_LOAD
+        let p_offset = rd64(img, o + 8) as usize;
+        let p_vaddr = rd64(img, o + 16);
+        let p_filesz = rd64(img, o + 32) as usize;
+        let p_memsz = rd64(img, o + 40) as usize;
+        if p_filesz > 0 {
+            // copy into guest pages
+            let mut done = 0usize;
+            while done < p_filesz {
+                let cur = p_vaddr + done as u64;
+                let page = VDSO_BASE + (cur & !0xfff);
+                let off = (cur & 0xfff) as usize;
+                let chunk = core::cmp::min(0x1000 - off, p_filesz - done);
+                if let Some(pg) = p.pages.get(&page).copied() {
+                    let src_off = p_offset + done;
+                    if src_off + chunk <= img.len() {
+                        frame_write(pg.slot, off, &img[src_off..src_off + chunk]);
+                    }
+                }
+                done += chunk;
+            }
+        }
+        let _ = p_memsz;
+    }
+    p.vdso_base = VDSO_BASE;
+    VDSO_BASE
+}
+
 static mut DIRS: Option<Vec<Vec<u8>>> = None;
 static mut STDIN: Option<Vec<u8>> = None;
 
@@ -366,6 +427,8 @@ struct Proc {
     argv0: Vec<u8>,
     /// blocked in wait4: (want_pid, status_ptr)
     wait_for: Option<(i64, u64)>,
+    /// guest VA where the vDSO image is mapped (0 = none)
+    vdso_base: u64,
 }
 
 impl Proc {
@@ -966,7 +1029,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0,
         fds: BTreeMap::new(), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None,
+        wait_for: None, vdso_base: 0,
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
@@ -983,6 +1046,8 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     auxv.push((4, loaded.phent));     // AT_PHENT
     auxv.push((5, loaded.phnum));     // AT_PHNUM
     auxv.push((7, loaded.base));      // AT_BASE
+    let vdso = map_vdso(&mut p);
+    if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
     let envp = default_env(&elf);
     let rsp = build_initial_stack(&mut p, stack_top, &args, &envp, &auxv);
     if !start_proc(&mut p, loaded.entry, rsp) { return None; }
@@ -1543,6 +1608,8 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     auxv.push((4, loaded.phent));
     auxv.push((5, loaded.phnum));
     auxv.push((7, loaded.base));
+    let vdso = map_vdso(p);
+    if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
     let envp = default_env(&elf);
     let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
     p.argv0 = args.first().cloned().unwrap_or_default();
@@ -1809,7 +1876,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
-        parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None,
+        parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, vdso_base: 0,
     };
     // Copy each materialised page into a fresh Frame for the child (pooled
     // frames make this cheap: ~0.7 ms per fork+exec in the bench). COW sharing
@@ -1828,6 +1895,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         frame_ref_inc(nobjid);
         child.pages.insert(va, Page { slot: nslot, objid: nobjid, cow: false });
     }
+    let _ = map_vdso(&mut child);
     // Child starts from its shared trap-frame page: the kernel's task_bootstrap
     // loads the full register frame (enter_user_frame) when RIP != 0.
     let mut w = [0u64; 52];
