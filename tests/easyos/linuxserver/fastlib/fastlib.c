@@ -47,3 +47,48 @@ int getpgrp(void)  { return info_ok() ? (int)info(I_PID) : (int)sc0(111); }
 int getpgid(int pid) { (void)pid; return info_ok() ? (int)info(I_PID) : (int)sc0(121); }
 int sched_getcpu(void) { return 0; }
 int getpagesize(void) { return info_ok() ? (int)info(I_PAGESZ) : 4096; }
+
+// --- stateless queries answered from a constant table (no kernel object) ---
+// struct utsname: 6 fields of 65 bytes each.
+struct utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+static inline void cp_str(char *d, const char *s, unsigned long max) {
+    unsigned long i = 0;
+    while (i + 1 < max && s[i]) { d[i] = s[i]; i++; }
+    d[i] = 0;
+}
+static long sc3(long n, long a, long b, long c) {
+    long r;
+    __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+    return r;
+}
+int uname(struct utsname *u) {
+    if (!u) return -14;
+    if (!info_ok()) return (int)sc3(63, (long)u, 0, 0);
+    cp_str(u->sysname, "Linux", 65);
+    cp_str(u->nodename, "easyos", 65);
+    cp_str(u->release, "6.1.0-easyos", 65);
+    cp_str(u->version, "#1 SMP easyos", 65);
+    cp_str(u->machine, "x86_64", 65);
+    cp_str(u->domainname, "(none)", 65);
+    return 0;
+}
+struct rlimit { unsigned long cur, max; };
+// getrlimit(resource, rlim): RLIMIT_CPU 0, FSIZE 1, DATA 2, STACK 3, CORE 4,
+// RSS 5, NPROC 6, NOFILE 7, MEMLOCK 8, AS 9, LOCKS 10, SIGPENDING 11,
+// MSGQUEUE 12, NICE 13, RTPRIO 14, RTTIME 15.
+int getrlimit(int resource, struct rlimit *rl) {
+    if (!rl) return -14;
+    if (!info_ok()) return (int)sc3(97, resource, (long)rl, 0);
+    unsigned long v = ~0UL;
+    switch (resource) {
+        case 3: v = 8UL * 1024 * 1024; break;   // STACK
+        case 4: v = 0; break;                    // CORE
+        case 6: v = 4096; break;                 // NPROC
+        case 7: v = 1024; break;                 // NOFILE
+        case 10: v = 8UL * 1024 * 1024; break;   // LOCKS
+        default: v = ~0UL; break;
+    }
+    rl->cur = v; rl->max = v;
+    return 0;
+}
+int sched_yield(void) { return 0; }
