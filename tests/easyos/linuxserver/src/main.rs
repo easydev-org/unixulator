@@ -62,6 +62,9 @@ const R_RSP: usize = 20;
 const P_READ: u8 = 1;
 const P_WRITE: u8 = 2;
 const P_USER: u8 = 4;
+/// Kernel map::EXEC (bit 3). All mappings are NX by default since kernel
+/// bdd0e10; executable pages must request this bit explicitly.
+const P_EXEC: u8 = 8;
 
 // ---- embedded rootfs + init config (build.rs) ----
 include!(concat!(env!("OUT_DIR"), "/lsrv_embed.rs"));
@@ -129,7 +132,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
     // Map VDSO_PAGES zero pages at VDSO_BASE; copy each PT_LOAD segment in.
     let mut va = VDSO_BASE;
     while va < VDSO_BASE + VDSO_PAGES * 0x1000 {
-        if map_fresh_page(p, va, P_READ | P_USER).is_none() { return 0; }
+        if map_fresh_page(p, va, P_READ | P_USER | P_EXEC).is_none() { return 0; }
         va += 0x1000;
     }
     let e_phoff = rd64(img, 32) as usize;
@@ -816,6 +819,7 @@ fn load_elf(image: &[u8], load_bias: Option<u64>) -> Option<Loaded> {
         if phdr_va == 0 { phdr_va = p_vaddr - (p_vaddr - bias - rd64(image, o + 16)); }
         let mut rights = P_READ | P_USER;
         if p_flags & 2 != 0 { rights |= P_WRITE; }
+        if p_flags & 1 != 0 { rights |= P_EXEC; }
         let start = p_vaddr & !0xfff;
         let end = (p_vaddr + p_memsz + 0xfff) & !0xfff;
         if end > brk_end { brk_end = end; }
@@ -874,6 +878,7 @@ fn load_elf_into(p: &mut Proc, image: &[u8], elf_idx: Option<usize>, load_bias: 
         let p_memsz = rd64(image, o + 40);
         let mut rights = P_READ | P_USER;
         if p_flags & 2 != 0 { rights |= P_WRITE; }
+        if p_flags & 1 != 0 { rights |= P_EXEC; }
         let start = p_vaddr & !0xfff;
         let end = (p_vaddr + p_memsz + 0xfff) & !0xfff;
         if end > brk_end { brk_end = end; }
@@ -1316,6 +1321,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             };
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
+            if prot & 4 != 0 { rights |= P_EXEC; }
             if anon {
                 // Lazy: register the VMA; pages are materialised on first touch.
                 push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon });
@@ -1337,6 +1343,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let addr = a[0] & !0xfff; let len = (a[1] + 0xfff) & !0xfff; let prot = a[2];
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
+            if prot & 4 != 0 { rights |= P_EXEC; }
             set_vma_prot(p, addr, addr + len, rights);
             let mut va = addr;
             while va < addr + len {
@@ -1975,8 +1982,12 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     // faults and handle_fault copies the page. Kernel c035a4f fixed the #PF
     // shared-IST stack bug that corrupted the child's trap frame (#18), and
     // #16 (cf76bcc) made VSPACE_PROTECT invalidate the parent's writable TLB.
+    let exec_pages: Vec<u64> = parent.pages.keys().copied()
+        .filter(|&va| vma_for(parent, va).map(|v| v.rights & P_EXEC != 0).unwrap_or(false))
+        .collect();
     for (&va, pg) in parent.pages.iter_mut() {
-        let ro = P_READ | P_USER;
+        let x = if exec_pages.contains(&va) { P_EXEC } else { 0 };
+        let ro = P_READ | P_USER | x;
         if !e::vspace_map_rights(vspace, pg.slot, va, ro) { return None; }
         frame_ref_inc(pg.objid);
         pg.cow = true;
