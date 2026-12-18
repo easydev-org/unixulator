@@ -1849,3 +1849,32 @@ and both are dominated by the trap round-trip (pure CPU is identical to native).
 
 Verified on base-linux too: Debian trixie `/bin/dash -c 'echo ...; cat /etc/os-release'`
 runs through linuxserver (prints PRETTY_NAME/ID/VERSION_ID).
+
+## Round 2: kernel cf76bcc + easyrt 4c81da8 (TCB_RESUME_WAIT, clock_ns, Frame reclaim)
+
+Kernel cf76bcc (TLB shootdown IPI + per-VSpace PCID + USER implied, ClockPage
+TSC counter/hz/ns, Frame deferred-free, TCB_RESUME_WAIT) and easyrt 4c81da8
+(clock_ns, clock_counter, resume_and_wait). linuxserver cf35f0a:
+
+- guest clock_gettime/gettimeofday/time use easyrt::clock_ns() (TSC-interpolated
+  ns on easyos, clock_gettime on base-linux): no more 100 Hz quantisation.
+- server resumes the guest and blocks for the next trap in one invoke:
+  e::resume_and_wait(tid, notif) = TCB_RESUME_WAIT (seL4 ReplyRecv analogue).
+- frame recycling pool kept (OBJ_DESTROY still revokes caps across tasks; too
+  expensive per page on munmap/exit).
+- COW fork re-enabled attempt failed on cf76bcc: with two tasks sharing a Frame
+  the child's trap frame comes back with the parent's registers after both
+  fault/resume (kernel issue #18; kernel's own single-task cow_regress passes).
+  Reverted to pooled eager copy.
+
+4-way benchmark (same guest, same checksum, kernel cf76bcc, easyrt 4c81da8):
+
+| arm | syscall | write | file | forkexec | mmap | cpu | total |
+|---|---|---|---|---|---|---|---|
+| native | 12.3 ms | 7.2 ms | 3.9 ms | 7.7 ms | 1.5 ms | 359 ms | 391 ms |
+| QEMU/KVM Linux VM | 13.3 ms | 8.0 ms | 1.8 ms | 3.0 ms | 6.6 ms | 364 ms | 399 ms |
+| base-linux + linuxserver (SUD) | 1.14 s | 561 ms | 57 ms | 22 ms | 253 ms | 360 ms | 2.39 s |
+| QEMU/KVM easyos + linuxserver | 328 ms | 138 ms | 20 ms | 28 ms | 209 ms | 353 ms | 1.08 s |
+
+easyos total 1.08 s (was 1.13-1.32 s in round 1): syscall 390->328 ms,
+write 200->138 ms, forkexec 20-42 ms, mmap 140-234 ms (noisy).
