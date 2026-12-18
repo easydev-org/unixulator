@@ -1909,3 +1909,38 @@ both sides spin on separate cores instead of paying a scheduler switch. easyos
 syscall 328->288 ms (resume_and_wait + fewer server invokes), write 138->147 ms
 (noise). forkexec in base-linux rose because fork now also copies the vDSO
 pages.
+
+## Round 4: base-linux hang fixed + fault-window optimization
+
+easyrt commits (base-linux v2 monitor):
+- `b476f5d`: `easy_enter_frame` no longer pushes onto the guest stack (a COW
+  fork child's first push faulted on the read-only stack page and the fault
+  handler clobbered the trap frame being read -> child looped at
+  `easy_enter_frame`).
+- `d4bccf9`: per-task command buffers in the shared backing memfd (the single
+  shared scratch area let one task's queued CMD_MAP be applied to another task's
+  VSpace; repeated fork/exec corrupted mappings and livelocked the guest);
+  `OBJ_DESTROY` matches frame/vspace ids (CAP_OBJID returns the frame/vspace
+  index); VMAPS evicts entries of destroyed vspaces.
+- `6bc879b` / `6f58eba`: blocked-task mask so `wait_notify` does not spin on a
+  task the server blocked in wait4, and returns on a parked non-blocked task.
+
+linuxserver commits: `56325ef` (real-workload fixes), `27eb61b` (rootfs fault
+window 512 pages, anon 64; pooled Frames keep their server FRAME_MAP).
+
+Real-workload benchmark (KVM pod, kernel `ac5a43d`, big.json 954 KB /
+text.txt 4.4 MB, wall-clock ms incl. fork+exec of dash):
+
+| workload | native | base-linux+linuxserver | easyos+linuxserver |
+|---|---|---|---|
+| jq `length` | 32 | 308-358 | 296-399 |
+| rg `-c NEEDLE` | 4 | 140-208 | 184-215 |
+| gzip `-c text > /dev/null` | 16 | 116-155 | 117-154 |
+| dash 40x cat text > /dev/null | 119 | 2792-3652 | 2086-2969 |
+
+easyos dash 10x profile (rdtsc): 601 faults, 7683 pages populated (rootfs 6172,
+anon 1304); `fwork` 350 M, `fwait` 400 M, `swork` 103 M, `swait` 240 M cycles
+of 1.32 G total. `ppalloc` 257 M and `ppmap` 279 M are dominated by per-page
+FRAME_MAP/VSPACE_MAP invokes (~1.3k / ~1.0k cycles each; pooled frame hits
+6365, misses 1420). Next: batch the VSPACE_MAP invokes (one command for N
+pages) and 2 MiB huge pages for anonymous mmap/brk.
