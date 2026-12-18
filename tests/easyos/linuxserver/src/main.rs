@@ -117,7 +117,15 @@ fn putn(v: u64) {
 /// Monotonic milliseconds since boot, from the kernel's read-only clock page
 /// (CLOCK_VA: magic, ticks, hz, seconds, millis). easyrt::clock_millis() reads
 /// only the sub-second `millis` field, which wraps every second; use ticks/hz.
+/// Monotonic nanoseconds: on easyos use the kernel clock page's TSC-interpolated
+/// ns field (easyrt::clock_ns), so guest clock_gettime is no longer quantised
+/// to the 100 Hz tick; on base-linux clock_ns() maps to clock_gettime.
+fn mono_ns() -> u64 { e::clock_ns() }
+
 fn mono_ms() -> u64 {
+    return mono_ns() / 1_000_000;
+    #[allow(unreachable_code)]
+    {
     // On easyos the kernel maps its read-only clock page at 0x80_2000_0000.
     // On base-linux there is no clock page; easyrt::clock_millis() already
     // returns monotonic milliseconds via clock_gettime.
@@ -129,6 +137,7 @@ fn mono_ms() -> u64 {
         if hz != 0 { return ticks * 1000 / hz; }
     }
     e::clock_millis()
+    }
 }
 
 // ---- little-endian helpers ----
@@ -164,6 +173,8 @@ fn fmap_forget(slot: usize) {
             if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
                 F_VA_OWNER.as_mut().unwrap().remove(&va);
             }
+            // release the kernel's FRAME_MAP mapping reference
+            let _ = e::unmap_frame(slot);
         }
     }
 }
@@ -374,10 +385,8 @@ fn frame_refs() -> &'static mut BTreeMap<u64, u32> {
 fn frame_ref_inc(objid: u64) {
     *frame_refs().entry(objid).or_insert(0) += 1;
 }
-/// Recycled Frame pool. OBJ_DESTROY walks every task's page tables and revokes
-/// caps (too expensive on the munmap/exit path), while OBJ_CREATE is a kernel
-/// invoke per page. Frames unmapped from all processes are kept in a server-
-/// side pool and reused (zeroed) for the next page allocation.
+/// Recycled Frame pool: OBJ_DESTROY still revokes caps across tasks and is too
+/// expensive per page on the munmap/exit path; reuse Frames (zeroed) instead.
 static mut FRAME_POOL: Option<Vec<(usize, u64)>> = None;
 fn frame_pool() -> &'static mut Vec<(usize, u64)> {
     unsafe { if FRAME_POOL.is_none() { FRAME_POOL = Some(Vec::new()); } FRAME_POOL.as_mut().unwrap() }
@@ -389,12 +398,10 @@ fn free_frame(slot: usize, objid: u64) {
 /// Allocate a Frame, reusing a pooled one when available, zeroed.
 fn alloc_frame_zeroed() -> Option<(usize, u64)> {
     if let Some((slot, objid)) = frame_pool().pop() {
-        // zero the recycled physical page through its server mapping
         if let Some(va) = fmap_va(slot) {
             unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
             return Some((slot, objid));
         }
-        // mapping failed: fall through to a fresh frame, drop the stale one
     }
     let slot = e::frame_create()?;
     let objid = e::cap_objid(slot)?;
@@ -471,7 +478,7 @@ fn gread_cstr(p: &mut Proc, va: u64, max: usize) -> Vec<u8> {
 fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
     let (slot, objid) = alloc_frame_zeroed()?;
     if !e::vspace_map_rights(p.vspace, slot, va & !0xfff, rights) {
-        frame_pool().push((slot, objid));
+        let _ = e::obj_destroy(objid);
         return None;
     }
     frame_ref_inc(objid);
@@ -1297,9 +1304,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         96 => { // gettimeofday
             let tv = a[0];
             if tv != 0 {
-                let ms = mono_ms();
-                let sec = 1704067200u64 + ms / 1000;
-                let usec = (ms % 1000) * 1000;
+                let ns = mono_ns();
+                let sec = 1704067200u64 + ns / 1_000_000_000;
+                let usec = (ns % 1_000_000_000) / 1000;
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&sec.to_le_bytes());
                 b[8..16].copy_from_slice(&usec.to_le_bytes());
@@ -1312,16 +1319,16 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = 0;
         }
         201 => { // time
-            let sec = 1704067200u64 + mono_ms() / 1000;
+            let sec = 1704067200u64 + mono_ns() / 1_000_000_000;
             if a[0] != 0 { gwrite(p, a[0], &sec.to_le_bytes()); }
             ret = sec as i64;
         }
         228 => { // clock_gettime
             let ts = a[1];
             if ts != 0 {
-                let ms = mono_ms();
-                let sec = 1704067200u64 + ms / 1000;
-                let nsec = (ms % 1000) * 1_000_000;
+                let ns = mono_ns();
+                let sec = 1704067200u64 + ns / 1_000_000_000;
+                let nsec = ns % 1_000_000_000;
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&sec.to_le_bytes());
                 b[8..16].copy_from_slice(&nsec.to_le_bytes());
@@ -1601,7 +1608,7 @@ fn main() -> ! {
                         tf_store(&procs[i], &w);
                         let tid = procs[i].tid;
                         procs[i].wait_for = None;
-                        let _ = e::resume_task(tid);
+                        let _ = e::resume_and_wait(tid, notif);
                         let mut dead = procs.remove(j);
                         destroy_proc_space(&mut dead);
                         woken = true;
@@ -1651,13 +1658,13 @@ fn main() -> ! {
                 destroy_proc_space(&mut procs[pi]);
                 continue;
             }
-            let _ = e::resume_task(procs[pi].tid);
+            let _ = e::resume_and_wait(procs[pi].tid, notif);
             continue;
         }
         let mut w = tf_load(&procs[pi]);
         let event = w[e::TF_EVENT];
         if event != e::TF_EVENT_SYSCALL {
-            let _ = e::resume_task(procs[pi].tid);
+            let _ = e::resume_and_wait(procs[pi].tid, notif);
             continue;
         }
         let nr = w[R_RAX];
@@ -1692,7 +1699,7 @@ fn main() -> ! {
                 let mut dead = procs.remove(j);
                 destroy_proc_space(&mut dead);
                 let pi2 = if j < pi { pi - 1 } else { pi };
-                let _ = e::resume_task(procs[pi2].tid);
+                let _ = e::resume_and_wait(procs[pi2].tid, notif);
             } else {
                 // block the parent until a child exits
                 procs[pi].wait_for = Some((want, st_ptr));
@@ -1704,7 +1711,7 @@ fn main() -> ! {
             if nr == 56 && flags & 0x100 != 0 {
                 w[R_RAX] = (-38i64) as u64;
                 tf_store(&procs[pi], &w);
-                let _ = e::resume_task(procs[pi].tid);
+                let _ = e::resume_and_wait(procs[pi].tid, notif);
                 continue;
             }
             let child_opt = do_fork(&mut procs[pi], &w);
@@ -1714,12 +1721,12 @@ fn main() -> ! {
                     procs.push(child);
                     w[R_RAX] = child_pid;
                     tf_store(&procs[pi], &w);
-                    let _ = e::resume_task(procs[pi].tid);
+                    let _ = e::resume_and_wait(procs[pi].tid, notif);
                 }
                 None => {
                     w[R_RAX] = (-11i64) as u64;
                     tf_store(&procs[pi], &w);
-                    let _ = e::resume_task(procs[pi].tid);
+                    let _ = e::resume_and_wait(procs[pi].tid, notif);
                 }
             }
             continue;
@@ -1729,7 +1736,7 @@ fn main() -> ! {
         if let Some(v) = ret {
             w[R_RAX] = v as u64;
             tf_store(&procs[pi], &w);
-            let _ = e::resume_task(procs[pi].tid);
+            let _ = e::resume_and_wait(procs[pi].tid, notif);
         }
     }
 }
@@ -1804,18 +1811,17 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None,
     };
-    // Copy each materialised page into a fresh Frame for the child. (COW
-    // sharing via RO parent remap + fault-time copy is not used yet: it needs
-    // kernel-side TLB/refcount support to avoid stale translations.)
+    // Copy each materialised page into a fresh Frame for the child (pooled
+    // frames make this cheap: ~0.7 ms per fork+exec in the bench). COW sharing
+    // via RO parent remap is still under investigation: on kernel cf76bcc the
+    // forked child's subsequent trap frame comes back corrupted after the
+    // parent/child COW breaks (reproducible with the bench guest; the kernel's
+    // own cowver test passes, so it looks like a VSPACE_PROTECT/TCB_RESUME
+    // interaction when two tasks share the same Frame).
     for (&va, pg) in parent.pages.iter() {
         let (nslot, nobjid) = alloc_frame_zeroed()?;
-        let rights = {
-            let v = vma_for(parent, va & !0xfff);
-            v.map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER)
-        };
-        if !e::vspace_map_rights(vspace, nslot, va, rights) {
-            frame_pool().push((nslot, nobjid)); return None;
-        }
+        let rights = vma_for(parent, va & !0xfff).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
+        if !e::vspace_map_rights(vspace, nslot, va, rights) { let _ = e::obj_destroy(nobjid); return None; }
         let mut tmp = [0u8; 4096];
         frame_read(pg.slot, 0, &mut tmp);
         frame_write(nslot, 0, &tmp);

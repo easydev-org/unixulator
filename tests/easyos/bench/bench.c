@@ -79,6 +79,24 @@ void bench_main(void) {
     const char *childpath = (argc > 1) ? argv[1] : "/bin/benchchild";
     const char *datapath = (argc > 2) ? argv[2] : "/bench.dat";
 
+    // Optional in-process mode (used to measure the per-syscall user/kernel
+    // cost only, without the server round-trip): "bench --probe <n>".
+    if (argc > 1 && argv[1][0] == '-' && argv[1][1] == '-' && argv[1][2] == 'p') {
+        long a0 = now_ns();
+        long acc = 0;
+        for (long i = 0; i < 2000000; i++) acc += sc3(39 /*getpid*/, 0, 0, 0);
+        long a1 = now_ns();
+        long a2 = now_ns();
+        long tacc[2] = {0, 0};
+        for (long i = 0; i < 2000000; i++) { sc3(228, 1, (long)tacc, 0); acc += tacc[0]; }
+        long a3 = now_ns();
+        wr("PROBE getpid_ns=", 15); put_u64((unsigned long)(a1 - a0));
+        wr(" clock_ns=", 10); put_u64((unsigned long)(a3 - a2));
+        wr(" acc=", 5); put_u64((unsigned long)acc);
+        wr("\n", 1);
+        sc3(60, 0, 0, 0);
+        for (;;) {}
+    }
     long total0 = now_ns();
     int fail = 0;
 
