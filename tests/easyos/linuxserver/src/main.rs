@@ -2056,14 +2056,22 @@ fn main() -> ! {
     init.parent_pid = 0;
     procs.push(init);
 
+    // Next fault-endpoint message: either received by recvv (initial event,
+    // fault, exit, fork) or already delivered by the previous reply_recv_regs
+    // (the syscall fast path combines register write-back + reply + next recv).
+    let mut w = [0u64; 9];
+    let mut n = 0usize;
+    let mut have_msg = false;
     loop {
         if procs.iter().all(|p| p.exited) { break; }
         // Wait for the next guest event on the fault endpoint. Every delegated
         // syscall / fault arrives as a one-shot Call: words [kind, addr, rip,
         // err] (kind 1=VM fault, 2=user exception, 3=delegated syscall) and the
         // faulting task's tid as the message badge (seL4 fault endpoint).
-        let mut w = [0u64; 8];
-        let n = e::recvv(ep_id, &mut w);
+        if !have_msg {
+            n = e::recvv(ep_id, &mut w[..8]);
+        }
+        have_msg = false;
         if n == 0 || n == usize::MAX {
             // Aborted wait (endpoint gone) or all tasks gone.
             if procs.iter().all(|p| p.exited) { break; }
@@ -2075,6 +2083,9 @@ fn main() -> ! {
             None => { let _ = e::reply(0); continue; }
         };
         let kind = w[0];
+        // Reply to the current event and receive the next one in one syscall
+        // (reply_recv_regs with no register write-back) when other guests are
+        // still alive; otherwise a plain reply.
         if kind == e::FAULT_VM || kind == e::FAULT_USER {
             let faddr = w[1];
             let ferr = w[3];
@@ -2093,11 +2104,17 @@ fn main() -> ! {
                 reap_waiters(&mut procs);
                 continue;
             }
-            let _ = e::reply(0);
+            if procs.iter().any(|p| !p.exited) {
+                let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                if k != usize::MAX { n = k; have_msg = true; }
+            } else { let _ = e::reply(0); }
             continue;
         }
         if kind != e::FAULT_SYSCALL {
-            let _ = e::reply(0);
+            if procs.iter().any(|p| !p.exited) {
+                let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                if k != usize::MAX { n = k; have_msg = true; }
+            } else { let _ = e::reply(0); }
             continue;
         }
         let mut wregs = tf_load(&procs[pi]);
@@ -2110,6 +2127,10 @@ fn main() -> ! {
             let _ = e::task_kill(procs[pi].tid);
             destroy_proc_space(&mut procs[pi]);
             reap_waiters(&mut procs);
+            if procs.iter().any(|p| !p.exited) {
+                let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                if k != usize::MAX { n = k; have_msg = true; }
+            } else { let _ = e::reply(0); }
             continue;
         }
         if nr == 61 { // wait4
@@ -2193,13 +2214,15 @@ fn main() -> ! {
         }
 
         let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
-        if let Some(v) = ret {
-            wregs[R_RAX] = v as u64;
-            tf_store(&procs[pi], &wregs);
-            let _ = e::reply(0);
-        } else {
-            let _ = e::reply(0);
-        }
+        if let Some(v) = ret { wregs[R_RAX] = v as u64; }
+        // One syscall: write the edited register context into the TCB, reply to
+        // the guest, and block for the next fault-endpoint message (L4
+        // reply_and_wait + seL4 ReplyRecv).
+        let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
+
+        if nrx == usize::MAX { continue; }
+        n = nrx;
+        have_msg = true;
     }
     console(b"[lsrv] all guests exited\n");
     e::exit(0)
@@ -2253,7 +2276,7 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
             tf_store(&procs[i], &w);
             procs[i].wait_for = None;
             if let Some(cap) = procs[i].wait_reply.take() {
-                let _ = e::reply_cap(cap, 0);
+                let ok = e::reply_cap(cap, 0);
             }
         }
         // Remove reaped children from highest index to lowest.

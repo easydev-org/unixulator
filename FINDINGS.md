@@ -2347,3 +2347,18 @@ dash 195/198/201 ms (all status=0).
 Results (easyos KVM, 3 runs): jq 52/49/52 ms, rg 17/16/17 ms, gzip 29/40/40 ms,
 dash 184/189/184 ms (all status=0).
 ktest x86_64 KVM 783-785/785 PASS.
+
+## Round 18: SYS_REPLY_RECV_REGS — register write-back folded into ReplyRecv
+
+Kernel 71f4235 adds SYS_REPLY_RECV_REGS (26): one syscall writes the replied
+task's TCB registers, replies to it, and blocks receiving the next
+fault-endpoint message (L4 reply_and_wait + seL4 ReplyRecv; no shared page).
+linuxserver uses it for every syscall and fault reply (fault path passes no
+registers). Also fixed a reply_recv lost-wakeup bug: when a sender was already
+queued, the replied caller (removed from the ready queue for the hand-off) was
+never re-enqueued — exposed once multiple tasks shared the fault endpoint.
+
+Results (easyos KVM, 3 runs): jq 54/54/50 ms, rg 20/16/18 ms, gzip 40/29/29 ms,
+dash 188/188/188 ms (all status=0).
+ktest x86_64 KVM 797/797 PASS (12 new rrregs_* checks); base-linux regress 7/7;
+servers base-linux regressions 7/7.
