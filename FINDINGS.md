@@ -2270,3 +2270,25 @@ Remaining jq profile (cycles): total 148M — wait 55M (fault-endpoint trap
 round-trip + guest execution), fault handling 53M (populate_page 53M:
 alloc 41M incl. Frame retype + server-side zeroing, vmap 5M), syscall
 dispatch 16M, destroy 8M.
+
+## Round 15: Frame-pool dirty flag + full-page rootfs no-prezero; bench log parsing
+
+linuxserver (uncommitted round-15 changes):
+- Frame pool entries carry a `dirty` flag: a Frame recycled from a guest mapping
+  is zeroed before reuse, while a freshly kernel-retyped Frame (seL4
+  Untyped_Retype clearing) is already zero and skips the server-side zeroing.
+- A lazy rootfs page whose entire 4 KiB is overwritten by the image (and the
+  image really has all 4096 bytes) is allocated without pre-zeroing.
+- run-real-bench.sh: strip CR and take the first REAL line from VM/easyos logs
+  (the boot log prefixes the line with ESC/CR sequences).
+
+Results (KVM, smp1, 4-workload real bench, SKIP_VM=1 for the re-run):
+- easyos+linuxserver: jq 57 ms, rg 21 ms, gzip 31 ms, dash 233 ms (all status=0)
+- native: jq 28 ms, rg 5 ms, gzip 13 ms, dash 39 ms
+- base-linux+linuxserver: jq 294 ms, rg 205 ms, gzip 148 ms, dash 6094 ms
+- Linux VM (previous run, same kernel): jq 29 ms, rg 2 ms, gzip 25 ms status=0
+
+Ratios vs native: jq ~2.0x, rg ~4.2x, gzip ~2.4x, dash ~6.0x.
+Remaining jq profile (cycles): total 152M — wait 55M (fault-endpoint round-trip
++ guest execution), fault handling 55M (populate_page 53M: alloc 42M incl.
+kernel retype + server zeroing 16M, vmap 5M), syscall dispatch 16M, destroy 8M.

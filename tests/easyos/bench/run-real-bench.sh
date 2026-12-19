@@ -143,7 +143,7 @@ if [ -f "$LINUX_BZIMAGE" ] && [ "${SKIP_VM:-0}" != "1" ]; then
         timeout 90 qemu-system-x86_64 -machine q35,accel="$QEMU_ACCEL" -cpu max -smp 1 -m 512M \
             -nographic -no-reboot -kernel "$LINUX_BZIMAGE" -initrd "$W/boot.cpio" \
             -append "console=ttyS0 rdinit=/init quiet panic=-1" > "$W/vm_$name.log" 2>&1 || true
-        tr -d '\000' < "$W/vm_$name.log" | grep -a '^REAL' | sed "s/^/linux-vm $name /"
+        tr -d '\000\r' < "$W/vm_$name.log" | grep -ao 'REAL .*' | head -1 | sed "s/^/linux-vm $name /"
     done
 fi
 
@@ -160,6 +160,6 @@ if [ -f "$KERNEL" ] && [ "${SKIP_EOS:-0}" != "1" ]; then
         timeout 120 qemu-system-x86_64 -machine microvm,accel="$QEMU_ACCEL" -cpu max -smp 1 -m 512M \
             -nographic -no-reboot -global virtio-mmio.force-legacy=false \
             -kernel "$KERNEL" -initrd "$img" > "$W/eos_$name.log" 2>&1 || true
-        tr -d '\000' < "$W/eos_$name.log" | grep -a '^REAL' | sed "s/^/easyos $name /"
+        tr -d '\000\r' < "$W/eos_$name.log" | grep -ao 'REAL .*' | head -1 | sed "s/^/easyos $name /"
     done
 fi

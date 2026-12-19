@@ -522,8 +522,11 @@ fn frame_ref_inc(objid: u64) {
 }
 /// Recycled Frame pool: OBJ_DESTROY still revokes caps across tasks and is too
 /// expensive per page on the munmap/exit path; reuse Frames (zeroed) instead.
-static mut FRAME_POOL: Option<Vec<(usize, u64)>> = None;
-fn frame_pool() -> &'static mut Vec<(usize, u64)> {
+/// Each entry carries a `dirty` flag: a Frame that was mapped into a guest must
+/// be zeroed before reuse, while a freshly retyped Frame is already zeroed by
+/// the kernel (seL4 Untyped_Retype clearing).
+static mut FRAME_POOL: Option<Vec<(usize, u64, bool)>> = None;
+fn frame_pool() -> &'static mut Vec<(usize, u64, bool)> {
     unsafe { if FRAME_POOL.is_none() { FRAME_POOL = Some(Vec::new()); } FRAME_POOL.as_mut().unwrap() }
 }
 fn free_frame(slot: usize, objid: u64) {
@@ -531,7 +534,7 @@ fn free_frame(slot: usize, objid: u64) {
     // an UNMAP_FRAME invoke and reusing it costs a FRAME_MAP invoke per page.
     // The mapping is still valid for the pooled Frame; the VA is revalidated by
     // fmap_va() (which handles VA collisions with other live Frames).
-    frame_pool().push((slot, objid));
+    frame_pool().push((slot, objid, true));
 }
 /// 2 MiB Frame pool (slots of retyped 2 MiB frames, kept for reuse).
 static mut HUGE_POOL: Option<Vec<(usize, u64)>> = None;
@@ -643,12 +646,22 @@ const FRAME_ARENA_PAGES: u64 = 1024;
 /// server-owned untyped region, so the syscall round-trip is amortised on the
 /// demand-paging hot path.
 fn alloc_frame_zeroed() -> Option<(usize, u64)> {
+    alloc_frame_inner(true)
+}
+/// Allocate a Frame without zeroing it. The caller must overwrite the whole
+/// page (e.g. a full-page rootfs copy) before exposing it to the guest.
+fn alloc_frame_uninit() -> Option<(usize, u64)> {
+    alloc_frame_inner(false)
+}
+fn alloc_frame_inner(need_zero: bool) -> Option<(usize, u64)> {
     // Pooled Frames are zeroed when returned by free_frame(); retyped Frames
     // are zeroed by the kernel (seL4 Untyped_Retype clearing). Neither needs a
     // server-side FRAME_MAP here.
-    if let Some((slot, objid)) = frame_pool().pop() {
-        if let Some(va) = fmap_va(slot) {
-            unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
+    if let Some((slot, objid, dirty)) = frame_pool().pop() {
+        if dirty && need_zero {
+            if let Some(va) = fmap_va(slot) {
+                unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
+            }
         }
         return Some((slot, objid));
     }
@@ -696,7 +709,7 @@ fn alloc_frame_zeroed() -> Option<(usize, u64)> {
     // Pool the remaining Frames of the batch (already zeroed by the kernel).
     for k in (1..FRAME_BATCH).rev() {
         if let Some(oid) = e::cap_objid(f + k) {
-            frame_pool().push((f + k, oid));
+            frame_pool().push((f + k, oid, false));
         }
     }
     let objid = e::cap_objid(f)?;
@@ -767,6 +780,13 @@ fn gread_cstr(p: &mut Proc, va: u64, max: usize) -> Vec<u8> {
 /// Allocate a Frame and map it into the process VSpace at `va`.
 fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
     let (slot, objid) = alloc_frame_zeroed()?;
+    map_frame_slot(p, va, rights, slot, objid)
+}
+fn map_fresh_page_uninit(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
+    let (slot, objid) = alloc_frame_uninit()?;
+    map_frame_slot(p, va, rights, slot, objid)
+}
+fn map_frame_slot(p: &mut Proc, va: u64, rights: u8, slot: usize, objid: u64) -> Option<usize> {
     if !e::vspace_map_rights(p.vspace, slot, va & !0xfff, rights) {
         free_frame(slot, objid);
         return None;
@@ -802,7 +822,22 @@ fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
     // returns early for huge pages).
     let hb = page & !(0x20_0000u64 - 1);
     if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
-    let slot = map_fresh_page(p, page, vma.rights)?;
+    let full_page = match vma.backing {
+        Backing::Rootfs { idx, vaddr, off, filesz } => {
+            if page >= vaddr && page + 0x1000 <= vaddr + filesz {
+                // Also require that the rootfs image actually holds all bytes of
+                // this page; a truncated image leaves a tail that must be zero.
+                let fpos = off + (page - vaddr);
+                match idx {
+                    Some(i) => { let rf = rootfs(); i < rf.len() && fpos + 0x1000 <= rf[i].1.len() as u64 }
+                    None => fpos + 0x1000 <= INIT_GUEST_ELF.len() as u64,
+                }
+            } else { false }
+        }
+        Backing::Anon => false,
+    };
+    let slot = if full_page { map_fresh_page_uninit(p, page, vma.rights)? }
+               else { map_fresh_page(p, page, vma.rights)? };
     match vma.backing {
         Backing::Anon => {}
         Backing::Rootfs { idx, vaddr, off, filesz } => {
