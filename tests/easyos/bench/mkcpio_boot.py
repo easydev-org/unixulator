@@ -9,8 +9,11 @@ import os, sys, struct
 
 def entry(name, data, ino, mode):
     namez = name.encode() + b"\0"
+    # newc header fields: ino, mode, uid, gid, nlink, mtime, filesize,
+    # devmajor, devminor, rdevmajor, rdevminor, namesize, check.
+    # mtime must be a valid timestamp: gzip warns (and exits 2) on mtime 0.
     hdr = b"070701" + b"".join(b"%08X" % f for f in
-        [ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(namez), 0])
+        [ino, mode, 0, 0, 1, 1704067200, len(data), 0, 0, 0, 0, len(namez), 0])
     out = hdr + namez
     out += b"\0" * ((4 - len(out) % 4) % 4)
     out += data + b"\0" * ((4 - len(data) % 4) % 4)
