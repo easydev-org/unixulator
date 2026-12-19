@@ -20,10 +20,21 @@ def main():
     out = sys.argv[1]
     blob = b""
     ino = 1
+    dirs = set()
     for spec in sys.argv[2:]:
         host, name = spec.split(":", 1)
+        name = name.lstrip("/")
+        # The Linux initramfs unpacker opens files with O_CREAT: parent
+        # directories must exist as explicit cpio entries first.
+        parts = name.split("/")[:-1]
+        for k in range(1, len(parts) + 1):
+            d = "/".join(parts[:k])
+            if d not in dirs:
+                dirs.add(d)
+                blob += entry(d, b"", ino, 0o040755)
+                ino += 1
         mode = 0o100755 if os.access(host, os.X_OK) else 0o100644
-        blob += entry(name.lstrip("/"), open(host, "rb").read(), ino, mode)
+        blob += entry(name, open(host, "rb").read(), ino, mode)
         ino += 1
     namez = b"TRAILER!!!\0"
     blob += b"070701" + b"".join(b"%08X" % f for f in

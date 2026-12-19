@@ -62,7 +62,7 @@ $GCC_STATIC -o "$W/runner" "$HERE/real_runner.c"
 WORKLOADS=(
   "jq|jq 'length' /data/big.json|big.json"
   "rg|rg -c NEEDLE /data/text.txt|text.txt"
-  "gzip|gzip -c /data/text.txt|text.txt"
+  "gzip|gzip -c /data/text.txt > /dev/null|text.txt"
   "dash|i=0; while [ \$i -lt 40 ]; do cat /data/text.txt > /dev/null; i=\$((i+1)); done|text.txt"
 )
 

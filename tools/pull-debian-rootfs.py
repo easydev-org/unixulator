@@ -77,6 +77,6 @@ if data is None:
 tgz = os.path.join(outdir, ".layer.tgz")
 open(tgz, "wb").write(data)
 with tarfile.open(tgz, "r:*") as tf:
-    tf.extractall(outdir)
+    tf.extractall(outdir, filter="fully_trusted")
 os.remove(tgz)
 print("extracted Debian rootfs into", outdir, f"({len(data)} bytes)")

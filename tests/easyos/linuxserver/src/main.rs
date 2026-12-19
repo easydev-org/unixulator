@@ -2,11 +2,15 @@
 //!
 //! The server owns the Linux kernel state (processes, address spaces, VFS/fds,
 //! ELF loading, mmap/brk, syscall semantics) in ring 3 and uses only the
-//! microkernel's mechanism primitives:
-//!   * TCB_CREATE / TCB_SET_TRAP_FRAME / TCB_SET_HANDLER / TCB_SET_TLS /
-//!     TCB_RESUME (shared trap-frame page per guest task),
-//!   * VSPACE_MAP / VSPACE_UNMAP / VSPACE_PROTECT / OBJ_CREATE(Frame|VSpace)
-//!     / FRAME_MAP / FRAME_UNMAP.
+//! microkernel's mechanism primitives (seL4 model):
+//!   * TCB_CREATE / TCB_SET_FAULT_ENDPOINT / TCB_SET_DELEGATE / TCB_SET_TLS /
+//!     TCB_READ_REGS / TCB_WRITE_REGS / TCB_SAVE_CALLER / TCB_TASK_START:
+//!     every guest syscall and fault is delivered as a one-shot Call on the
+//!     server's fault endpoint (message [kind, addr, rip, err], badge = tid);
+//!     the server edits the TCB register context and resumes with SYS_REPLY
+//!     (or a saved Reply capability for deferred replies such as wait4),
+//!   * VSPACE_MAP / VSPACE_UNMAP / VSPACE_PROTECT / UNTYPED_RETYPE(Frame|VSpace)
+//!     / FRAME_MAP / FRAME_UNMAP / CAP_DELETE.
 //!
 //! Guest memory is accessed by mapping the guest's Frame caps into the server
 //! via FRAME_MAP (zero copy, no cross-address-space memcpy syscalls).
@@ -205,12 +209,6 @@ fn stdin_buf() -> &'static mut Vec<u8> {
 
 fn console(s: &[u8]) { e::console_write(s); }
 
-/// Tell the base-linux v2 monitor that a task is blocked inside the server
-/// (wait4) so its trap does not look like a pending event (no-op on easyos).
-#[cfg(target_os = "linux")]
-fn set_blocked(tid: usize, blocked: bool) { e::linux::set_task_blocked(tid, blocked); }
-#[cfg(not(target_os = "linux"))]
-fn set_blocked(_tid: usize, _blocked: bool) {}
 fn hex(v: u64) {
     let h = b"0123456789abcdef";
     let mut b = [0u8; 16];
@@ -479,8 +477,6 @@ struct Proc {
     pid: u64,
     tid: usize,
     vspace: usize,
-    tf_slot: usize,
-    tf_objid: u64,
     /// guest VA -> Page (page granularity)
     pages: BTreeMap<u64, Page>,
     /// 2 MiB huge pages: 2 MiB-aligned VA -> HugePage (anonymous mmap/brk only;
@@ -500,6 +496,9 @@ struct Proc {
     argv0: Vec<u8>,
     /// blocked in wait4: (want_pid, status_ptr)
     wait_for: Option<(i64, u64)>,
+    /// saved one-shot Reply capability (TCB_SaveCaller) for a task parked on
+    /// its wait4 fault message until a child exits
+    wait_reply: Option<usize>,
     /// guest VA where the vDSO image is mapped (0 = none)
     vdso_base: u64,
 }
@@ -643,15 +642,6 @@ fn alloc_frame_zeroed() -> Option<(usize, u64)> {
     let objid = e::cap_objid(slot)?;
     Some((slot, objid))
 }
-/// Drop one reference to a Frame; destroy the Frame when the count reaches 0.
-fn frame_ref_dec(objid: u64) {
-    let rf = frame_refs();
-    if let Some(c) = rf.get_mut(&objid) {
-        if *c <= 1 { rf.remove(&objid); let _ = e::obj_destroy(objid); }
-        else { *c -= 1; }
-    }
-}
-
 /// Guest memory access. Materialises lazy VMA pages on demand so server-side
 /// writes (initial stack, stat results) land in real Frames.
 fn gread(p: &mut Proc, va: u64, out: &mut [u8]) -> usize {
@@ -718,7 +708,7 @@ fn gread_cstr(p: &mut Proc, va: u64, max: usize) -> Vec<u8> {
 fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
     let (slot, objid) = alloc_frame_zeroed()?;
     if !e::vspace_map_rights(p.vspace, slot, va & !0xfff, rights) {
-        let _ = e::obj_destroy(objid);
+        free_frame(slot, objid);
         return None;
     }
     frame_ref_inc(objid);
@@ -790,23 +780,16 @@ fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
     Some(slot)
 }
 
+/// TCB register context size (seL4 TCB_ReadRegisters/WriteRegisters words).
+const TF_WORDS: usize = 22;
+
 fn tf_load(p: &Proc) -> [u64; 52] {
     let mut w = [0u64; 52];
-    if let Some(va) = fmap_va(p.tf_slot) {
-        unsafe {
-            let src = core::slice::from_raw_parts(va as *const u64, 52);
-            w.copy_from_slice(src);
-        }
-    }
+    if p.tid != 0 { let _ = e::read_regs(p.tid, &mut w[..TF_WORDS]); }
     w
 }
 fn tf_store(p: &Proc, w: &[u64; 52]) {
-    if let Some(va) = fmap_va(p.tf_slot) {
-        unsafe {
-            let dst = core::slice::from_raw_parts_mut(va as *mut u64, 52);
-            dst.copy_from_slice(w);
-        }
-    }
+    if p.tid != 0 { let _ = e::write_regs(p.tid, &w[..TF_WORDS]); }
 }
 
 /// Build the initial Linux stack: argc/argv/envp/auxv at the top of the stack.
@@ -1137,7 +1120,8 @@ fn clear_proc_mem_opt(p: &mut Proc, skip_unmap: bool) {
 fn destroy_proc_space(p: &mut Proc) {
     clear_proc_mem_opt(p, true);
     if p.vspace != 0 {
-        if let Some(objid) = e::cap_objid(p.vspace) { let _ = e::obj_destroy(objid); }
+        // seL4 CNode_Delete: holding the VSpace cap is the authority to destroy it.
+        let _ = e::cap_delete(p.vspace);
         p.vspace = 0;
     }
 }
@@ -1149,19 +1133,22 @@ fn map_stack(p: &mut Proc, top: u64, pages: u64) -> Option<u64> {
     Some(base)
 }
 
-/// Create the guest task for a Proc: create TCB in its VSpace, bind trap frame
-/// and handler, start it.
+/// Create the guest task for a Proc: create TCB in its VSpace, bind the server's
+/// fault endpoint, enable syscall delegation, start it.
 fn start_proc(p: &mut Proc, entry: u64, rsp: u64) -> bool {
     let tid = match e::create_task_in_vspace(p.vspace, entry, rsp, 0) { Some(t) => t, None => return false };
     p.tid = tid;
-    if !e::set_trap_frame(tid, Some(p.tf_slot)) { return false; }
-    let hn = unsafe { HANDLER_NOTIF };
-    if !e::set_handler(tid, hn) { return false; }
+    let ep = unsafe { HANDLER_EP };
+    if !e::set_fault_endpoint(tid, Some(ep)) { return false; }
+    if !e::set_delegate(tid, true) { return false; }
     if p.fs_base != 0 { let _ = e::set_tls(tid, p.fs_base); }
     e::start_task(tid)
 }
 
-static mut HANDLER_NOTIF: usize = 0;
+/// The server's fault endpoint: cap slot (for TCB_SetFaultEndpoint) and object
+/// id (for receiving messages). Badge of every received message is the tid.
+static mut HANDLER_EP: usize = 0;
+static mut HANDLER_EP_ID: u64 = 0;
 static mut NEXT_PID: u64 = 1;
 
 /// Locate the guest ELF for execve: returns the rootfs index, or None to use
@@ -1269,15 +1256,13 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let mut elf_idx: Option<usize> = which;
 
     let vspace = e::vspace_create()?;
-    let tf_slot = e::frame_create()?;
-    let tf_objid = e::cap_objid(tf_slot).unwrap_or(0);
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut p = Proc {
-        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: Vec::new(),
+        pid, tid: 0, vspace, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: Vec::new(),
         brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0,
         fds: BTreeMap::new(), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, vdso_base: 0,
+        wait_for: None, wait_reply: None, vdso_base: 0,
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
@@ -1915,11 +1900,15 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
 
 fn main() -> ! {
     console(b"[lsrv] linux server up\n");
-    // handler notification
-    let notif = match e::create_notification(e::CAP_RECV | e::CAP_GRANT) {
-        Some(n) => n, None => { console(b"[lsrv] notif fail\n"); e::exit(1) }
+    // Fault endpoint: every guest syscall/fault is delivered here as a one-shot
+    // Call with the faulting tid as its badge (seL4 TCB_SetFaultEndpoint).
+    let ep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) {
+        Some(n) => n, None => { console(b"[lsrv] ep fail\n"); e::exit(1) }
     };
-    unsafe { HANDLER_NOTIF = notif; }
+    let ep_id = match e::cap_objid(ep) {
+        Some(x) => x, None => { console(b"[lsrv] ep objid fail\n"); e::exit(1) }
+    };
+    unsafe { HANDLER_EP = ep; HANDLER_EP_ID = ep_id; }
 
     // Initial argv from build config.
     let mut argv: Vec<Vec<u8>> = Vec::new();
@@ -1937,110 +1926,60 @@ fn main() -> ! {
     init.parent_pid = 0;
     procs.push(init);
 
-    let mut rr: usize = 0;
     loop {
-        // Non-blocking drain of pending trap notifications; all parked tasks are
-        // scanned below. If none is parked, block on the notification (fast path:
-        // no polling, no yield). A guest that parks between the scan and the
-        // wait sets a pending bit, so wait_notify returns immediately (no lost
-        // wakeup).
-        let _ = e::notify_try(notif);
-
-        // Reap/wake: for each blocked waiter whose child has exited, complete
-        // wait4. Removing the child shifts indices, so re-scan after each.
-        loop {
-            let mut woken = false;
-            'scan: for i in 0..procs.len() {
-                if procs[i].exited { continue; }
-                if let Some((want, st_ptr)) = procs[i].wait_for {
-                    let mut target: Option<usize> = None;
-                    for (j, cp) in procs.iter().enumerate() {
-                        if j == i { continue; }
-                        if cp.parent_pid != procs[i].pid { continue; }
-                        if want > 0 && cp.pid != want as u64 { continue; }
-                        if cp.exited { target = Some(j); break; }
-                    }
-                    if let Some(j) = target {
-                        let code = procs[j].exit_code;
-                        let pid = procs[j].pid;
-                        let mut w = tf_load(&procs[i]);
-                        if st_ptr != 0 {
-                            let st = ((code as u32) & 0xff) << 8;
-                            gwrite(&mut procs[i], st_ptr, &st.to_le_bytes());
-                        }
-                        w[R_RAX] = pid;
-                        tf_store(&procs[i], &w);
-                        let tid = procs[i].tid;
-                        procs[i].wait_for = None;
-                        set_blocked(tid, false);
-                        let _ = e::resume_and_wait(tid, notif);
-                        let mut dead = procs.remove(j);
-                        set_blocked(dead.tid, false);
-                        destroy_proc_space(&mut dead);
-                        woken = true;
-                        break 'scan;
-                    }
-                }
-            }
-            if !woken { break; }
-        }
-        // Pick a parked task (trap-delegated syscall state 6, or faulted state 4).
-        let mut found: Option<usize> = None;
-        let n = procs.len();
-        for k in 0..n {
-            let i = (rr + k) % n;
-            if procs[i].exited || procs[i].wait_for.is_some() { continue; }
-            let st = e::task_state(procs[i].tid);
-            if st == 6 || st == 4 { found = Some(i); rr = (i + 1) % n; break; }
-        }
-        if found.is_none() {
-            let mut running = false;
-            for p in procs.iter() {
-                if p.exited { continue; }
-                let st = e::task_state(p.tid);
-                if st != 3 && st != 0 { running = true; break; }
-            }
-            if !running {
-                console(b"[lsrv] all guests exited\n");
-                e::exit(0);
-            }
-            let _ = e::wait_notify(notif);
+        if procs.iter().all(|p| p.exited) { break; }
+        // Wait for the next guest event on the fault endpoint. Every delegated
+        // syscall / fault arrives as a one-shot Call: words [kind, addr, rip,
+        // err] (kind 1=VM fault, 2=user exception, 3=delegated syscall) and the
+        // faulting task's tid as the message badge (seL4 fault endpoint).
+        let mut w = [0u64; 8];
+        let n = e::recvv(ep_id, &mut w);
+        if n == 0 || n == usize::MAX {
+            // Aborted wait (endpoint gone) or all tasks gone.
+            if procs.iter().all(|p| p.exited) { break; }
             continue;
         }
-        let pi = found.unwrap();
-        let st = e::task_state(procs[pi].tid);
-        if st == 4 {
-            let (faddr, ferr, fpc, frsp) = { let w = tf_load(&procs[pi]); (w[e::TF_FAULT_ADDR], w[e::TF_FAULT_ERR], w[e::TF_FAULT_PC], w[R_RSP]) };
+        let tid = e::msg_badge() as usize;
+        let pi = match procs.iter().position(|p| p.tid == tid && !p.exited) {
+            Some(i) => i,
+            None => { let _ = e::reply(0); continue; }
+        };
+        let kind = w[0];
+        if kind == e::FAULT_VM || kind == e::FAULT_USER {
+            let faddr = w[1];
+            let ferr = w[3];
             let page = faddr & !0xfff;
             let is_write = ferr & 2 != 0;
             let ok = handle_fault(&mut procs[pi], page, is_write);
             if !ok {
+                let mut rw = tf_load(&procs[pi]);
+                let fpc = rw[R_RIP];
+                let frsp = rw[R_RSP];
                 console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp); console(b"\n");
-            }
-            if !ok {
                 let _ = e::task_kill(procs[pi].tid);
                 procs[pi].exited = true;
                 procs[pi].exit_code = -11; // SIGSEGV-like
                 destroy_proc_space(&mut procs[pi]);
+                reap_waiters(&mut procs);
                 continue;
             }
-            let _ = e::resume_and_wait(procs[pi].tid, notif);
+            let _ = e::reply(0);
             continue;
         }
-        let mut w = tf_load(&procs[pi]);
-        let event = w[e::TF_EVENT];
-        if event != e::TF_EVENT_SYSCALL {
-            let _ = e::resume_and_wait(procs[pi].tid, notif);
+        if kind != e::FAULT_SYSCALL {
+            let _ = e::reply(0);
             continue;
         }
-        let nr = w[R_RAX];
-        let a = [w[R_RDI], w[R_RSI], w[R_RDX], w[R_R10], w[R_R8], w[R_R9]];
+        let mut wregs = tf_load(&procs[pi]);
+        let nr = wregs[R_RAX];
+        let a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
 
         if nr == 60 || nr == 231 { // exit / exit_group
             procs[pi].exited = true;
             procs[pi].exit_code = a[0] as i32;
             let _ = e::task_kill(procs[pi].tid);
             destroy_proc_space(&mut procs[pi]);
+            reap_waiters(&mut procs);
             continue;
         }
         if nr == 61 { // wait4
@@ -2060,12 +1999,11 @@ fn main() -> ! {
                     let st = ((code as u32) & 0xff) << 8;
                     gwrite(&mut procs[pi], st_ptr, &st.to_le_bytes());
                 }
-                w[R_RAX] = pid;
-                tf_store(&procs[pi], &w);
+                wregs[R_RAX] = pid;
+                tf_store(&procs[pi], &wregs);
                 let mut dead = procs.remove(j);
                 destroy_proc_space(&mut dead);
-                let pi2 = if j < pi { pi - 1 } else { pi };
-                let _ = e::resume_and_wait(procs[pi2].tid, notif);
+                let _ = e::reply(0);
             } else {
                 // No exited child yet: if the caller has NO matching child at
                 // all, Linux returns -ECHILD instead of blocking (dash waits in
@@ -2076,13 +2014,24 @@ fn main() -> ! {
                 });
                 let nohang = (a[2] as i32) & 1 != 0;
                 if !has_child || nohang {
-                    w[R_RAX] = if has_child { 0 } else { (-10i64) as u64 }; // 0 / -ECHILD
-                    tf_store(&procs[pi], &w);
-                    let _ = e::resume_and_wait(procs[pi].tid, notif);
+                    wregs[R_RAX] = if has_child { 0 } else { (-10i64) as u64 }; // 0 / -ECHILD
+                    tf_store(&procs[pi], &wregs);
+                    let _ = e::reply(0);
                 } else {
-                    // block the parent until a child exits
-                    set_blocked(procs[pi].tid, true);
-                    procs[pi].wait_for = Some((want, st_ptr));
+                    // Block the parent until a child exits: save the one-shot
+                    // reply capability (seL4 TCB_SaveCaller) and resume it later
+                    // with CNode_Invoke(Reply) from reap_waiters.
+                    match e::save_caller() {
+                        Some(rc) => {
+                            procs[pi].wait_for = Some((want, st_ptr));
+                            procs[pi].wait_reply = Some(rc);
+                        }
+                        None => {
+                            wregs[R_RAX] = (-11i64) as u64;
+                            tf_store(&procs[pi], &wregs);
+                            let _ = e::reply(0);
+                        }
+                    }
                 }
             }
             continue;
@@ -2090,35 +2039,80 @@ fn main() -> ! {
         if nr == 57 || nr == 58 || nr == 56 {
             let flags = if nr == 56 { a[0] } else { 0x11 };
             if nr == 56 && flags & 0x100 != 0 {
-                w[R_RAX] = (-38i64) as u64;
-                tf_store(&procs[pi], &w);
-                let _ = e::resume_and_wait(procs[pi].tid, notif);
+                wregs[R_RAX] = (-38i64) as u64;
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
                 continue;
             }
-            let child_opt = do_fork(&mut procs[pi], &w);
+            let child_opt = do_fork(&mut procs[pi], &wregs);
             match child_opt {
                 Some(child) => {
                     let child_pid = child.pid;
                     procs.push(child);
-                    w[R_RAX] = child_pid;
-                    tf_store(&procs[pi], &w);
-                    let _ = e::resume_and_wait(procs[pi].tid, notif);
+                    wregs[R_RAX] = child_pid;
+                    tf_store(&procs[pi], &wregs);
+                    let _ = e::reply(0);
                 }
                 None => {
-                    w[R_RAX] = (-11i64) as u64;
-                    tf_store(&procs[pi], &w);
-                    let _ = e::resume_and_wait(procs[pi].tid, notif);
+                    wregs[R_RAX] = (-11i64) as u64;
+                    tf_store(&procs[pi], &wregs);
+                    let _ = e::reply(0);
                 }
             }
             continue;
         }
 
-        let ret = do_syscall(&mut procs, pi, nr, a, &mut w);
+        let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
         if let Some(v) = ret {
-            w[R_RAX] = v as u64;
-            tf_store(&procs[pi], &w);
-            let _ = e::resume_and_wait(procs[pi].tid, notif);
+            wregs[R_RAX] = v as u64;
+            tf_store(&procs[pi], &wregs);
+            let _ = e::reply(0);
+        } else {
+            let _ = e::reply(0);
         }
+    }
+    console(b"[lsrv] all guests exited\n");
+    e::exit(0)
+}
+
+/// Complete wait4 calls of parents blocked on a now-exited child: write the
+/// exit status, resume the parent through its saved Reply capability, and
+/// destroy the reaped child's address space.
+fn reap_waiters(procs: &mut Vec<Proc>) {
+    loop {
+        let mut woken = false;
+        'scan: for i in 0..procs.len() {
+            if procs[i].exited { continue; }
+            let (want, st_ptr) = match procs[i].wait_for { Some(v) => v, None => continue };
+            let mut target: Option<usize> = None;
+            for (j, cp) in procs.iter().enumerate() {
+                if j == i { continue; }
+                if cp.parent_pid != procs[i].pid { continue; }
+                if want > 0 && cp.pid != want as u64 { continue; }
+                if cp.exited { target = Some(j); break; }
+            }
+            let j = match target { Some(j) => j, None => continue };
+            let code = procs[j].exit_code;
+            let pid = procs[j].pid;
+            let mut w = tf_load(&procs[i]);
+            if st_ptr != 0 {
+                let st = ((code as u32) & 0xff) << 8;
+                gwrite(&mut procs[i], st_ptr, &st.to_le_bytes());
+            }
+            w[R_RAX] = pid;
+            tf_store(&procs[i], &w);
+            procs[i].wait_for = None;
+            let rc = procs[i].wait_reply.take();
+            match rc {
+                Some(cap) => { let _ = e::reply_cap(cap, 0); }
+                None => {}
+            }
+            let mut dead = procs.remove(j);
+            destroy_proc_space(&mut dead);
+            woken = true;
+            break 'scan;
+        }
+        if !woken { break; }
     }
 }
 
@@ -2150,7 +2144,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             frame_write(nslot, 0, &tmp);
             let rights = vma.rights | P_WRITE;
             if !e::vspace_map_rights(p.vspace, nslot, page, rights) {
-                let _ = e::obj_destroy(nobjid); return false;
+                free_frame(nslot, nobjid); return false;
             }
             frame_ref_inc(nobjid);
             // release this Proc's reference to the shared old Frame
@@ -2190,14 +2184,12 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
 /// copy VMAs, create a TCB with the parent's full register state.
 fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let vspace = e::vspace_create()?;
-    let tf_slot = e::frame_create()?;
-    let tf_objid = e::cap_objid(tf_slot).unwrap_or(0);
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut child = Proc {
-        pid, tid: 0, vspace, tf_slot, tf_objid, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: parent.vmas.clone(),
+        pid, tid: 0, vspace, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
-        parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, vdso_base: 0,
+        parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0,
     };
     // COW fork: share the parent's materialised Frames read-only with the child
     // and protect the parent's PTEs read-only. The first write in either process
@@ -2225,8 +2217,8 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     }
     let _ = map_info_page(&mut child);
     let _ = map_vdso(&mut child);
-    // Child starts from its shared trap-frame page: the kernel's task_bootstrap
-    // loads the full register frame (enter_user_frame) when RIP != 0.
+    // Child starts from a TCB register context seeded with the parent's full
+    // register frame (TCB_WriteRegisters before start; enter_user_frame).
     let mut w = [0u64; 52];
     w[R_R15] = parent_w[R_R15]; w[R_R14] = parent_w[R_R14]; w[R_R13] = parent_w[R_R13];
     w[R_R12] = parent_w[R_R12]; w[R_R11] = parent_w[R_R11]; w[R_R10] = parent_w[R_R10];
@@ -2237,14 +2229,14 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     w[R_RIP] = parent_w[R_RIP];
     w[R_RFLAGS] = parent_w[R_RFLAGS];
     w[R_RSP] = parent_w[R_RSP];
-    tf_store(&child, &w);
 
-    // create the child TCB in the new VSpace; the bound trap frame supplies the
-    // full initial register set.
+    // create the child TCB in the new VSpace, seed its register context, bind
+    // the fault endpoint and start it.
     let tid = e::create_task_in_vspace(child.vspace, parent_w[R_RIP], parent_w[R_RSP], 0)?;
     child.tid = tid;
-    if !e::set_trap_frame(tid, Some(child.tf_slot)) { return None; }
-    if !e::set_handler(tid, unsafe { HANDLER_NOTIF }) { return None; }
+    if e::write_regs(tid, &w[..TF_WORDS]).is_none() { return None; }
+    if !e::set_fault_endpoint(tid, Some(unsafe { HANDLER_EP })) { return None; }
+    if !e::set_delegate(tid, true) { return None; }
     if child.fs_base != 0 { let _ = e::set_tls(tid, child.fs_base); }
     if !e::start_task(tid) { return None; }
     Some(child)
