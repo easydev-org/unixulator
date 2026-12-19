@@ -1197,17 +1197,40 @@ fn clear_proc_mem_opt(p: &mut Proc, skip_unmap: bool) {
         }
     }
     let pages: Vec<u64> = p.pages.keys().copied().collect();
+    // Batch-unmap contiguous runs of 4 KiB pages (one shootdown per run instead
+    // of one per page).
+    let mut run_start: u64 = 0;
+    let mut run_len: u64 = 0;
+    let mut flush = |p: &mut Proc, start: u64, len: u64| {
+        if len == 0 { return; }
+        let mut va = start;
+        let mut left = len;
+        while left > 0 {
+            let chunk = core::cmp::min(left, 4096);
+            let _ = e::vspace_unmap_range(p.vspace, va, chunk);
+            va += chunk * 0x1000;
+            left -= chunk;
+        }
+    };
     for page in pages {
         let hb = page & !(0x20_0000u64 - 1);
         if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
         if let Some(pg) = p.pages.remove(&page) {
-            if !skip_unmap { let _ = e::vspace_unmap_va(p.vspace, page); }
+            if !skip_unmap {
+                if run_len > 0 && page == run_start + run_len * 0x1000 {
+                    run_len += 1;
+                } else {
+                    flush(p, run_start, run_len);
+                    run_start = page; run_len = 1;
+                }
+            }
             let rf = frame_refs();
             let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
             if last { rf.remove(&pg.objid); free_frame(pg.slot, pg.objid); }
             else { *rf.get_mut(&pg.objid).unwrap() -= 1; }
         }
     }
+    flush(p, run_start, run_len);
     p.vmas.clear();
 }
 
@@ -2292,23 +2315,59 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     // shared-IST stack bug that corrupted the child's trap frame (#18), and
     // #16 (cf76bcc) made VSPACE_PROTECT invalidate the parent's writable TLB.
     split_all_huge(parent);
-    let exec_pages: Vec<u64> = parent.pages.keys().copied()
-        .filter(|&va| vma_for(parent, va).map(|v| v.rights & P_EXEC != 0).unwrap_or(false))
-        .collect();
-    let writable_pages: Vec<u64> = parent.pages.keys().copied()
-        .filter(|&va| vma_for(parent, va).map(|v| v.rights & P_WRITE != 0).unwrap_or(true))
-        .collect();
-    for (&va, pg) in parent.pages.iter_mut() {
-        let x = if exec_pages.contains(&va) { P_EXEC } else { 0 };
-        let ro = P_READ | P_USER | x;
-        if !e::vspace_map_rights(vspace, pg.slot, va, ro) { return None; }
-        frame_ref_inc(pg.objid);
-        // Pages whose VMA is already read-only (or already COW-shared) need no
-        // VSPACE_PROTECT on the parent: saves one invoke per code page.
-        let need_protect = pg.cow || writable_pages.contains(&va);
-        pg.cow = true;
-        child.pages.insert(va, Page { slot: pg.slot, objid: pg.objid, cow: need_protect });
-        if need_protect { let _ = e::vspace_protect(parent.vspace, va, ro); }
+    // Collect the parent's pages in VA order so contiguous runs can be mapped
+    // into the child and protected in the parent with batched invokes
+    // (VSPACE_MAP_RANGE / VSPACE_PROTECT_RANGE: one TLB shootdown per run).
+    let mut pages_sorted: Vec<(u64, Page)> = parent.pages.iter().map(|(&va, &pg)| (va, pg)).collect();
+    pages_sorted.sort_unstable_by_key(|&(va, _)| va);
+    let mut i = 0usize;
+    while i < pages_sorted.len() {
+        let (va0, pg0) = pages_sorted[i];
+        let vma0 = vma_for(parent, va0);
+        let x0 = if vma0.map(|v| v.rights & P_EXEC != 0).unwrap_or(false) { P_EXEC } else { 0 };
+        let ro0 = P_READ | P_USER | x0;
+        let np0 = pg0.cow || vma0.map(|v| v.rights & P_WRITE != 0).unwrap_or(true);
+        // Extend the run while pages are contiguous and share the same ro rights
+        // and the same protect decision.
+        let mut j = i + 1;
+        while j < pages_sorted.len() && j - i < 64 {
+            let (va, pg) = pages_sorted[j];
+            if va != va0 + (j - i) as u64 * 0x1000 { break; }
+            let vma = vma_for(parent, va);
+            let x = if vma.map(|v| v.rights & P_EXEC != 0).unwrap_or(false) { P_EXEC } else { 0 };
+            let ro = P_READ | P_USER | x;
+            let np = pg.cow || vma.map(|v| v.rights & P_WRITE != 0).unwrap_or(true);
+            if ro != ro0 || np != np0 { break; }
+            j += 1;
+        }
+        let n = j - i;
+        let mut slots = [0usize; 64];
+        for k in 0..n { slots[k] = pages_sorted[i + k].1.slot; }
+        let mapped = e::vspace_map_range(vspace, &slots[..n], va0, ro0);
+        if mapped != n as u64 {
+            // Fall back to per-page mapping for the run (and fail if any fails).
+            for k in i..j {
+                let (va, pg) = pages_sorted[k];
+                if !e::vspace_map_rights(vspace, pg.slot, va, ro0) { return None; }
+            }
+        }
+        for k in i..j {
+            let (va, pg) = pages_sorted[k];
+            frame_ref_inc(pg.objid);
+            let need_protect = np0;
+            if let Some(p) = parent.pages.get_mut(&va) { p.cow = true; }
+            child.pages.insert(va, Page { slot: pg.slot, objid: pg.objid, cow: need_protect });
+        }
+        if np0 {
+            let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
+            if r != n as u64 {
+                for k in i..j {
+                    let (va, _) = pages_sorted[k];
+                    let _ = e::vspace_protect(parent.vspace, va, ro0);
+                }
+            }
+        }
+        i = j;
     }
     let _ = map_info_page(&mut child);
     let _ = map_vdso(&mut child);

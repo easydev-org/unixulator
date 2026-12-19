@@ -2292,3 +2292,23 @@ Ratios vs native: jq ~2.0x, rg ~4.2x, gzip ~2.4x, dash ~6.0x.
 Remaining jq profile (cycles): total 152M — wait 55M (fault-endpoint round-trip
 + guest execution), fault handling 55M (populate_page 53M: alloc 42M incl.
 kernel retype + server zeroing 16M, vmap 5M), syscall dispatch 16M, destroy 8M.
+
+## Round 16: batched VSpace map/unmap/protect (kernel a7ab601)
+
+New seL4-style mechanism batching (same shape as batched Untyped_Retype):
+- `VSPACE_M_MAP_RANGE` (15): map up to 64 consecutive 4 KiB Frames in one
+  invoke; per-cap rights check, all-or-nothing, one TLB notification.
+- `VSPACE_M_UNMAP_RANGE` (16): unmap up to 4096 consecutive pages, one
+  synchronous shootdown.
+- `VSPACE_M_PROTECT_RANGE` (17): protect up to 4096 consecutive pages, one
+  synchronous shootdown.
+linuxserver uses them for COW fork (contiguous runs mapped into the child and
+protected in the parent in batches) and for exec/exit cleanup.
+
+Results (KVM, smp1, 3 runs each, easyos+linuxserver):
+- jq 55/59/60 ms (native 27 ms)
+- rg 21/20/19 ms (native 3 ms)
+- gzip 43/31/30 ms (native 13 ms)
+- dash 192/199/213 ms (native 38 ms) — was 233 ms, fork/exec cost down ~15%
+ktest x86_64 KVM 785/785 PASS (24 new vbatch_* checks); base-linux regress 7/7;
+servers base-linux regressions 7/7.
