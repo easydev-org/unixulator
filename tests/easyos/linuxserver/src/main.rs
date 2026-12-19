@@ -2295,16 +2295,110 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // read through at startup, so they get a much larger window than anonymous
     // mappings (which may be large and sparse, e.g. a 2 MiB heap or a mmap).
     let win_pages: u64 = match vma.backing { Backing::Rootfs { .. } => 512, Backing::Anon => 64 };
-    if populate_page(p, page).is_none() { return false; }
+    populate_window(p, page, win_pages, &vma)
+}
+
+/// Materialise the faulting page and a forward window of its VMA, mapping the
+/// new Frames in batches (VSPACE_MAP_RANGE: up to 64 pages per invoke) instead
+/// of one VSPACE_MAP per page. The faulting page is mandatory; the rest of the
+/// window is best-effort (stops at the first page that cannot be materialised).
+fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
+    // If the page is covered by a 2 MiB huge page, split it so a 4 KiB Frame
+    // slot exists (handle_fault returns early for huge pages).
+    let hb = page & !(0x20_0000u64 - 1);
+    if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
     let win_end = core::cmp::min(page + win_pages * 0x1000, vma.end);
-    let mut q = page + 0x1000;
-    while q < win_end {
-        if !p.pages.contains_key(&q) {
-            if populate_page(p, q).is_none() { break; }
+    let mut cur = page;
+    while cur < win_end {
+        // Build the next batch: skip pages already materialised, stop at the
+        // first gap that is not contiguous or beyond the window/VMA end.
+        let mut va_list = [0u64; 64];
+        let mut slots = [0usize; 64];
+        let mut objs = [0u64; 64];
+        let mut n = 0usize;
+        let mut q = cur;
+        while q < win_end && n < 64 {
+            if p.pages.contains_key(&q) {
+                // Already present: advance past it (a batch cannot span a hole
+                // in the VA sequence because MAP_RANGE maps consecutive pages).
+                if n == 0 { cur = q + 0x1000; q += 0x1000; continue; }
+                break;
+            }
+            let full_page = match vma.backing {
+                Backing::Rootfs { idx, vaddr, off, filesz } => {
+                    if q >= vaddr && q + 0x1000 <= vaddr + filesz {
+                        let fpos = off + (q - vaddr);
+                        match idx {
+                            Some(i) => { let rf = rootfs(); i < rf.len() && fpos + 0x1000 <= rf[i].1.len() as u64 }
+                            None => fpos + 0x1000 <= INIT_GUEST_ELF.len() as u64,
+                        }
+                    } else { false }
+                }
+                Backing::Anon => false,
+            };
+            let (slot, objid) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
+                Some(x) => x,
+                None => break,
+            };
+            va_list[n] = q; slots[n] = slot; objs[n] = objid;
+            n += 1;
+            q += 0x1000;
         }
-        q += 0x1000;
+        if n == 0 {
+            if cur == page { return false; }
+            break;
+        }
+        // Map the batch in one invoke (<=64 pages); fall back per page.
+        let mapped = e::vspace_map_range(p.vspace, &slots[..n], va_list[0], vma.rights);
+        let mut ok = 0usize;
+        if mapped == n as u64 {
+            ok = n;
+        } else {
+            for k in 0..n {
+                if e::vspace_map_rights(p.vspace, slots[k], va_list[k], vma.rights) { ok = k + 1; } else { break; }
+            }
+        }
+        // Copy contents and register the successfully mapped pages.
+        for k in 0..ok {
+            let va = va_list[k];
+            if let Backing::Rootfs { idx, vaddr, off, filesz } = vma.backing {
+                let poff = va + 0x1000;
+                let lo = core::cmp::max(va, vaddr);
+                let hi = core::cmp::min(poff, vaddr + filesz);
+                if hi > lo {
+                    let fpos = off + (lo - vaddr);
+                    let want = (hi - lo) as usize;
+                    if let Some(i) = idx {
+                        let rf = rootfs();
+                        if i < rf.len() {
+                            let data = &rf[i].1;
+                            let start = fpos as usize;
+                            if start < data.len() {
+                                let cnt = core::cmp::min(want, data.len() - start);
+                                frame_write(slots[k], (lo - va) as usize, &data[start..start + cnt]);
+                            }
+                        }
+                    } else {
+                        let data = INIT_GUEST_ELF;
+                        let start = fpos as usize;
+                        if start < data.len() {
+                            let cnt = core::cmp::min(want, data.len() - start);
+                            frame_write(slots[k], (lo - va) as usize, &data[start..start + cnt]);
+                        }
+                    }
+                }
+            }
+            frame_ref_inc(objs[k]);
+            p.pages.insert(va, Page { slot: slots[k], objid: objs[k], cow: false });
+        }
+        // Release any frames that failed to map (or were never mapped).
+        for k in ok..n { free_frame(slots[k], objs[k]); }
+        if ok < n { break; }
+        cur = q;
     }
-    true
+    // Success means the faulting page itself is now materialised (a later
+    // window page may legitimately fail under memory pressure).
+    p.pages.contains_key(&page)
 }
 
 /// Fork a process: new VSpace, share every materialised Frame copy-on-write,

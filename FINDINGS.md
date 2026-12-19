@@ -2324,3 +2324,15 @@ with batched unmaps. Remaining exec cost is the per-page ELF/stack faults.
 
 Results (easyos KVM, 3 runs): jq 55/56/57 ms, rg 23/20/20 ms, gzip 31/36/30 ms,
 dash 201/205/204 ms (all status=0).
+
+## Round 16c: fault-window populate maps Frames in batches (VSPACE_MAP_RANGE)
+
+handle_fault now calls populate_window: the forward window (512 pages for
+rootfs-backed VMAs, 64 for anon) allocates all Frames and maps them with one
+VSPACE_MAP_RANGE per 64 pages instead of one VSPACE_MAP per page; contents are
+copied through the server's FRAME_MAP views. Per-page fallback if a batch is
+refused; the faulting page is mandatory, the rest of the window is best-effort.
+
+jq profile (cycles): total 152M -> 132M, fault handling 55M -> 37M.
+Results (easyos KVM, 3 runs): jq 55/57/58 ms, rg 23/20/21 ms, gzip 31/34/34 ms,
+dash 195/198/201 ms (all status=0).
