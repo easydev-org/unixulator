@@ -630,17 +630,77 @@ fn split_all_huge(p: &mut Proc) {
     let bases: Vec<u64> = p.huge.keys().copied().collect();
     for hb in bases { let _ = split_huge_page(p, hb); }
 }
+/// Dedicated Untyped capability the server owns for 4 KiB Frame retype:
+/// (untyped cap slot, next page offset, total pages). Mirrors the seL4 model:
+/// the caller supplies the untyped memory and the destination range; easyrt
+/// only wraps the batched Untyped_Retype invoke (no hidden arena).
+static mut FRAME_UNTYPED: Option<(usize, u64, u64)> = None;
+const FRAME_BATCH: usize = 64;
+const FRAME_ARENA_PAGES: u64 = 1024;
+
 /// Allocate a Frame, reusing a pooled one when available, zeroed.
+/// Refills the pool with ONE batched Untyped_Retype (up to 64 Frames) from the
+/// server-owned untyped region, so the syscall round-trip is amortised on the
+/// demand-paging hot path.
 fn alloc_frame_zeroed() -> Option<(usize, u64)> {
+    // Pooled Frames are zeroed when returned by free_frame(); retyped Frames
+    // are zeroed by the kernel (seL4 Untyped_Retype clearing). Neither needs a
+    // server-side FRAME_MAP here.
     if let Some((slot, objid)) = frame_pool().pop() {
         if let Some(va) = fmap_va(slot) {
             unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
-            return Some((slot, objid));
+        }
+        return Some((slot, objid));
+    }
+    let mut first: Option<usize> = None;
+    for _ in 0..4 {
+        let (u, mut off, total) = unsafe {
+            match FRAME_UNTYPED {
+                Some(v) => v,
+                None => {
+                    // Carve a fresh untyped region owned by this server. Try a
+                    // 4 MiB (power-of-two aligned) arena first, then smaller
+                    // power-of-two runs under PMM fragmentation.
+                    let mut u = None;
+                    let mut cap = FRAME_ARENA_PAGES;
+                    while cap >= FRAME_BATCH as u64 {
+                        if let Some(s) = e::untyped_create(cap) { u = Some((s, cap)); break; }
+                        cap /= 2;
+                    }
+                    let (s, cap) = u?;
+                    FRAME_UNTYPED = Some((s, 0, cap));
+                    (s, 0, cap)
+                }
+            }
+        };
+        if off + FRAME_BATCH as u64 > total { off = 0; }
+        match e::untyped_retype_frames(u, off * e::FRAME_SIZE_4K, FRAME_BATCH as u64) {
+            Some(f) => {
+                unsafe { FRAME_UNTYPED = Some((u, off + FRAME_BATCH as u64, total)); }
+                first = Some(f);
+                break;
+            }
+            None if off != 0 => {
+                // Wrap to the start of the same arena (destroyed Frames freed
+                // their untyped bitmap bits, so earlier pages may be reusable).
+                unsafe { FRAME_UNTYPED = Some((u, 0, total)); }
+            }
+            None => {
+                // Whole arena still occupied by live Frames: keep it alive and
+                // retype from a fresh untyped region.
+                unsafe { FRAME_UNTYPED = None; }
+            }
         }
     }
-    let slot = e::frame_create()?;
-    let objid = e::cap_objid(slot)?;
-    Some((slot, objid))
+    let f = first?;
+    // Pool the remaining Frames of the batch (already zeroed by the kernel).
+    for k in (1..FRAME_BATCH).rev() {
+        if let Some(oid) = e::cap_objid(f + k) {
+            frame_pool().push((f + k, oid));
+        }
+    }
+    let objid = e::cap_objid(f)?;
+    Some((f, objid))
 }
 /// Guest memory access. Materialises lazy VMA pages on demand so server-side
 /// writes (initial stack, stat results) land in real Frames.
