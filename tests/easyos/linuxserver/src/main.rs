@@ -752,6 +752,7 @@ fn alloc_frame_inner(need_zero: bool) -> Option<(usize, u64)> {
 /// Guest memory access. Materialises lazy VMA pages on demand so server-side
 /// writes (initial stack, stat results) land in real Frames.
 fn gread(p: &mut Proc, va: u64, out: &mut [u8]) -> usize {
+    ensure_pages(p, va, out.len());
     let mut done = 0usize;
     while done < out.len() {
         let cur = va + done as u64;
@@ -767,6 +768,92 @@ fn gread(p: &mut Proc, va: u64, out: &mut [u8]) -> usize {
     }
     done
 }
+/// Batch-materialise the missing VMA-backed pages of [va, va+len) using
+/// VSPACE_MAP_RANGE (up to 64 pages per invoke). Pages without a VMA (or
+/// already present) are left for the per-page fallback in gwrite/gread.
+fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
+    if len == 0 { return; }
+    let first = va & !0xfff;
+    let last = (va + len as u64 - 1) & !0xfff;
+    let mut page = first;
+    while page <= last {
+        if p.pages.contains_key(&page) || p.huge.contains_key(&(page & !(0x20_0000u64 - 1))) {
+            page += 0x1000;
+            continue;
+        }
+        let vma = match vma_for(p, page) { Some(v) => v, None => { page += 0x1000; continue; } };
+        let end = core::cmp::min(last + 0x1000, vma.end);
+        // Build one batch of up to 64 contiguous missing pages.
+        let mut vas = [0u64; 64];
+        let mut slots = [0usize; 64];
+        let mut n = 0usize;
+        let mut q = page;
+        while q < end && n < 64 && !p.pages.contains_key(&q) {
+            let full_page = match vma.backing {
+                Backing::Rootfs { idx, vaddr, off, filesz } => {
+                    if q >= vaddr && q + 0x1000 <= vaddr + filesz {
+                        let fpos = off + (q - vaddr);
+                        match idx {
+                            Some(i) => { let rf = rootfs(); i < rf.len() && fpos + 0x1000 <= rf[i].1.len() as u64 }
+                            None => fpos + 0x1000 <= INIT_GUEST_ELF.len() as u64,
+                        }
+                    } else { false }
+                }
+                Backing::Anon => false,
+            };
+            let (slot, _) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
+                Some(x) => x,
+                None => break,
+            };
+            vas[n] = q; slots[n] = slot;
+            n += 1;
+            q += 0x1000;
+        }
+        if n == 0 { page += 0x1000; continue; }
+        let mut ok = 0usize;
+        if e::vspace_map_range(p.vspace, &slots[..n], vas[0], vma.rights) == n as u64 {
+            ok = n;
+        } else {
+            for k in 0..n {
+                if e::vspace_map_rights(p.vspace, slots[k], vas[k], vma.rights) { ok = k + 1; } else { break; }
+            }
+        }
+        for k in 0..ok {
+            let qv = vas[k];
+            if let Backing::Rootfs { idx, vaddr, off, filesz } = vma.backing {
+                let poff = qv + 0x1000;
+                let lo = core::cmp::max(qv, vaddr);
+                let hi = core::cmp::min(poff, vaddr + filesz);
+                if hi > lo {
+                    let fpos = off + (lo - vaddr);
+                    let want = (hi - lo) as usize;
+                    if let Some(i) = idx {
+                        let rf = rootfs();
+                        if i < rf.len() {
+                            let data = &rf[i].1;
+                            let start = fpos as usize;
+                            if start < data.len() {
+                                let cnt = core::cmp::min(want, data.len() - start);
+                                frame_write(slots[k], (lo - qv) as usize, &data[start..start + cnt]);
+                            }
+                        }
+                    } else {
+                        let data = INIT_GUEST_ELF;
+                        let start = fpos as usize;
+                        if start < data.len() {
+                            let cnt = core::cmp::min(want, data.len() - start);
+                            frame_write(slots[k], (lo - qv) as usize, &data[start..start + cnt]);
+                        }
+                    }
+                }
+            }
+            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false });
+        }
+        for k in ok..n { free_frame(slots[k], 0); }
+        page = q;
+    }
+}
+
 fn gwrite(p: &mut Proc, va: u64, data: &[u8]) -> usize {
     let mut done = 0usize;
     while done < data.len() {

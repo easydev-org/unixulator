@@ -2375,3 +2375,14 @@ servers base-linux regressions 7/7.
 - jq profile: pop_alloc 23M -> 19M cycles (retype 9M of that).
 Results (easyos KVM, 3 runs): jq 54/49/61 (median ~54) / 48 in profile run,
 rg 17/19/20 ms, gzip 36/27/41 ms, dash 183/194/184 ms (all status=0).
+
+## Round 20: gwrite batch-populates missing pages (VSPACE_MAP_RANGE)
+
+gwrite calls ensure_pages: the missing VMA-backed pages of the write range
+are allocated and mapped in batches of up to 64 with VSPACE_MAP_RANGE (then
+the data is copied page by page through FRAME_MAP views). This is the path
+for a guest read() of a file into fresh anonymous memory (dash's 40x cat of
+4 MiB into a new process heap): 40 x 1024 pages no longer cost one
+VSPACE_MAP invoke each. (gread keeps the per-page path: its data is usually
+already materialised.)
+Results (easyos KVM, dash 40x cat): 160-189 ms (was 183-194 ms; ~10-15% less).
