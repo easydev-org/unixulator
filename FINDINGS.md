@@ -2216,3 +2216,37 @@ Results (KVM, smp1, kernel `a6dad52`, easyrt `4bdef99`):
 No regressions vs 1f1a7b9. (Note: one rebuild run accidentally built the gzip
 image with `gzip -c ...` without `> /dev/null`, writing a gzip stream to the
 serial console: 1.4 s; rebuilt with the correct command -> 84 ms.)
+
+## Round 13: seL4 fault-endpoint linuxserver + kernel hot-path fixes (KVM, smp1)
+
+Kernel `b33a53d`..`ee919f1`, easyrt `4565d59`+`513b937`, linuxserver `9505601`.
+
+Changes this round:
+- linuxserver migrated from the old shared trap-frame page + Notification handler
+  to the seL4 delegation model: `TCB_SET_FAULT_ENDPOINT` + `TCB_SET_DELEGATE`,
+  one-shot fault-endpoint Calls `[kind, addr, rip, err]` with badge = tid,
+  `TCB_READ_REGS`/`TCB_WRITE_REGS` for the register context, `SYS_REPLY` to
+  resume, `TCB_SaveCaller` + `CAP_M_REPLY` for deferred wait4 replies,
+  `CAP_M_DELETE` for VSpace teardown.
+- kernel `b33a53d`: `unmap_frame_everywhere` skipped DEAD/UNUSED tasks (their
+  cr3 may already point at a freed VSpace) — fixed a #GP in `unmap_frame`
+  after fork/exec workloads.
+- kernel `da501ef`: `CAP_Mutate` only rebuilds the endpoint index when the cap
+  is an Endpoint (was O(N^2) over 5000 Frame caps per process).
+- kernel `04371aa`: `free_user_space` uses a sorted owned-frame range snapshot
+  + binary search per leaf instead of 3 full object-table scans per leaf
+  (VSpace destroy of a 5000-page process: ~12 ms -> <1 ms).
+- kernel `ee919f1`: `FRAME_MAP` VA window 4096 -> 16384 slots.
+- easyrt `513b937`: `untyped_retype_frames(untyped_slot, offset, count)` — a
+  thin wrapper over seL4 batched `Untyped_Retype` (caller owns the Untyped
+  capability; no hidden arena). linuxserver refills its Frame pool with one
+  64-Frame retype from a server-owned untyped region.
+
+Results (KVM, smp1, 4-workload real bench):
+- easyos+linuxserver: jq 173 ms, rg 79 ms, gzip 84 ms, dash 1266 ms (all status=0)
+- native: jq 28 ms, rg 4 ms, gzip 13 ms, dash 35 ms
+- base-linux+linuxserver: jq 425 ms, rg 234 ms, gzip 194 ms, dash 5295 ms
+- Linux VM: jq 29 ms, rg 2 ms (gzip arm reported status=512: shell redirect
+  is not applied by the minimal VM init path; the workload itself completed).
+Compared with round 12 (easyos jq 170-176, rg 84-87, gzip 84-86, dash 1351-1366),
+rg improved ~6% and dash ~7%; jq/gzip are within noise.
