@@ -2190,3 +2190,29 @@ Other experiments this round:
 
 Final numbers (kernel `1f1a7b9`, smp1, KVM): jq 171 ms (6.6x), rg 88 ms (29x),
 gzip 85 ms (6.5x), dash 1344 ms (15.3x), SQLite 45 ms (1.45x), all status=0.
+
+## Round 12: kernel a6dad52 + easyrt 4bdef99 (seL4 fault endpoints, ABI cleanup) verified
+
+Kernel `a6dad52` (on top of `1f1a7b9`):
+- `ba4a7a8` remove legacy Notification->IRQ binding (IRQHandler only);
+- `d9f87b1` remove single-word `SYS_RECV` and `SYS_SPAWN`; `RECVV`/`TCB_M_SPAWN`;
+- `a6dad52` supervisor notification faults -> seL4 fault endpoint
+  (`TCB_SET_FAULT_ENDPOINT` is the only fault-supervision interface, fault
+  message badge = faulting tid, one-shot IPC Call); trap-frame delegation
+  handler (`TCB_SET_HANDLER`) is kept for shared-trap-frame syscall/fault
+  delegation (which is what linuxserver uses); pending-exit table fixes
+  SYS_WAIT race for recycled task slots.
+easyrt `4bdef99`: drops SYS_RECV/SYS_SPAWN usage, IRQHandler model,
+  `set_fault_endpoint`/`set_timeout_endpoint` replace `set_supervisor`.
+linuxserver uses `set_handler` + shared trap frame (unchanged interface), so no
+server changes needed; rebuilt with easyrt 4bdef99 and verified on a6dad52.
+
+Results (KVM, smp1, kernel `a6dad52`, easyrt `4bdef99`):
+- easyos+linuxserver: jq 170-176 ms, rg 84-87 ms, gzip 84-86 ms, dash 40x cat
+  1351-1366 ms, SQLite 45-46 ms (rows=4900 qsum=29188047090), all status=0.
+- base-linux+linuxserver: jq 332 ms, rg 206 ms, gzip 248 ms, dash 4026 ms,
+  SQLite 40 ms (qsum matches) — all status=0.
+- native: jq 26-27 ms, rg 3 ms, gzip 13-14 ms, dash 88 ms, SQLite 31 ms.
+No regressions vs 1f1a7b9. (Note: one rebuild run accidentally built the gzip
+image with `gzip -c ...` without `> /dev/null`, writing a gzip stream to the
+serial console: 1.4 s; rebuilt with the correct command -> 84 ms.)
