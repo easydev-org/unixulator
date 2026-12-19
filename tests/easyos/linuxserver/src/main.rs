@@ -760,6 +760,9 @@ fn gwrite(p: &mut Proc, va: u64, data: &[u8]) -> usize {
         let slot = match p.pages.get(&page) { Some(pg) => pg.slot, None => break };
         let off = (cur & 0xfff) as usize;
         let chunk = core::cmp::min(0x1000 - off, data.len() - done);
+        // Fast path: a full-page write into a server-owned mapping can copy
+        // straight through the cached FRAME_MAP view (frame_write would look
+        // the mapping up again).
         frame_write(slot, off, &data[done..done + chunk]);
         done += chunk;
     }
@@ -2206,21 +2209,41 @@ fn main() -> ! {
 /// exit status, resume the parent through its saved Reply capability, and
 /// destroy the reaped child's address space.
 fn reap_waiters(procs: &mut Vec<Proc>) {
+    // Wait-table style pass: index the exited children by (parent_pid, pid)
+    // once, then complete every blocked waiter that has a matching exited child
+    // in a single sweep instead of an O(procs^2) rescan after each reaped child.
     loop {
-        let mut woken = false;
-        'scan: for i in 0..procs.len() {
+        let mut exited: Vec<(u64, u64, usize)> = Vec::new(); // (parent_pid, pid, idx)
+        for (j, cp) in procs.iter().enumerate() {
+            if cp.exited { exited.push((cp.parent_pid, cp.pid, j)); }
+        }
+        if exited.is_empty() { break; }
+        // (waiter index, reaped child index) pairs, resolved first.
+        let mut done: Vec<(usize, usize)> = Vec::new();
+        let mut used = alloc::vec![false; procs.len()];
+        for i in 0..procs.len() {
             if procs[i].exited { continue; }
-            let (want, st_ptr) = match procs[i].wait_for { Some(v) => v, None => continue };
-            let mut target: Option<usize> = None;
-            for (j, cp) in procs.iter().enumerate() {
-                if j == i { continue; }
-                if cp.parent_pid != procs[i].pid { continue; }
-                if want > 0 && cp.pid != want as u64 { continue; }
-                if cp.exited { target = Some(j); break; }
+            let (want, _) = match procs[i].wait_for { Some(v) => v, None => continue };
+            let parent_pid = procs[i].pid;
+            let mut found = None;
+            for &(pp, pid, j) in exited.iter() {
+                if used[j] || j == i { continue; }
+                if pp != parent_pid { continue; }
+                if want > 0 && pid != want as u64 { continue; }
+                found = Some(j);
+                break;
             }
-            let j = match target { Some(j) => j, None => continue };
+            if let Some(j) = found {
+                used[j] = true;
+                done.push((i, j));
+            }
+        }
+        if done.is_empty() { break; }
+        // Apply the wakeups before removing children (indices are stable).
+        for &(i, j) in done.iter() {
             let code = procs[j].exit_code;
             let pid = procs[j].pid;
+            let st_ptr = procs[i].wait_for.map(|(_, p)| p).unwrap_or(0);
             let mut w = tf_load(&procs[i]);
             if st_ptr != 0 {
                 let st = ((code as u32) & 0xff) << 8;
@@ -2229,17 +2252,18 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
             w[R_RAX] = pid;
             tf_store(&procs[i], &w);
             procs[i].wait_for = None;
-            let rc = procs[i].wait_reply.take();
-            match rc {
-                Some(cap) => { let _ = e::reply_cap(cap, 0); }
-                None => {}
+            if let Some(cap) = procs[i].wait_reply.take() {
+                let _ = e::reply_cap(cap, 0);
             }
+        }
+        // Remove reaped children from highest index to lowest.
+        let mut dead_idx: Vec<usize> = done.iter().map(|&(_, j)| j).collect();
+        dead_idx.sort_unstable();
+        dead_idx.reverse();
+        for j in dead_idx {
             let mut dead = procs.remove(j);
             destroy_proc_space(&mut dead);
-            woken = true;
-            break 'scan;
         }
-        if !woken { break; }
     }
 }
 
