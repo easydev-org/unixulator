@@ -134,13 +134,22 @@ fn map_vdso(p: &mut Proc) -> u64 {
     let img = vdso_image();
     if img.len() < 64 || &img[0..4] != b"\x7fELF" || img[4] != 2 { return 0; }
     // Map VDSO_PAGES zero pages at VDSO_BASE; copy each PT_LOAD segment in.
-    let mut va = VDSO_BASE;
-    while va < VDSO_BASE + VDSO_PAGES * 0x1000 {
-        // vDSO pages are mapped RWX: a self-relocating static glibc (static-pie)
-        // adjusts the vDSO's dynamic section (RW segment) at startup, and the
-        // RELRO/GNU_RELRO mprotect then makes it read-only.
-        if map_fresh_page(p, va, P_READ | P_WRITE | P_USER | P_EXEC).is_none() { return 0; }
-        va += 0x1000;
+    // vDSO pages are mapped RWX: a self-relocating static glibc (static-pie)
+    // adjusts the vDSO's dynamic section (RW segment) at startup, and the
+    // RELRO/GNU_RELRO mprotect then makes it read-only.
+    let mut slots = [0usize; VDSO_PAGES as usize];
+    let mut objs = [0u64; VDSO_PAGES as usize];
+    for i in 0..VDSO_PAGES as usize {
+        let (slot, objid) = match alloc_frame_zeroed() { Some(x) => x, None => return 0 };
+        slots[i] = slot; objs[i] = objid;
+    }
+    let rwx = P_READ | P_WRITE | P_USER | P_EXEC;
+    if e::vspace_map_range(p.vspace, &slots[..VDSO_PAGES as usize], VDSO_BASE, rwx) != VDSO_PAGES {
+        for i in 0..VDSO_PAGES as usize { let _ = e::vspace_map_rights(p.vspace, slots[i], VDSO_BASE + i as u64 * 0x1000, rwx); }
+    }
+    for i in 0..VDSO_PAGES as usize {
+        frame_ref_inc(objs[i]);
+        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: objs[i], cow: false });
     }
     let e_phoff = rd64(img, 32) as usize;
     let e_phent = rd16(img, 54) as usize;

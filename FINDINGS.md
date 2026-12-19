@@ -2312,3 +2312,15 @@ Results (KVM, smp1, 3 runs each, easyos+linuxserver):
 - dash 192/199/213 ms (native 38 ms) — was 233 ms, fork/exec cost down ~15%
 ktest x86_64 KVM 785/785 PASS (24 new vbatch_* checks); base-linux regress 7/7;
 servers base-linux regressions 7/7.
+
+## Round 16b: VDSO pages mapped with VSPACE_MAP_RANGE
+
+map_vdso now allocates all VDSO_PAGES frames and maps them into the new
+process with one VSPACE_MAP_RANGE call (per-page fallback if the batch is
+refused). Attempted exec-time VSpace swap (build the new image in a fresh
+VSpace, TCB_SET_SPACE, CAP_DELETE the old one) was reverted: after the switch
+the dynamic linker faulted at a low address, so exec still reuses the VSpace
+with batched unmaps. Remaining exec cost is the per-page ELF/stack faults.
+
+Results (easyos KVM, 3 runs): jq 55/56/57 ms, rg 23/20/20 ms, gzip 31/36/30 ms,
+dash 201/205/204 ms (all status=0).
