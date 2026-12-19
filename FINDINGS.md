@@ -2362,3 +2362,16 @@ Results (easyos KVM, 3 runs): jq 54/54/50 ms, rg 20/16/18 ms, gzip 40/29/29 ms,
 dash 188/188/188 ms (all status=0).
 ktest x86_64 KVM 797/797 PASS (12 new rrregs_* checks); base-linux regress 7/7;
 servers base-linux regressions 7/7.
+
+## Round 19: lazy Frame objid + O(1) fmap slot cache
+
+- Frame object ids are resolved lazily: a private page keeps objid 0 and never
+  pays a CAP_OBJID invoke (the server-side refcount is only needed when a page
+  is COW-shared by fork, where resolve_page_objid registers the parent ref and
+  the child adds its own). jq's ~5000 Frame allocations drop ~5000 CAP_OBJID
+  invokes.
+- fmap_va's slot->VA cache is a flat Vec indexed by slot (O(1) hit) instead of
+  a BTreeMap; the VA->owner map is consulted only on a miss.
+- jq profile: pop_alloc 23M -> 19M cycles (retype 9M of that).
+Results (easyos KVM, 3 runs): jq 54/49/61 (median ~54) / 48 in profile run,
+rg 17/19/20 ms, gzip 36/27/41 ms, dash 183/194/184 ms (all status=0).

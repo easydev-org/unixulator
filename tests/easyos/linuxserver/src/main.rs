@@ -148,8 +148,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
         for i in 0..VDSO_PAGES as usize { let _ = e::vspace_map_rights(p.vspace, slots[i], VDSO_BASE + i as u64 * 0x1000, rwx); }
     }
     for i in 0..VDSO_PAGES as usize {
-        frame_ref_inc(objs[i]);
-        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: objs[i], cow: false });
+        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false });
     }
     let e_phoff = rd64(img, 32) as usize;
     let e_phent = rd16(img, 54) as usize;
@@ -276,12 +275,13 @@ fn rd64(d: &[u8], o: usize) -> u64 {
 /// mapping with FRAME_UNMAP (clears the PTE and invlpg's the VA), then map
 /// again now that the stale TLB entry is gone. Keeping mappings cached avoids
 /// the two microkernel syscalls per guest-memory page access.
-static mut F_SLOT_VA: Option<BTreeMap<usize, usize>> = None;
-static mut F_VA_OWNER: Option<BTreeMap<usize, usize>> = None;
+static mut F_SLOT_VA: Option<Vec<usize>> = None;        // slot -> VA (0 = none), O(1) hit
+static mut F_VA_OWNER: Option<BTreeMap<usize, usize>> = None; // VA -> owner slot (miss path only)
+const F_SLOT_CAP: usize = 1 << 20; // 1M slots (a server maps at most ~64k Frames)
 
 fn fmap_init() {
     unsafe {
-        if F_SLOT_VA.is_none() { F_SLOT_VA = Some(BTreeMap::new()); }
+        if F_SLOT_VA.is_none() { F_SLOT_VA = Some(alloc::vec![0usize; F_SLOT_CAP]); }
         if F_VA_OWNER.is_none() { F_VA_OWNER = Some(BTreeMap::new()); }
     }
 }
@@ -289,9 +289,13 @@ fn fmap_init() {
 fn fmap_forget(slot: usize) {
     unsafe {
         if F_SLOT_VA.is_none() { fmap_init(); }
-        if let Some(va) = F_SLOT_VA.as_mut().unwrap().remove(&slot) {
-            if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
-                F_VA_OWNER.as_mut().unwrap().remove(&va);
+        if slot < F_SLOT_CAP {
+            let va = F_SLOT_VA.as_ref().unwrap()[slot];
+            if va != 0 {
+                F_SLOT_VA.as_mut().unwrap()[slot] = 0;
+                if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
+                    F_VA_OWNER.as_mut().unwrap().remove(&va);
+                }
             }
             // release the kernel's FRAME_MAP mapping reference
             let _ = e::unmap_frame(slot);
@@ -299,13 +303,13 @@ fn fmap_forget(slot: usize) {
     }
 }
 
+#[inline]
 fn fmap_va(slot: usize) -> Option<usize> {
     unsafe {
         if F_SLOT_VA.is_none() { fmap_init(); }
-        if let Some(&va) = F_SLOT_VA.as_ref().unwrap().get(&slot) {
-            if F_VA_OWNER.as_ref().unwrap().get(&va) == Some(&slot) {
-                return Some(va);
-            }
+        if slot < F_SLOT_CAP {
+            let cached = F_SLOT_VA.as_ref().unwrap()[slot];
+            if cached != 0 { return Some(cached); }
         }
         let mut va = e::map_frame(slot)?;
         if let Some(&old) = F_VA_OWNER.as_ref().unwrap().get(&va) {
@@ -313,12 +317,12 @@ fn fmap_va(slot: usize) -> Option<usize> {
                 // Drop the just-installed PTE and invalidate its TLB entry, then
                 // re-install now that no stale translation exists at this VA.
                 let _ = e::unmap_frame(slot);
-                F_SLOT_VA.as_mut().unwrap().remove(&old);
+                if old < F_SLOT_CAP { F_SLOT_VA.as_mut().unwrap()[old] = 0; }
                 F_VA_OWNER.as_mut().unwrap().remove(&va);
                 va = e::map_frame(slot)?;
             }
         }
-        F_SLOT_VA.as_mut().unwrap().insert(slot, va);
+        if slot < F_SLOT_CAP { F_SLOT_VA.as_mut().unwrap()[slot] = va; }
         F_VA_OWNER.as_mut().unwrap().insert(va, slot);
         Some(va)
     }
@@ -527,7 +531,30 @@ fn frame_refs() -> &'static mut BTreeMap<u64, u32> {
     unsafe { if FRAME_REFS.is_none() { FRAME_REFS = Some(BTreeMap::new()); } FRAME_REFS.as_mut().unwrap() }
 }
 fn frame_ref_inc(objid: u64) {
+    if objid == 0 { return; } // private page: no shared refcount
     *frame_refs().entry(objid).or_insert(0) += 1;
+}
+/// Resolve a Page's Frame object id lazily (0 = not resolved yet) and register
+/// this Proc's own mapping reference. Only pages that are actually shared
+/// (fork) need the server-side refcount, so a private page never pays a
+/// CAP_OBJID invoke.
+fn resolve_page_objid(pg: &mut Page) -> u64 {
+    if pg.objid == 0 {
+        if let Some(oid) = e::cap_objid(pg.slot) {
+            pg.objid = oid;
+            frame_ref_inc(oid);
+        }
+    }
+    pg.objid
+}
+/// Release one Proc's reference to `pg`; pool/destroy the Frame when it was the
+/// last reference. objid == 0 means a private (never shared) page.
+fn release_page(pg: &Page) {
+    if pg.objid == 0 { free_frame(pg.slot, 0); return; }
+    let rf = frame_refs();
+    let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
+    if last { rf.remove(&pg.objid); free_frame(pg.slot, pg.objid); }
+    else { *rf.get_mut(&pg.objid).unwrap() -= 1; }
 }
 /// Recycled Frame pool: OBJ_DESTROY still revokes caps across tasks and is too
 /// expensive per page on the munmap/exit path; reuse Frames (zeroed) instead.
@@ -666,13 +693,13 @@ fn alloc_frame_inner(need_zero: bool) -> Option<(usize, u64)> {
     // Pooled Frames are zeroed when returned by free_frame(); retyped Frames
     // are zeroed by the kernel (seL4 Untyped_Retype clearing). Neither needs a
     // server-side FRAME_MAP here.
-    if let Some((slot, objid, dirty)) = frame_pool().pop() {
+    if let Some((slot, _objid, dirty)) = frame_pool().pop() {
         if dirty && need_zero {
             if let Some(va) = fmap_va(slot) {
                 unsafe { core::ptr::write_bytes(va as *mut u8, 0, 4096); }
             }
         }
-        return Some((slot, objid));
+        return Some((slot, 0));
     }
     let mut first: Option<usize> = None;
     for _ in 0..4 {
@@ -716,13 +743,11 @@ fn alloc_frame_inner(need_zero: bool) -> Option<(usize, u64)> {
     }
     let f = first?;
     // Pool the remaining Frames of the batch (already zeroed by the kernel).
+    // Object ids stay unresolved (0) until a Frame is actually shared.
     for k in (1..FRAME_BATCH).rev() {
-        if let Some(oid) = e::cap_objid(f + k) {
-            frame_pool().push((f + k, oid, false));
-        }
+        frame_pool().push((f + k, 0, false));
     }
-    let objid = e::cap_objid(f)?;
-    Some((f, objid))
+    Some((f, 0))
 }
 /// Guest memory access. Materialises lazy VMA pages on demand so server-side
 /// writes (initial stack, stat results) land in real Frames.
@@ -803,7 +828,8 @@ fn map_frame_slot(p: &mut Proc, va: u64, rights: u8, slot: usize, objid: u64) ->
         free_frame(slot, objid);
         return None;
     }
-    frame_ref_inc(objid);
+    // objid stays 0 (unresolved) for a private page; resolve_page_objid is
+    // called lazily if the page is shared by fork.
     p.pages.insert(va & !0xfff, Page { slot, objid, cow: false });
     Some(slot)
 }
@@ -1177,14 +1203,7 @@ fn remove_page(p: &mut Proc, page: u64) {
     if let Some(pg) = p.pages.remove(&page) {
         let _ = e::vspace_unmap_va(p.vspace, page);
         // drop this Proc's reference; destroy the Frame at 0 refs
-        let rf = frame_refs();
-        let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
-        if last {
-            rf.remove(&pg.objid);
-            free_frame(pg.slot, pg.objid);
-        } else {
-            *rf.get_mut(&pg.objid).unwrap() -= 1;
-        }
+        release_page(&pg);
     }
 }
 
@@ -1236,10 +1255,7 @@ fn clear_proc_mem_opt(p: &mut Proc, skip_unmap: bool) {
                     run_start = page; run_len = 1;
                 }
             }
-            let rf = frame_refs();
-            let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
-            if last { rf.remove(&pg.objid); free_frame(pg.slot, pg.objid); }
-            else { *rf.get_mut(&pg.objid).unwrap() -= 1; }
+            release_page(&pg);
         }
     }
     flush(p, run_start, run_len);
@@ -2312,23 +2328,17 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     if let Some(pg) = p.pages.get(&page).copied() {
         if pg.cow && is_write {
             // COW break: copy the shared Frame into a fresh writable Frame.
-            let (nslot, nobjid) = match alloc_frame_zeroed() { Some(x) => x, None => return false };
+            let (nslot, _nobjid) = match alloc_frame_zeroed() { Some(x) => x, None => return false };
             let mut tmp = [0u8; 4096];
             frame_read(pg.slot, 0, &mut tmp);
             frame_write(nslot, 0, &tmp);
             let rights = vma.rights | P_WRITE;
             if !e::vspace_map_rights(p.vspace, nslot, page, rights) {
-                free_frame(nslot, nobjid); return false;
+                free_frame(nslot, 0); return false;
             }
-            frame_ref_inc(nobjid);
             // release this Proc's reference to the shared old Frame
-            {
-                let rf = frame_refs();
-                let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
-                if last { rf.remove(&pg.objid); free_frame(pg.slot, pg.objid); }
-                else { *rf.get_mut(&pg.objid).unwrap() -= 1; }
-            }
-            p.pages.insert(page, Page { slot: nslot, objid: nobjid, cow: false });
+            release_page(&pg);
+            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false });
             return true;
         }
         // Already mapped and writable (or a read fault): re-execute.
@@ -2435,8 +2445,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                     }
                 }
             }
-            frame_ref_inc(objs[k]);
-            p.pages.insert(va, Page { slot: slots[k], objid: objs[k], cow: false });
+            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false });
         }
         // Release any frames that failed to map (or were never mapped).
         for k in ok..n { free_frame(slots[k], objs[k]); }
@@ -2503,10 +2512,15 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         }
         for k in i..j {
             let (va, pg) = pages_sorted[k];
-            frame_ref_inc(pg.objid);
-            let need_protect = np0;
-            if let Some(p) = parent.pages.get_mut(&va) { p.cow = true; }
-            child.pages.insert(va, Page { slot: pg.slot, objid: pg.objid, cow: need_protect });
+            // Resolve the Frame object id (adds the parent's own mapping ref the
+            // first time the page is shared) and add the child's reference.
+            let oid = if let Some(p) = parent.pages.get_mut(&va) {
+                let o = resolve_page_objid(p);
+                p.cow = true;
+                o
+            } else { 0 };
+            frame_ref_inc(oid);
+            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0 });
         }
         if np0 {
             let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
