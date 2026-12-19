@@ -2154,3 +2154,39 @@ Results (KVM, smp 1, kernel `1f1a7b9`):
 | gzip `-c text > /dev/null` | 14 ms | 91–92 ms | 84 ms | ~6.0x |
 | dash 40x cat | 88 ms | 1395–1398 ms | 1366 ms | ~15.5x |
 | SQLite | 31 ms | 45–46 ms | 45–46 ms | ~1.45x |
+
+## Round 11: further profile — where jq's remaining ~170 ms goes
+
+Profile on kernel `1f1a7b9` (KVM, smp1, linuxserver f395cb6 + probe instrumentation):
+
+jq `length` big.json (954 KB, 171 ms vs native 26 ms), total server loop 433M cycles:
+- `wait` (resume_and_wait for 748 events): 302M cycles (~70%) — this is
+  **guest execution + trap round-trip**, not server work (measured by taking
+  rdtsc around resume_and_wait; each event takes 0.1–5M cycles, bimodal).
+- `fault` handling: 41.9M (229 faults, 5129 pages populated)
+- `populate_page`: 40.5M (alloc 24.2M, VSPACE_MAP 4.5M, copy ~12M)
+- syscalls: 519 calls = 14.7M cycles (28k/call? no: 14.7M/519 = 28k cycles — wait,
+  includes first-touch stack/reading pointer args via gread which populates pages)
+- `wait_notify` (idle): 1.2M
+- `destroy_proc_space`: now ~0 (skips unmap; OBJ_DESTROY VSpace 0.5M)
+
+`jq -n 1` (no input) = 78 ms easyos vs 2 ms native: 128 faults, 1781 pages
+populated, wait 140M / total 183M cycles; this is the **startup/dynamic-link
+cost floor** (ld.so + libc + libjq + libonig + libm + libgcc_s page faults).
+jq on a 101 KB file = 84 ms vs big.json 171 ms, so ~80 ms is startup and
+~90 ms is data processing (populate/scan of the JSON buffer).
+
+Other experiments this round:
+- `GLIBC_TUNABLES=-AVX2,-AVX` removal: neutral (171 vs 170 ms); kept original.
+- Eagerly populate every rootfs page on first fault: hangs (guest fault storm
+  because huge forward window overflowed frames / mapping loop issue) — reverted.
+- Server/guest affinity pinning on smp2: dash 1364 (smp1) vs 1371 (smp2) — no
+  gain (server and guest already run on separate host CPUs; kernel's AP
+  scheduling/PCID works).
+- Kernel #22 (TCB_SET_SPACE + OBJ_DESTROY old VSpace at exec) is still OPEN;
+  the exec path still reuses the VSpace with per-page unmaps, which shows up in
+  dash's exec cost (129M cycles for 41 execs ~ 3.1M/exec) — full VSpace swap
+  would cut exec significantly once #22 is safe.
+
+Final numbers (kernel `1f1a7b9`, smp1, KVM): jq 171 ms (6.6x), rg 88 ms (29x),
+gzip 85 ms (6.5x), dash 1344 ms (15.3x), SQLite 45 ms (1.45x), all status=0.
