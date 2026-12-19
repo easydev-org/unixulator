@@ -2250,3 +2250,23 @@ Results (KVM, smp1, 4-workload real bench):
   is not applied by the minimal VM init path; the workload itself completed).
 Compared with round 12 (easyos jq 170-176, rg 84-87, gzip 84-86, dash 1351-1366),
 rg improved ~6% and dash ~7%; jq/gzip are within noise.
+
+## Round 14: kernel user-#PF logging removed from the hot path
+
+Kernel `ee919f1`..HEAD: user-mode #PF and user exceptions no longer print a
+line to the COM1 serial console (the demand-paging / fault-endpoint delivery
+path is normal operation; only kernel-mode faults/exceptions log + halt).
+The serial line cost ~50 synchronous port writes per page fault.
+
+Results (KVM, smp1, 4-workload real bench):
+- easyos+linuxserver: jq 62 ms, rg 23 ms, gzip 33 ms, dash 224 ms (all status=0)
+- native: jq 28 ms, rg 4 ms, gzip 14 ms, dash 44 ms
+- base-linux+linuxserver: jq 366 ms, rg 182 ms, gzip 135 ms, dash 4037 ms
+- Linux VM: jq 28 ms, rg 2 ms, gzip 25 ms (status=0 after the cpio mtime fix)
+
+Ratios vs native: jq ~2.2x, rg ~5.8x, gzip ~2.4x, dash ~5.1x (was ~6x / ~20x /
+~6.5x / ~36x before this round).
+Remaining jq profile (cycles): total 148M — wait 55M (fault-endpoint trap
+round-trip + guest execution), fault handling 53M (populate_page 53M:
+alloc 41M incl. Frame retype + server-side zeroing, vmap 5M), syscall
+dispatch 16M, destroy 8M.
