@@ -1098,12 +1098,20 @@ fn remove_page(p: &mut Proc, page: u64) {
     }
 }
 
-/// Destroy every mapping of a Proc (used by exec/exit).
-fn clear_proc_mem(p: &mut Proc) {
+/// Destroy every mapping of a Proc (exec path: the VSpace is reused, so each
+/// old mapping must be unmapped before the new image is loaded).
+/// skip_unmap: proc exit destroys the whole VSpace right afterwards, and the
+/// kernel's OBJ_DESTROY(VSpace) tears down the page tables in one pass; per-page
+/// VSPACE_UNMAP there costs a synchronous TLB shootdown each (~105M cycles /
+/// 5862 unmaps on jq before this). Dropping the pages locally only releases
+/// this Proc's Frame references; Frames in the server's pool stay mapped in the
+/// server (kept valid by frame refs) and are reused as-is.
+fn clear_proc_mem(p: &mut Proc) { clear_proc_mem_opt(p, false); }
+fn clear_proc_mem_opt(p: &mut Proc, skip_unmap: bool) {
     let hbases: Vec<u64> = p.huge.keys().copied().collect();
     for hb in hbases {
         if let Some(hp) = p.huge.remove(&hb) {
-            let _ = e::vspace_unmap_va(p.vspace, hb);
+            if !skip_unmap { let _ = e::vspace_unmap_va(p.vspace, hb); }
             let rf = frame_refs();
             let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
             if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
@@ -1111,13 +1119,23 @@ fn clear_proc_mem(p: &mut Proc) {
         }
     }
     let pages: Vec<u64> = p.pages.keys().copied().collect();
-    for page in pages { remove_page(p, page); }
+    for page in pages {
+        let hb = page & !(0x20_0000u64 - 1);
+        if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
+        if let Some(pg) = p.pages.remove(&page) {
+            if !skip_unmap { let _ = e::vspace_unmap_va(p.vspace, page); }
+            let rf = frame_refs();
+            let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
+            if last { rf.remove(&pg.objid); free_frame(pg.slot, pg.objid); }
+            else { *rf.get_mut(&pg.objid).unwrap() -= 1; }
+        }
+    }
     p.vmas.clear();
 }
 
 /// Release a dead process's VSpace (page tables / mapping tables).
 fn destroy_proc_space(p: &mut Proc) {
-    clear_proc_mem(p);
+    clear_proc_mem_opt(p, true);
     if p.vspace != 0 {
         if let Some(objid) = e::cap_objid(p.vspace) { let _ = e::obj_destroy(objid); }
         p.vspace = 0;

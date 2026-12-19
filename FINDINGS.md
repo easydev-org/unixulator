@@ -2127,3 +2127,30 @@ Other experiments this round: shrinking the fault window (512/64 -> 16 pages)
 made jq slower (368 ms); enlarging (4096/256) was flat (210–214 ms) — kept at
 512/64. Kernel now also has batch VSPACE MAP_RANGE/UNMAP_RANGE (`b47811b`,
 issue #23) ready for a server-side batching pass.
+
+## Round 10: server exit path skips per-page VSPACE_UNMAP; huge-pages not available in seL4 ABI
+
+Direction from kernel side (issue #23 comment): batch VSPACE_MAP_RANGE / UNMAP_RANGE
+are retracted (not seL4 ABI; `c39bb1c`/`b47f99f` reverted). Kernel main is
+`1f1a7b9` (same mechanism as `5f1d792`, only reverts after it).
+
+Profile of jq on `1f1a7b9`: destroy_proc_space 105.9M cycles, of which per-page
+VSPACE_UNMAP 105.6M (`[DT clear=105654054 unmap=108863576 nunmap=5862]`) — because
+each unmap is a synchronous cross-core TLB shootdown (issue #23 design). Since
+the VSpace is destroyed immediately afterwards (OBJ_DESTROY(VSpace) frees all
+page tables in one kernel pass), server `destroy_proc_space` now uses
+`clear_proc_mem_opt(p, true)`: no per-page unmap, only drop Proc-local Frame
+refs (pooled frames stay mapped in the server). exec path keeps per-page unmap
+(VSpace reused). Frames still owned by the server pool remain live so
+`free_user_space()` keeps their mappings (the Frame object's page is not
+reclaimed by free_user_space due to is_live_object_frame).
+
+Results (KVM, smp 1, kernel `1f1a7b9`):
+
+| workload | native | easyos before (5f1d792) | easyos now | ratio |
+|---|---|---|---|---|
+| jq `length` | 27 ms | 208–216 ms | 158–173 ms | ~6.1x |
+| rg `-c NEEDLE` | 3 ms | 96–100 ms | 85 ms | ~28x |
+| gzip `-c text > /dev/null` | 14 ms | 91–92 ms | 84 ms | ~6.0x |
+| dash 40x cat | 88 ms | 1395–1398 ms | 1366 ms | ~15.5x |
+| SQLite | 31 ms | 45–46 ms | 45–46 ms | ~1.45x |
