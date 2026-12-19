@@ -2336,3 +2336,14 @@ refused; the faulting page is mandatory, the rest of the window is best-effort.
 jq profile (cycles): total 152M -> 132M, fault handling 55M -> 37M.
 Results (easyos KVM, 3 runs): jq 55/57/58 ms, rg 23/20/21 ms, gzip 31/34/34 ms,
 dash 195/198/201 ms (all status=0).
+
+## Round 17: kernel user-word copy probe per page + wait-table reap
+
+- kernel b47ca63: read_user_words/write_user_words probe the page tables once
+  per page (cached physical page base) instead of once per byte; the 22-word
+  TCB register read/write drops from 352 page-table walks to ~1 per page.
+- linuxserver: reap_waiters indexes exited children by (parent_pid, pid) once
+  and completes all matching waiters in a single sweep (O(procs^2) -> O(procs)).
+Results (easyos KVM, 3 runs): jq 52/49/52 ms, rg 17/16/17 ms, gzip 29/40/40 ms,
+dash 184/189/184 ms (all status=0).
+ktest x86_64 KVM 783-785/785 PASS.
