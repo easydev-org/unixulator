@@ -2101,3 +2101,29 @@ count/sum. KVM pod, smp 1:
 
 Real-workload regression on kernel 7f3ceeb (smp 1, KVM): jq 266 ms,
 rg 123 ms, gzip 99 ms, dash 40x cat 1403 ms, all status=0.
+
+## Round 9: kernel 5f1d792 (issue #25 O(1) object/cap free-slot hints) + jq profile
+
+Kernel `6a282be` (in `5f1d792`, issue #25): `OBJ_HINT` / `LIVE_OBJS` counter in
+`object.rs` and `CapTable.next_free` in `cap.rs` replace the per-create
+linear scans from slot 0 (O(N^2) with ~5000 live Frames). Profile on jq:
+`OBJ_CREATE(Frame)` 150.6M cycles / 5036 calls -> 20.7M cycles; fault handler
+181M -> 42M cycles; total jq server loop 625M -> 492M cycles.
+
+Real workloads (KVM pod, smp 1, kernel `5f1d792`):
+
+| workload | native | easyos (7f3ceeb) | easyos (5f1d792) | ratio vs native |
+|---|---|---|---|---|
+| jq `length` | 27 ms | 255–266 ms | 208–216 ms | ~7.8x |
+| rg `-c NEEDLE` | 3 ms | 115–123 ms | 96–100 ms | ~32x |
+| gzip `-c text > /dev/null` | 14 ms | 97–101 ms | 91–92 ms | ~6.5x |
+| dash 40x cat | 88 ms | 1368–1403 ms | 1395–1398 ms | ~15.9x |
+| SQLite | 31 ms | 45–46 ms | 45–46 ms | ~1.45x |
+
+(smp 2: jq 215 ms, rg 96 ms — unchanged; remaining jq cost is guest run/wait
+312M cycles + rootfs page copy ~30M + fault/mmap plumbing.)
+
+Other experiments this round: shrinking the fault window (512/64 -> 16 pages)
+made jq slower (368 ms); enlarging (4096/256) was flat (210–214 ms) — kept at
+512/64. Kernel now also has batch VSPACE MAP_RANGE/UNMAP_RANGE (`b47811b`,
+issue #23) ready for a server-side batching pass.
