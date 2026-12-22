@@ -31,7 +31,8 @@ and runs the guest through the same v2 mechanism emulation used by easyos.
 | `linker64 getprop ro.build.version.sdk` | PASS | synthetic property store: prints `35`; full `getprop` dump lists all build.prop entries |
 | `linker64 logcat -g` | PASS | synthetic `/dev/socket/{logd,logdr,logdw}`: ring buffer sizes |
 | `linker64 logcat -c` | PASS | logd control protocol "clear" -> success |
-| `linker64 servicemanager` | partial | links + runs; stops at `open("/dev/binder")` = ENOENT |
+| `linker64 servicemanager` | PASS (context manager) | opens `/dev/binder`, `BINDER_VERSION`=8, `SET_CONTEXT_MGR` accepted, `servicemanager.ready=true` written, enters binder looper |
+| `linker64 /system/bin/btest` (forks+execs servicemanager, `getService("manager")`) | PASS | `BC_TRANSACTION` → servicemanager → `BR_REPLY` with `Status::ok` and `BINDER_TYPE_HANDLE` handle=1 |
 | `linker64 app_process64 --zygote --start-system-server` | running | links and loads the full system library graph (347 files, ~52 MB rootfs); keeps making progress through constructor registration (`__cxa_atexit` → `mremap`/`mprotect`); base-linux traps cost ~0.3 ms/syscall so a full zygote start needs minutes and still lacks `/dev/binder` |
 
 ## What is synthesized
@@ -74,16 +75,54 @@ and runs the guest through the same v2 mechanism emulation used by easyos.
 | `vspace_map`/`vspace_unmap` linear-scanned 32k map entries → quadratic lib loading | free-list + scan hint; `MAX_VMAPS` raised to 64k |
 | object/frame/VMAP tables too small for Android | `MAX_OBJ` 8k→128k, backing frames 256 MiB→512 MiB |
 
+## Ring-3 services implemented (unixulator `andrulator`)
+
+### `/dev/binder` (`src/binder.rs`)
+* ioctls: `BINDER_VERSION` (8), `BINDER_SET_MAX_THREADS`,
+  `BINDER_SET_CONTEXT_MGR` / `_EXT`, `BINDER_WRITE_READ`, `BINDER_THREAD_EXIT`,
+  `BINDER_ENABLE_ONEWAY_SPAM_DETECTION`, freeze/extended-error stubs.
+* BC commands: `BC_TRANSACTION[_SG]`, `BC_REPLY[_SG]`, `BC_FREE_BUFFER`,
+  refcounts (`BC_INCREFS/ACQUIRE/RELEASE/DECREFS`), looper enter/exit,
+  death notifications.
+* BR returns: `BR_TRANSACTION`, `BR_REPLY`, `BR_TRANSACTION_COMPLETE`,
+  `BR_DEAD_REPLY`, `BR_FAILED_REPLY`, `BR_DEAD_BINDER`,
+  `BR_CLEAR_DEATH_NOTIFICATION_DONE`.
+* Per-proc handle/node tables, `flat_binder_object` translation
+  (binder↔handle, fd passing between procs), per-proc mmap transaction area
+  with alloc/free, blocking read parks via `pending_binder` (Reply cap) and is
+  woken when work is queued; a replay after parking skips the already-consumed
+  write side.
+* Context-manager node is handle 0; `servicemanager` registers and answers
+  `getService("manager")` with a handle.
+
+### `/dev/socket/property_service` + writable property store (`src/prop.rs`)
+* Bionic `__system_property_set()` v2 (`PROP_MSG_SETPROP2`) and v1
+  (`PROP_MSG_SETPROP`) protocols on the synthesised socket.
+* Updates the mmap'd `prop_area` binary in the VFS (hybrid trie/binary tree
+  write, value-length serial bump) and bumps `properties_serial`; already
+  materialised pages of those files are invalidated in every process so the
+  next read faults in the new value.
+
+### `/dev/kmsg` + `/dev/socket/kmsgd`
+* `KernelLogger` writes are echoed to the server console for bring-up.
+
+### `/sys/fs/selinux` (permissive synth)
+* `status` (mmapped one-page `selinux_status_page`), `enforce=0`, `policyvers`,
+  `mls`, `checkreqprot`, `deny_unknown`, `policy`, `class/<name>/{index,perms/*}`
+  with permission indices <= 32 (libselinux `MAXVECTORS`), and
+  `access` device returning an all-allowed `av_decision`.
+* `/proc/filesystems` lists selinuxfs and `/proc/mounts` mounts it at
+  `/sys/fs/selinux`; `/proc/self/attr/current` returns `u:object_r:init:s0`.
+
 ## Open gaps (next)
 
-1. **`/dev/binder`** (ring-3 binder driver in linuxserver): servicemanager,
-   zygote, system_server, SurfaceFlinger all need it. Implement as an in-server
-   endpoint/handle table + ioctl surface (BINDER_WRITE_READ,
-   BINDER_SET_CONTEXT_MGR, BINDER_VERSION, mmap of binder buffer area), backed by
-   mechanisms (shared memory + futex/eventfd), independent of base-linux/easyos.
-2. **`/dev/ashmem` + `memfd` semantics**: ART/SurfaceFlinger allocate shared
+1. **`/dev/ashmem` + `memfd` semantics**: ART/SurfaceFlinger allocate shared
    buffers via ashmem ioctls (`ASHMEM_SET_NAME/SIZE/PROT_MASK`) — map onto shm
    objects.
+2. **binder extras**: `BC_*` oneway spam/freeze notifications, `BR_INCREFS/`
+   `BR_ACQUIRE/BR_RELEASE/BR_DECREFS` node-ref protocol to owners (libbinder
+   tolerates their absence), flat `BINDER_TYPE_FDA`/`PTR` objects, large
+   transaction buffer sizes.
 3. **logd full protocol**: `logdr` currently returns EOF; a real reader/stream
    (or a small ring buffer) is only needed for `logcat` text output and logd
    client tests.
@@ -95,9 +134,9 @@ and runs the guest through the same v2 mechanism emulation used by easyos.
    minutes on base-linux and focus on correctness; easyos traps are cheaper.
 6. **`process_vm_readv`/`ptrace`-free unwind**: crash_dump64 not needed unless
    we want tombstone parity.
-7. **properties writability**: the generated property store is read-only;
-   `__system_property_set` in guest processes would need a writable overlay
-   (memfd-backed area) and a property service.
+7. **zygote + system_server bring-up**: with binder/property/SELinux in place,
+   next is running `app_process64 --zygote` (needs `/dev/ashmem` and a few
+   ART syscalls) and then `system_server`.
 
 ## easyos (QEMU/KVM) verification
 

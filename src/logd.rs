@@ -18,6 +18,7 @@
 const SYNTH_LOGD: u8 = 1;
 const SYNTH_LOGR: u8 = 2;
 const SYNTH_LOGDW: u8 = 3;
+const SYNTH_KMSGD: u8 = 4;
 
 fn logd_default_size(log_id: u32) -> u32 {
     match log_id {
@@ -66,6 +67,9 @@ pub fn logd_init() {
         (b"/dev/socket/logd".as_slice(), SYNTH_LOGD),
         (b"/dev/socket/logdr".as_slice(), SYNTH_LOGR),
         (b"/dev/socket/logdw".as_slice(), SYNTH_LOGDW),
+        (b"/dev/socket/kmsgd".as_slice(), SYNTH_KMSGD),
+        (b"/dev/socket/property_service".as_slice(), 5),
+        (b"/dev/socket/property_service_for_system".as_slice(), 5),
     ] {
         if unix_find_listener(path).is_some() { continue; }
         let sid = unix_new(0);

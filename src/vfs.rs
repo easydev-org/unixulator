@@ -685,7 +685,8 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let excl = flags & 0x80 != 0;
     let v = vfs();
     if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0"
-        || path == b"/dev/input/event0" || path == b"/dev/input/event1" {
+        || path == b"/dev/input/event0" || path == b"/dev/input/event1" || path == b"/dev/binder"
+        || path == b"/dev/kmsg" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
@@ -705,6 +706,10 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     if path.starts_with(b"/proc/") {
         // /proc/<x>/fd, /proc/<x>/task etc. are directories; files are synthesized.
         if let Some(i) = procfs_open(path) { return Ok(i); }
+        // attr/current and friends are read by libselinux through these paths.
+        if path.ends_with(b"/attr/current") || path.ends_with(b"/attr/exec") || path.ends_with(b"/attr/prev") {
+            return Ok(v.create_upper(path, KIND_FILE, b"u:object_r:init:s0\0".to_vec(), 0o100444));
+        }
         return Ok(v.create_upper(path, KIND_DIR, Vec::new(), 0o040555));
     }
     let follow = flags & 0x20000 == 0; // O_NOFOLLOW
@@ -777,7 +782,8 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     let is_pid = is_self || (who.iter().all(|c| c.is_ascii_digit()) && who.len() > 0);
     if !is_pid {
         return match rest {
-            b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
+            b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\nselinuxfs /sys/fs/selinux selinuxfs rw,relatime 0 0\n".to_vec()),
+            b"filesystems" => Some(b"nodev\tselinuxfs\nnodev\tproc\nnodev\tsysfs\nnodev\ttmpfs\n".to_vec()),
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
             b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
             b"version" => Some(b"Linux version 6.1.0 (easyos) #1 SMP\n".to_vec()),
@@ -788,6 +794,10 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     // are synthesized with the current values as a placeholder.
     let mut s: Vec<u8> = Vec::new();
     match tail {
+        b"attr/current" => Some(b"u:object_r:init:s0\0".to_vec()),
+        b"attr/exec" => Some(b"u:object_r:init:s0\0".to_vec()),
+        b"attr/fscreate" => Some(Vec::new()),
+        b"attr/prev" => Some(b"u:object_r:init:s0\0".to_vec()),
         b"status" => {
             s.extend_from_slice(b"Name:\t"); s.extend_from_slice(&argv0); s.push(b'\n');
             s.extend_from_slice(b"State:\tR (running)\nPid:\t"); num_bytes(pid, &mut s);
@@ -878,6 +888,60 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     for d in [b"/dev".as_slice(), b"/dev/input"] { mkdir(v, d); }
     mkfile(v, b"/dev/input/event0", b"");
     mkfile(v, b"/dev/input/event1", b"");
+    mkfile(v, b"/dev/binder", b"");
+    mkfile(v, b"/dev/kmsg", b"");
+    // kmsgd control node (liblog's KernelLogger writes here via a local socket).
+    mkdir(v, b"/dev/socket");
+    mkfile(v, b"/dev/socket/kmsgd", b"");
+    // Permissive SELinux fs: libselinux mmaps /sys/fs/selinux/status (one page
+    // of struct selinux_status_page) and reads /sys/fs/selinux/enforce.
+    for d in [b"/sys/fs".as_slice(), b"/sys/fs/selinux"] { mkdir(v, d); }
+    let mut st = alloc::vec![0u8; 4096];
+    // struct selinux_status_page { version, seqno, enforcing, policyload, deny_unknown }
+    st[0..4].copy_from_slice(&1u32.to_le_bytes());  // version
+    st[4..8].copy_from_slice(&0u32.to_le_bytes());  // seqno
+    st[8..12].copy_from_slice(&0u32.to_le_bytes()); // enforcing = permissive
+    st[12..16].copy_from_slice(&0u32.to_le_bytes());
+    st[16..20].copy_from_slice(&0u32.to_le_bytes());
+    mkfile(v, b"/sys/fs/selinux/status", &st);
+    mkfile(v, b"/sys/fs/selinux/enforce", b"0\n");
+    mkfile(v, b"/sys/fs/selinux/policyvers", b"33\n");
+    mkfile(v, b"/sys/fs/selinux/mls", b"1\n");
+    mkfile(v, b"/sys/fs/selinux/checkreqprot", b"0\n");
+    mkfile(v, b"/sys/fs/selinux/policy", b"");
+    mkfile(v, b"/sys/fs/selinux/deny_unknown", b"0\n");
+    mkdir(v, b"/sys/fs/selinux/class");
+    // class/<name>/index is probed by libselinux before writing the request
+    // to /sys/fs/selinux/access; any value works while permissive.
+    let mut class_no: u32 = 1;
+    for cls in [b"service_manager".as_slice(), b"hwservice_manager", b"process", b"fd",
+                b"file", b"dir", b"binder", b"property_service", b"appops", b"activity",
+                b"system_server", b"socket", b"unix_stream_socket", b"netlink_route_socket"] {
+        let mut cd = b"/sys/fs/selinux/class/".to_vec(); cd.extend_from_slice(cls);
+        mkdir(v, &cd);
+        let mut ip = cd.clone(); ip.extend_from_slice(b"/index");
+        let mut idx = Vec::new(); { let mut x = class_no; let mut b = [0u8; 12]; let mut n = 0usize; if x == 0 { b[0] = b'0'; n = 1; } while x > 0 { b[n] = b'0' + (x % 10) as u8; n += 1; x /= 10; } for i in (0..n).rev() { idx.push(b[i]); } }
+        idx.push(b'\n');
+        mkfile(v, &ip, &idx);
+        class_no += 1;
+        let mut pp = cd.clone(); pp.extend_from_slice(b"/perms");
+        mkdir(v, &pp);
+        let mut perm_no: u32 = 1;
+        // libselinux's discover_class rejects permission indices > MAXVECTORS
+        // (32 on 64-bit); keep the list within the first 30 entries.
+        for perm in [b"add".as_slice(), b"list", b"find", b"get", b"set", b"watch", b"read",
+                     b"write", b"open", b"ioctl", b"use", b"call", b"transfer", b"getattr",
+                     b"setattr", b"create", b"unlink", b"bind", b"connect", b"accept", b"sendto",
+                     b"recvfrom", b"enqueue", b"search", b"impersonate", b"receive", b"send",
+                     b"name_bind", b"entrypoint", b"execute"] {
+            let mut fp = pp.clone(); fp.push(b'/'); fp.extend_from_slice(perm);
+            let mut val = Vec::new(); { let mut x = perm_no; let mut b = [0u8; 12]; let mut n = 0usize; if x == 0 { b[0] = b'0'; n = 1; } while x > 0 { b[n] = b'0' + (x % 10) as u8; n += 1; x /= 10; } for i in (0..n).rev() { val.push(b[i]); } }
+            val.push(b'\n');
+            mkfile(v, &fp, &val);
+            perm_no += 1;
+        }
+    }
+    mkfile(v, b"/sys/fs/selinux/access", b"");
 }
 
 fn fs_is_dir(path: &[u8]) -> bool {

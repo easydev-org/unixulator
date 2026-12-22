@@ -488,6 +488,8 @@ fn frame_write(slot: usize, off: usize, data: &[u8]) {
 
 include!("vfs.rs");
 include!("logd.rs");
+include!("binder.rs");
+include!("prop.rs");
 
 // ---- Linux stat layout helper (x86_64) ----
 fn stat_mode(out: &mut [u8; 144], mode: u32, size: u64, ino: u64) {
@@ -620,6 +622,8 @@ struct Proc {
     pending_poll: Option<(u64, usize, i64, u64, usize)>,
     /// parked in nanosleep/clock_nanosleep: (deadline_ms, saved Reply cap)
     pending_sleep: Option<(u64, usize)>,
+    /// parked in a blocking binder ioctl(BINDER_WRITE_READ): (fd, req, arg, saved Reply cap)
+    pending_binder: Option<(i32, u64, u64, usize)>,
     /// blocked in futex(FUTEX_WAIT): (uaddr, expected, saved Reply cap)
     futex_wait: Option<(u64, u32, usize)>,
     /// saved user context while a signal handler runs: (rip, rsp, rflags, rdi..)
@@ -1853,8 +1857,12 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         if let Some(i) = idx {
             let mut av: Vec<Vec<u8>> = Vec::new();
             av.push(ipath.clone());
-            av.push(b"--library-path".to_vec());
-            av.push(b"/lib/x86_64-linux-gnu".to_vec());
+            let is_android_linker = ipath.rsplit(|&c| c == b'/').next()
+                .map(|b| b.starts_with(b"linker")).unwrap_or(false);
+            if !is_android_linker {
+                av.push(b"--library-path".to_vec());
+                av.push(b"/lib/x86_64-linux-gnu".to_vec());
+            }
             av.push(path.to_vec());
             let mut it = args.iter();
             let _ = it.next(); // skip argv[0]
@@ -1880,6 +1888,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None,
         pending_sleep: None,
+        pending_binder: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
         threads: Vec::new(), is_thread: false, group_id: 0,
@@ -2026,6 +2035,7 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
         } else if f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 {
             rev = fd_ready_extra(p, &f);
         } else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
+        else if f.is_dev == 15 { rev = binder_fd_ready(p); }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
         else { rev = EPOLLIN | EPOLLOUT; }
@@ -2191,6 +2201,10 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
     true
 }
 fn close_fd_entry(f: &Fd) {
+    if f.is_dev == 15 {
+        binder_close(f.file);
+        return;
+    }
     if f.is_dev == 14 {
         if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) {
             if sf.refs > 1 { sf.refs -= 1; }
@@ -2212,6 +2226,10 @@ fn close_fd_entry(f: &Fd) {
     }
 }
 fn inc_pipe_end(f: &Fd) {
+    if f.is_dev == 15 {
+        binder_add_ref(f.file);
+        return;
+    }
     if f.is_dev == 14 {
         if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) { sf.refs += 1; }
         return;
@@ -2259,6 +2277,14 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 17 { // /sys/fs/selinux/access: allow everything (permissive)
+            // libselinux sscanf()s 5-6 hex numbers: allowed decided auditallow
+            // auditdeny seqno [flags]. A query is only answered after a write.
+            if fdinfo.pos == 0 { return 0; }
+            let verdict = b"ffffffff ffffffff 0 0 1 0\n";
+            let n = core::cmp::min(len, verdict.len());
+            return gwrite(p, ptr, &verdict[..n]) as i64;
+        }
         if fdinfo.is_dev == 11 { // eventfd read: 8 bytes, consume (or decrement if semaphore)
             if fdinfo.file >= eventfds().len() { return -9; }
             let ef = match eventfds()[fdinfo.file].as_mut() { Some(e) => e, None => return -9 };
@@ -2337,7 +2363,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             };
             if !has_data {
                 if peer_closed || synth == SYNTH_LOGR { return 0; }
-                if synth == SYNTH_LOGD || synth == SYNTH_LOGDW { return 0; }
+                if synth == SYNTH_LOGD || synth == SYNTH_LOGDW || synth == SYNTH_KMSGD { return 0; }
                 if fdinfo.flags & 0x800 != 0 { return -11; }
                 return i64::MIN;
             }
@@ -2428,6 +2454,23 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return r;
         }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 { return -22; } // evdev is read-only here
+        if fdinfo.is_dev == 17 { // /sys/fs/selinux/access: permissive query
+            let n = core::cmp::min(len, 512);
+            let mut tmp = alloc::vec![0u8; n];
+            let got = gread(p, ptr, &mut tmp);
+            if got > 0 {
+                // remember the query in the proc's fd pos (unused otherwise)
+                if let Some(f) = p.fds.get_mut(&fd) { f.pos = 1; }
+            }
+            return got as i64;
+        }
+        if fdinfo.is_dev == 16 { // /dev/kmsg: echo kernel log lines to the server console
+            let n = core::cmp::min(len, 1024);
+            let mut tmp = alloc::vec![0u8; n];
+            let got = gread(p, ptr, &mut tmp);
+            if got > 0 { console(b"[kmsg] "); console(&tmp[..got]); }
+            return got as i64;
+        }
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
         if fdinfo.is_dev == 11 { // eventfd write: add the 8-byte value
             if len < 8 || fdinfo.file >= eventfds().len() { return -22; }
@@ -2476,8 +2519,20 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
                     let req = &tmp[..got];
                     let reply = logd_control_reply(req);
                     if let Some(Some(u)) = us.get_mut(sid) { u.rx.clear(); u.rx.extend_from_slice(&reply); }
+                } else if synth == SYNTH_LOGDW {
+                    // Echo log entries to the server console so guest LOG(INFO)
+                    // messages are visible during bring-up.
+                } else if synth == SYNTH_KMSGD {
+                    // liblog writes kernel log entries to /dev/socket/kmsgd as a
+                    // uint32 length followed by the bytes.
+                    let n = if got >= 4 {
+                        let l = u32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]) as usize;
+                        core::cmp::min(l, got - 4)
+                    } else { got };
+                    let off = if got >= 4 { 4 } else { 0 };
+                    console(b"[kmsg] "); console(&tmp[off..off + n]); console(b"\n");
                 } else {
-                    // logdr / logdw: accept and discard.
+                    // logdr: accept and discard.
                 }
                 return got as i64;
             }
@@ -2579,6 +2634,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
                     let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else { 0 };
+                    let mut binder_id = usize::MAX;
+                    if path == b"/sys/fs/selinux/access" { is_dev = 17; }
+                    if path == b"/dev/kmsg" { is_dev = 16; }
+                    if path == b"/dev/binder" {
+                        let tgid = if p.is_thread { p.group_id } else { p.pid };
+                        binder_id = binder_open(tgid);
+                        is_dev = 15;
+                    }
                     let mut shm_id = 0usize;
                     if path.starts_with(b"/dev/shm/") {
                         let rp = norm_path(b"/", &path);
@@ -2597,7 +2660,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // allocate lowest free fd >= 3
                     let mut fd = 3i32;
                     while p.fds.contains_key(&fd) { fd += 1; }
-                    let file_field = if is_dev == 14 { shm_id } else { file };
+                    let file_field = if is_dev == 14 { shm_id } else if is_dev == 15 { binder_id } else { file };
                     p.fds.insert(fd, Fd { file: file_field, pos: 0, is_dir, is_dev, flags: (flags as u32) & 0x80800 });
                     ret = fd as i64;
                 }
@@ -2834,7 +2897,20 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if prot & 2 != 0 { rights |= P_WRITE; }
             if prot & 4 != 0 { rights |= P_EXEC; }
             let fb_fd = !anon && p.fds.get(&fd).map(|f| f.is_dev == 6).unwrap_or(false);
+            let binder_fd = if anon { None } else { p.fds.get(&fd).filter(|f| f.is_dev == 15).map(|f| f.file) };
             let shm_id = if anon { None } else { p.fds.get(&fd).filter(|f| f.is_dev == 14).map(|f| f.file) };
+            if let Some(bid) = binder_fd {
+                // /dev/binder: one mmap per binder proc, registered in BProc.
+                let len = (len as usize).max(4096);
+                if let Some(bp) = bprocs().get_mut(&bid) {
+                    bp.mmap_base = base;
+                    bp.mmap_size = len as u64;
+                    bp.next_off = 0;
+                }
+                push_vma(p, Vma { start: base, end: base + len as u64, rights, backing: Backing::Anon });
+                ret = base as i64;
+                return Some(ret);
+            }
             if let Some(id) = shm_id {
                 // Shared memory object (memfd / /dev/shm): map the object's own
                 // Frames so writes are visible to every process mapping it.
@@ -3010,6 +3086,24 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 push_vma(p, Vma { start: from, end: to, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon });
                 p.brk_cur = nva; ret = nva as i64;
             }
+        }
+        137 => { // statfs(path, buf)
+            let raw = gread_cstr(p, a[0], 256);
+            let path = match resolve_at(p, 0xffff_ffffi64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            if fs_stat(&path, &mut [0u8; 144]).is_err() { ret = -2; return Some(ret); }
+            let mut st = [0u8; 120];
+            let magic: u64 = if path == b"/sys/fs/selinux" { 0xf97cff8c } else { 0x01021994 };
+            st[0..8].copy_from_slice(&magic.to_le_bytes());
+            st[8..16].copy_from_slice(&4096u64.to_le_bytes());
+            st[16..24].copy_from_slice(&262144u64.to_le_bytes());
+            st[24..32].copy_from_slice(&131072u64.to_le_bytes());
+            st[32..40].copy_from_slice(&131072u64.to_le_bytes());
+            st[40..48].copy_from_slice(&65536u64.to_le_bytes());
+            st[48..56].copy_from_slice(&32768u64.to_le_bytes());
+            st[64..72].copy_from_slice(&255u64.to_le_bytes());
+            st[72..80].copy_from_slice(&4096u64.to_le_bytes());
+            gwrite(p, a[1], &st);
+            ret = 0;
         }
         21 | 269 | 439 => { // access / faccessat / faccessat2
             let (dirfd, ptr) = if nr == 21 { (0xffff_ffffi64, a[0]) } else { (a[0] as i32 as i64, a[1]) };
@@ -3612,7 +3706,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
             let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
             let dev_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev).unwrap_or(0);
-            if dev_fd == 9 || dev_fd == 10 {
+            if dev_fd == 15 {
+                let bid = p.fds.get(&(a[0] as i32)).map(|f| f.file).unwrap_or(0);
+                ret = binder_ioctl_one(p, bid, req, a[2]);
+            } else if dev_fd == 9 || dev_fd == 10 {
                 ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
             } else if is_fb_fd {
                 match req {
@@ -4174,7 +4271,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let nonblock = ty & 0x800 != 0;
                 let cloexec = ty & 0x80000 != 0;
                 let base_ty = ty & 0xf;
-                if base_ty != 1 && base_ty != 5 { ret = -94; } // SOCK_STREAM / SOCK_SEQPACKET only
+                if base_ty != 1 && base_ty != 2 && base_ty != 5 { ret = -94; } // STREAM / DGRAM / SEQPACKET
                 else {
                     let sid = unix_new(0);
                     let fd = add_sock_fd(p, sid, (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }));
@@ -4621,8 +4718,15 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
         if let Some(i) = idx {
             let mut av: Vec<Vec<u8>> = Vec::new();
             av.push(ipath.clone());
-            av.push(b"--library-path".to_vec());
-            av.push(b"/lib/x86_64-linux-gnu".to_vec());
+            // Android's linker64 takes the program directly (no --library-path;
+            // it reads ld.config.txt namespaces) and is normally invoked by the
+            // kernel through PT_INTERP with argv[0] still naming the program.
+            let is_android_linker = ipath.rsplit(|&c| c == b'/').next()
+                .map(|b| b.starts_with(b"linker")).unwrap_or(false);
+            if !is_android_linker {
+                av.push(b"--library-path".to_vec());
+                av.push(b"/lib/x86_64-linux-gnu".to_vec());
+            }
             av.push(path.to_vec());
             for a in args.iter().skip(1) { av.push(a.clone()); }
             args = av;
@@ -4878,7 +4982,7 @@ fn main() -> ! {
             // If a task is parked in epoll_wait, poll (so timer deadlines and
             // fd readiness are re-checked) instead of blocking forever.
             let has_epoll = procs.iter().any(|p| !p.exited && (
-                p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() ||
+                p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() || p.pending_binder.is_some() ||
                 p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
             ));
             if has_epoll {
@@ -5289,6 +5393,97 @@ fn main() -> ! {
                 continue;
             }
         }
+        // Property service writes (libc __system_property_set): need `procs`
+        // for page invalidation, so handle in the outer loop.
+        if nr == 1 || nr == 20 {
+            let bfd = a[0] as i32;
+            let is_prop = procs[pi].fds.get(&bfd).map(|f| f.is_dev == 7 && unix_socks().get(f.file).and_then(|x| x.as_ref()).map(|u| u.synth == SYNTH_PROPD).unwrap_or(false)).unwrap_or(false);
+            if is_prop {
+                // Gather bytes: write(ptr,len) or writev(iov,cnt) flattened.
+                let mut tmp: Vec<u8> = Vec::new();
+                if nr == 1 {
+                    let n = core::cmp::min(a[2] as usize, 4096);
+                    tmp.resize(n, 0);
+                    let got = gread(&mut procs[pi], a[1], &mut tmp);
+                    tmp.truncate(got);
+                } else {
+                    let iov = a[1]; let cnt = (a[2] as usize).min(64);
+                    for i in 0..cnt {
+                        let mut b = [0u8; 16];
+                        if gread(&mut procs[pi], iov + (i * 16) as u64, &mut b) < 16 { break; }
+                        let base = rd64(&b, 0); let len = rd64(&b, 8) as usize;
+                        if len == 0 { continue; }
+                        let take = core::cmp::min(len, 4096usize.saturating_sub(tmp.len()));
+                        if take == 0 { break; }
+                        let mut part = alloc::vec![0u8; take];
+                        let got = gread(&mut procs[pi], base, &mut part);
+                        tmp.extend_from_slice(&part[..got]);
+                        if got < take { break; }
+                    }
+                }
+                let got = tmp.len();
+                let sid = procs[pi].fds.get(&bfd).map(|f| f.file).unwrap_or(0);
+                let cmd = if got >= 4 { u32::from_le_bytes([tmp[0], tmp[1], tmp[2], tmp[3]]) } else { 0 };
+                let mut reply: Option<i32> = None;
+                if cmd == PROP_MSG_SETPROP2 && got >= 8 {
+                    let kl = u32::from_le_bytes([tmp[4], tmp[5], tmp[6], tmp[7]]) as usize;
+                    if 8 + kl + 4 <= got {
+                        let key = tmp[8..8 + kl].to_vec();
+                        let vl = u32::from_le_bytes([tmp[8+kl], tmp[9+kl], tmp[10+kl], tmp[11+kl]]) as usize;
+                        let vstart = 12 + kl;
+                        if vstart + vl <= got {
+                            let val = tmp[vstart..vstart + vl].to_vec();
+                            let r = prop_service_set(&mut procs, &key, &val);
+                            reply = Some(r);
+                        }
+                    }
+                } else if cmd == PROP_MSG_SETPROP && got >= 4 + 32 + 92 {
+                    let key = &tmp[4..4 + 32];
+                    let klen = key.iter().position(|&c| c == 0).unwrap_or(32);
+                    let keyv = key[..klen].to_vec();
+                    let val = &tmp[4 + 32..4 + 32 + 92];
+                    let vlen = val.iter().position(|&c| c == 0).unwrap_or(92);
+                    let valv = val[..vlen].to_vec();
+                    let r = prop_service_set(&mut procs, &keyv, &valv);
+                }
+                if let Some(r) = reply {
+                    let rb = r.to_le_bytes();
+                    if let Some(Some(u)) = unix_socks().get_mut(sid) { u.rx.clear(); u.rx.extend_from_slice(&rb); }
+                }
+                wregs[R_RAX] = got as u64;
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
+                continue;
+            }
+        }
+        // Binder ioctl(BINDER_WRITE_READ): handled here because blocking reads
+        // park the task until work arrives, and because transactions need to
+        // access other processes' memory.
+        if nr == 16 {
+            let bfd = a[0] as i32;
+            if procs[pi].fds.get(&bfd).map(|f| f.is_dev == 15).unwrap_or(false) && a[1] == BINDER_WRITE_READ {
+                let bid = procs[pi].fds.get(&bfd).map(|f| f.file).unwrap_or(0);
+                let r = binder_write_read(&mut procs, pi, bid, a[2]);
+                if r == i64::MIN {
+                    match e::save_caller() {
+                        Some(rc) => {
+                            procs[pi].pending_binder = Some((bfd, a[1], a[2], rc));
+                            continue;
+                        }
+                        None => {
+                            wregs[R_RAX] = (-11i64) as u64;
+                            tf_store(&procs[pi], &wregs);
+                            let _ = e::reply(0);
+                            continue;
+                        }
+                    }
+                }
+                wregs[R_RAX] = r as u64;
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
+                continue;
+            }
+        }
         let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
         // Deliver a pending signal: if a handler is installed, push the return
         // state (rip/rsp) on the guest stack and jump to the handler. The
@@ -5418,6 +5613,7 @@ fn main() -> ! {
         }
         let _ = wake_epoll_waiters(&mut procs);
         let _ = wake_sleepers(&mut procs);
+        let _ = wake_binder_waiters(&mut procs);
         // One syscall: write the edited register context into the TCB, reply to
         // the guest, and block for the next fault-endpoint message (L4
         // reply_and_wait + seL4 ReplyRecv).
@@ -5541,7 +5737,7 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
 /// blocking reply_recv_regs (which would never observe timer deadlines).
 fn has_parked(procs: &[Proc]) -> bool {
     procs.iter().any(|p| !p.exited && (
-        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() ||
+        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() || p.pending_binder.is_some() ||
         p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev >= 9 && f.is_dev <= 13).unwrap_or(false)).unwrap_or(false)
     ))
 }
@@ -5934,6 +6130,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None,
         pending_sleep: None,
+        pending_binder: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: true, group_id: if parent.is_thread { parent.group_id } else { parent.pid },
@@ -5964,6 +6161,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         pending_epoll: None,
         pending_poll: None,
         pending_sleep: None,
+        pending_binder: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: false, group_id: 0,

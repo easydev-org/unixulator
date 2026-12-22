@@ -88,11 +88,31 @@ for f in sorted(seen):
         # Preserve the path under /system/system/... as /system/bin/<name>.
         shutil.copy2(f, os.path.join(out, "system/bin", name))
 
+# SELinux contexts read by libselinux at runtime (service_manager etc.).
+_etc_selinux = os.path.join(sysdir, "etc", "selinux")
+if os.path.isdir(_etc_selinux):
+    dst_selinux = os.path.join(out, "system", "etc", "selinux")
+    os.makedirs(dst_selinux, exist_ok=True)
+    for n in os.listdir(_etc_selinux):
+        if n.endswith("_contexts") or n in ("plat_seapp_contexts", "plat_property_contexts",
+                                            "plat_sepolicy.cil", "plat_sepolicy_and_mapping.sha256",
+                                            "plat_mac_permissions.xml", "plat_pub_versioned.cil"):
+            src = os.path.join(_etc_selinux, n)
+            if os.path.isfile(src) and not os.path.islink(src):
+                shutil.copy2(src, os.path.join(dst_selinux, n))
+                print("android_rootfs: selinux context file", n)
+
 # Android property store + linker namespace config.
 import subprocess as _sp
 _props_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android_props.py")
 if os.path.exists(_props_script):
     _sp.run([sys.executable, _props_script, out, android], check=False)
+
+# Android 15 binaries use /system/bin/bootstrap/linker64 as PT_INTERP.
+_boot = os.path.join(sysdir, "bin", "bootstrap", "linker64")
+if os.path.exists(_boot):
+    os.makedirs(os.path.join(out, "system", "bin", "bootstrap"), exist_ok=True)
+    shutil.copy2(_boot, os.path.join(out, "system", "bin", "bootstrap", "linker64"))
 
 cmd = os.environ.get("CUBE_CMD")
 if cmd is not None:
