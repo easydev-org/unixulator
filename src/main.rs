@@ -392,6 +392,22 @@ fn vdso_image() -> &'static [u8] {
 
 /// Map the read-only identity page at EASYINFO_VA and fill it. Returns true on
 /// success (base-linux returns false: its guest monitor uses its own info page).
+/// Refresh the credentials fields of the EASYINFO fast-path page (fastlib
+/// answers getuid/geteuid/... from it, so setuid must update it).
+fn info_page_update_creds(p: &mut Proc) {
+    #[cfg(target_os = "linux")]
+    { let _ = p; return; }
+    #[allow(unreachable_code)]
+    {
+        let mut b = [0u8; 32];
+        b[0..8].copy_from_slice(&(p.uid as u64).to_le_bytes());
+        b[8..16].copy_from_slice(&(p.gid as u64).to_le_bytes());
+        b[16..24].copy_from_slice(&(p.euid as u64).to_le_bytes());
+        b[24..32].copy_from_slice(&(p.egid as u64).to_le_bytes());
+        gwrite(p, EASYINFO_VA + 3 * 8, &b);
+    }
+}
+
 fn map_info_page(p: &mut Proc) -> bool {
     #[cfg(target_os = "linux")]
     { let _ = p; return false; }
@@ -582,6 +598,9 @@ struct Proc {
     /// Diagnostics: first time this task executed a syscall (mono_ms, 0=never).
     first_sys_ms: u64,
     last_sys_ms: u64,
+    /// POSIX credentials (default root=0). setuid/setgid/setresuid track them so
+    /// privilege-dropping programs (Wayfire refuses to run as root) work.
+    uid: u32, euid: u32, gid: u32, egid: u32,
 }
 
 impl Proc {
@@ -1134,6 +1153,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
         threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
+        uid: 0, euid: 0, gid: 0, egid: 0,
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
@@ -2402,11 +2422,62 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else { ret = -9; }
         }
         39 => { ret = if p.is_thread { p.group_id as i64 } else { p.pid as i64 }; } // getpid (tgid for threads)
-        102 => { ret = 0; } // getuid
-        104 => { ret = 0; } // getgid
-        107 => { ret = 0; } // geteuid
-        108 => { ret = 0; } // getegid
-        105 | 106 | 116 | 117 => { ret = 0; } // setuid/setgid/setgroups/getgroups
+        102 => { ret = p.uid as i64; } // getuid
+        104 => { ret = p.gid as i64; } // getgid
+        107 => { ret = p.euid as i64; } // geteuid
+        108 => { ret = p.egid as i64; } // getegid
+        105 => { // setuid(u): root may set any; unprivileged only own uid/euid
+            let u = a[0] as u32;
+            if p.euid == 0 || u == p.uid || u == p.euid { p.uid = u; p.euid = u; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        106 => { // setgid(g)
+            let g = a[0] as u32;
+            if p.euid == 0 || g == p.gid || g == p.egid { p.gid = g; p.egid = g; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        113 => { // setreuid(r, e)
+            let r = a[0] as u32; let e = a[1] as u32;
+            let nr = if r == u32::MAX { p.uid } else { r };
+            let ne = if e == u32::MAX { p.euid } else { e };
+            if p.euid == 0 || (nr == p.uid || nr == p.euid) && (ne == p.uid || ne == p.euid) { p.uid = nr; p.euid = ne; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        114 => { // setregid(r, e)
+            let r = a[0] as u32; let e = a[1] as u32;
+            let nr = if r == u32::MAX { p.gid } else { r };
+            let ne = if e == u32::MAX { p.egid } else { e };
+            if p.euid == 0 || (nr == p.gid || nr == p.egid) && (ne == p.gid || ne == p.egid) { p.gid = nr; p.egid = ne; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        115 => { ret = 0; } // getgroups
+        116 => { ret = 0; } // setgroups
+        117 => { // setresuid(r, e, s)
+            let r = a[0] as u32; let e = a[1] as u32; let sv = a[2] as u32;
+            let nr = if r == u32::MAX { p.uid } else { r };
+            let ne = if e == u32::MAX { p.euid } else { e };
+            let ns = if sv == u32::MAX { p.euid } else { sv };
+            if p.euid == 0 || (nr == p.uid || nr == p.euid) && (ne == p.uid || ne == p.euid) && (ns == p.uid || ns == p.euid) {
+                p.uid = nr; p.euid = ne; info_page_update_creds(p); ret = 0;
+            } else { ret = -1; }
+        }
+        118 => { // getresuid(ruid, euid, suid)
+            if a[0] != 0 { gwrite(p, a[0], &p.uid.to_le_bytes()); }
+            if a[1] != 0 { gwrite(p, a[1], &p.euid.to_le_bytes()); }
+            if a[2] != 0 { gwrite(p, a[2], &p.euid.to_le_bytes()); }
+            ret = 0;
+        }
+        119 => { // setresgid(r, e, s)
+            let r = a[0] as u32; let e = a[1] as u32; let sv = a[2] as u32;
+            let nr = if r == u32::MAX { p.gid } else { r };
+            let ne = if e == u32::MAX { p.egid } else { e };
+            let ns = if sv == u32::MAX { p.egid } else { sv };
+            if p.euid == 0 || (nr == p.gid || nr == p.egid) && (ne == p.gid || ne == p.egid) && (ns == p.gid || ns == p.egid) {
+                p.gid = nr; p.egid = ne; info_page_update_creds(p); ret = 0;
+            } else { ret = -1; }
+        }
+        120 => { // getresgid
+            if a[0] != 0 { gwrite(p, a[0], &p.gid.to_le_bytes()); }
+            if a[1] != 0 { gwrite(p, a[1], &p.egid.to_le_bytes()); }
+            if a[2] != 0 { gwrite(p, a[2], &p.egid.to_le_bytes()); }
+            ret = 0;
+        }
         110 => { ret = p.parent_pid as i64; } // getppid
         186 => { ret = p.pid as i64; } // gettid (consistent with clone's return / clear_child_tid)
         218 => { p.clear_child_tid = a[0]; ret = p.pid as i64; } // set_tid_address
@@ -2980,11 +3051,62 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else { ret = -9; }
         }
         39 => { ret = if p.is_thread { p.group_id as i64 } else { p.pid as i64 }; } // getpid (tgid for threads)
-        102 => { ret = 0; } // getuid
-        104 => { ret = 0; } // getgid
-        107 => { ret = 0; } // geteuid
-        108 => { ret = 0; } // getegid
-        105 | 106 | 116 | 117 => { ret = 0; } // setuid/setgid/setgroups/getgroups
+        102 => { ret = p.uid as i64; } // getuid
+        104 => { ret = p.gid as i64; } // getgid
+        107 => { ret = p.euid as i64; } // geteuid
+        108 => { ret = p.egid as i64; } // getegid
+        105 => { // setuid(u): root may set any; unprivileged only own uid/euid
+            let u = a[0] as u32;
+            if p.euid == 0 || u == p.uid || u == p.euid { p.uid = u; p.euid = u; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        106 => { // setgid(g)
+            let g = a[0] as u32;
+            if p.euid == 0 || g == p.gid || g == p.egid { p.gid = g; p.egid = g; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        113 => { // setreuid(r, e)
+            let r = a[0] as u32; let e = a[1] as u32;
+            let nr = if r == u32::MAX { p.uid } else { r };
+            let ne = if e == u32::MAX { p.euid } else { e };
+            if p.euid == 0 || (nr == p.uid || nr == p.euid) && (ne == p.uid || ne == p.euid) { p.uid = nr; p.euid = ne; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        114 => { // setregid(r, e)
+            let r = a[0] as u32; let e = a[1] as u32;
+            let nr = if r == u32::MAX { p.gid } else { r };
+            let ne = if e == u32::MAX { p.egid } else { e };
+            if p.euid == 0 || (nr == p.gid || nr == p.egid) && (ne == p.gid || ne == p.egid) { p.gid = nr; p.egid = ne; info_page_update_creds(p); ret = 0; } else { ret = -1; }
+        }
+        115 => { ret = 0; } // getgroups
+        116 => { ret = 0; } // setgroups
+        117 => { // setresuid(r, e, s)
+            let r = a[0] as u32; let e = a[1] as u32; let sv = a[2] as u32;
+            let nr = if r == u32::MAX { p.uid } else { r };
+            let ne = if e == u32::MAX { p.euid } else { e };
+            let ns = if sv == u32::MAX { p.euid } else { sv };
+            if p.euid == 0 || (nr == p.uid || nr == p.euid) && (ne == p.uid || ne == p.euid) && (ns == p.uid || ns == p.euid) {
+                p.uid = nr; p.euid = ne; info_page_update_creds(p); ret = 0;
+            } else { ret = -1; }
+        }
+        118 => { // getresuid(ruid, euid, suid)
+            if a[0] != 0 { gwrite(p, a[0], &p.uid.to_le_bytes()); }
+            if a[1] != 0 { gwrite(p, a[1], &p.euid.to_le_bytes()); }
+            if a[2] != 0 { gwrite(p, a[2], &p.euid.to_le_bytes()); }
+            ret = 0;
+        }
+        119 => { // setresgid(r, e, s)
+            let r = a[0] as u32; let e = a[1] as u32; let sv = a[2] as u32;
+            let nr = if r == u32::MAX { p.gid } else { r };
+            let ne = if e == u32::MAX { p.egid } else { e };
+            let ns = if sv == u32::MAX { p.egid } else { sv };
+            if p.euid == 0 || (nr == p.gid || nr == p.egid) && (ne == p.gid || ne == p.egid) && (ns == p.gid || ns == p.egid) {
+                p.gid = nr; p.egid = ne; info_page_update_creds(p); ret = 0;
+            } else { ret = -1; }
+        }
+        120 => { // getresgid
+            if a[0] != 0 { gwrite(p, a[0], &p.gid.to_le_bytes()); }
+            if a[1] != 0 { gwrite(p, a[1], &p.egid.to_le_bytes()); }
+            if a[2] != 0 { gwrite(p, a[2], &p.egid.to_le_bytes()); }
+            ret = 0;
+        }
         110 => { ret = p.parent_pid as i64; } // getppid
         186 => { ret = p.pid as i64; } // gettid (consistent with clone's return / clear_child_tid)
         218 => { p.clear_child_tid = a[0]; ret = p.pid as i64; } // set_tid_address
@@ -5494,6 +5616,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: true, group_id: if parent.is_thread { parent.group_id } else { parent.pid },
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
+        uid: 0, euid: 0, gid: 0, egid: 0,
     };
     // Threads share the leader's fd table (CLONE_FILES): no refcount change.
     // Wire the thread's TCB exactly like a process task: fault endpoint,
@@ -5524,6 +5647,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
+        uid: 0, euid: 0, gid: 0, egid: 0,
     };
     for f in child.fds.values() { inc_pipe_end(f); }
     // COW fork: share the parent's materialised Frames read-only with the child.
