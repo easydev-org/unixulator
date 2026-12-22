@@ -3199,6 +3199,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     b[28..32].copy_from_slice(&mode.to_le_bytes());
                     b[32..40].copy_from_slice(&ino.to_le_bytes());
                     b[40..48].copy_from_slice(&sz.to_le_bytes());
+                    // statx timestamps: stx_atime@64, stx_btime@80, stx_ctime@96,
+                    // stx_mtime@112 (struct statx_timestamp = s64 sec, u32 nsec, s32 pad).
+                    let mt = u64::from_le_bytes([st[88],st[89],st[90],st[91],st[92],st[93],st[94],st[95]]);
+                    let at = u64::from_le_bytes([st[72],st[73],st[74],st[75],st[76],st[77],st[78],st[79]]);
+                    let ct = u64::from_le_bytes([st[104],st[105],st[106],st[107],st[108],st[109],st[110],st[111]]);
+                    b[64..72].copy_from_slice(&at.to_le_bytes());
+                    b[96..104].copy_from_slice(&ct.to_le_bytes());
+                    b[112..120].copy_from_slice(&mt.to_le_bytes());
                     gwrite(p, a[4], &b);
                     ret = 0;
                 }
