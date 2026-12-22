@@ -60,7 +60,7 @@ RC=$?
 set -e
 tr -d '\000' < "$OUT/run.log" | tail -30
 echo "launch rc=$RC"
-if tr -d '\000' < "$OUT/run.log" | grep -q "ANDROID_LINKER_OK"; then
+if tr -d '\000' < "$OUT/run.log" | grep -q "${EXPECT:-ANDROID_LINKER_OK}"; then
   echo "ANDROID_LINUX_PASS"
 else
   echo "ANDROID_LINUX_FAIL"; exit 1

@@ -88,6 +88,12 @@ for f in sorted(seen):
         # Preserve the path under /system/system/... as /system/bin/<name>.
         shutil.copy2(f, os.path.join(out, "system/bin", name))
 
+# Android property store + linker namespace config.
+import subprocess as _sp
+_props_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android_props.py")
+if os.path.exists(_props_script):
+    _sp.run([sys.executable, _props_script, out, android], check=False)
+
 cmd = os.environ.get("CUBE_CMD")
 if cmd is not None:
     argv = cmd.split()

@@ -487,6 +487,7 @@ fn frame_write(slot: usize, off: usize, data: &[u8]) {
 }
 
 include!("vfs.rs");
+include!("logd.rs");
 
 // ---- Linux stat layout helper (x86_64) ----
 fn stat_mode(out: &mut [u8; 144], mode: u32, size: u64, ino: u64) {
@@ -2111,6 +2112,7 @@ struct UnixSock {
     bound_path: Vec<u8>,        // endpoint: getsockname path
     pending: Vec<usize>,        // listener: pending peer sock ids
     rx_fds: Vec<Fd>,            // SCM_RIGHTS fds pending delivery to this endpoint
+    synth: u8,                  // 0 = real socket; 1/2/3 = synthetic logd/logdr/logdw
 }
 static mut UNIX_SOCKS: Option<Vec<Option<UnixSock>>> = None;
 fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
@@ -2118,7 +2120,7 @@ fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
 }
 fn unix_new(kind: u8) -> usize {
     let us = unix_socks();
-    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new() }));
+    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new(), synth: 0 }));
     us.len() - 1
 }
 /// Extract the socket address key from a sockaddr_un: pathname sockets are
@@ -2328,12 +2330,14 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             // empty and peer alive -> i64::MIN parks the caller).
             let us = unix_socks();
             let sid = fdinfo.file;
+            let synth = match us.get(sid) { Some(Some(u)) => u.synth, _ => 0 };
             let (has_data, peer_closed, rx_len) = match us.get(sid) {
                 Some(Some(u)) => (!u.rx.is_empty(), u.closed_peer, u.rx.len()),
                 _ => (false, true, 0),
             };
             if !has_data {
-                if peer_closed { return 0; }
+                if peer_closed || synth == SYNTH_LOGR { return 0; }
+                if synth == SYNTH_LOGD || synth == SYNTH_LOGDW { return 0; }
                 if fdinfo.flags & 0x800 != 0 { return -11; }
                 return i64::MIN;
             }
@@ -2460,6 +2464,23 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         if fdinfo.is_dev == 7 {
             let sid = fdinfo.file;
             let us = unix_socks();
+            let synth = match us.get(sid) { Some(Some(u)) => u.synth, _ => 0 };
+            if synth != 0 {
+                let n = core::cmp::min(len, 4096);
+                let mut tmp = alloc::vec![0u8; n];
+                let got = gread(p, ptr, &mut tmp);
+                if got == 0 { return 0; }
+                if synth == SYNTH_LOGD {
+                    // logd control protocol: parse the request and queue a reply
+                    // on this endpoint's rx buffer (our own side).
+                    let req = &tmp[..got];
+                    let reply = logd_control_reply(req);
+                    if let Some(Some(u)) = us.get_mut(sid) { u.rx.clear(); u.rx.extend_from_slice(&reply); }
+                } else {
+                    // logdr / logdw: accept and discard.
+                }
+                return got as i64;
+            }
             let (peer, alive) = match us.get(sid) { Some(Some(u)) => (u.peer, true), _ => (usize::MAX, false) };
             if !alive || peer == usize::MAX { return -32; } // EPIPE
             let peer_ok = matches!(us.get(peer), Some(Some(_)));
@@ -4180,8 +4201,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let csid = unix_new(1);
                         let us = unix_socks();
                         let lpath = us.get(lid).and_then(|x| x.as_ref()).map(|l| l.path.clone()).unwrap_or_default();
-                        if let Some(Some(cl)) = us.get_mut(sid) { cl.kind = 1; cl.peer = csid; cl.bound_path = lpath.clone(); }
-                        if let Some(Some(sv)) = us.get_mut(csid) { sv.kind = 1; sv.peer = sid; sv.listener = lid; sv.bound_path = lpath.clone(); }
+                        let synth = us.get(lid).and_then(|x| x.as_ref()).map(|l| l.synth).unwrap_or(0);
+                        if let Some(Some(cl)) = us.get_mut(sid) { cl.kind = 1; cl.peer = csid; cl.bound_path = lpath.clone(); cl.synth = synth; }
+                        if let Some(Some(sv)) = us.get_mut(csid) { sv.kind = 1; sv.peer = sid; sv.listener = lid; sv.bound_path = lpath.clone(); sv.synth = synth; }
                         if let Some(Some(l)) = us.get_mut(lid) { l.pending.push(csid); }
                         ret = 0;
                     } else if !path.is_empty() && path[0] != 0 && vfs().lstat(&path).is_err() {
@@ -4826,6 +4848,7 @@ fn main() -> ! {
     unsafe { STARTUP_ENV = Some(ev.clone()); }
     fb_init(&ev);
     input_init();
+    logd_init();
     {
         let (w, h) = match fb_dev() { Some(f) => (f.w, f.h), None => (64, 48) };
         vfs_sysfs_init(w, h);

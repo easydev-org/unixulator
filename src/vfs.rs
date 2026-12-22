@@ -902,7 +902,11 @@ fn fill_stat_from(out: &mut [u8; 144], kind: u8, size: u64, ino: u64, mode_overr
     out[72..80].copy_from_slice(&t.to_le_bytes());
     out[88..96].copy_from_slice(&t.to_le_bytes());
     out[104..112].copy_from_slice(&t.to_le_bytes());
-    out[32..40].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
+    // x86_64 struct stat: st_uid at 28, st_gid at 32. Bionic's property-store
+    // loader (and several other security checks) require uid == 0 and gid == 0;
+    // nonzero gid here made every synthesized/property file look owned by gid 1.
+    out[28..32].copy_from_slice(&0u32.to_le_bytes()); // st_uid
+    out[32..36].copy_from_slice(&0u32.to_le_bytes()); // st_gid
 }
 
 fn fs_stat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {

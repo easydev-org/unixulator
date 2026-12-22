@@ -9,37 +9,61 @@ Status of running unmodified Android 35 x86_64 binaries through
 ```
 ANDROID_DIR=/root/work/android bash tests/run_android_linux.sh
 CUBE_CMD="/system/bin/linker64 /system/bin/toybox uname -a" bash tests/run_android_linux.sh
-BINS=bin/logcat CUBE_CMD="/system/bin/linker64 /system/bin/logcat -g" bash tests/run_android_linux.sh
+BINS=bin/getprop EXPECT="^35$" CUBE_CMD="/system/bin/linker64 /system/bin/getprop ro.build.version.sdk" bash tests/run_android_linux.sh
+BINS=bin/logcat EXPECT="ring buffer" CUBE_CMD="/system/bin/linker64 /system/bin/logcat -g" bash tests/run_android_linux.sh
 ```
 
 The test builds `imagefs_rs` (from easy-os-cube, consumer repo), builds
 `linuxserver` for `x86_64-unknown-linux-gnu` against easyrt, packs a minimal
 Android rootfs with `tools/android_rootfs.py` (linker64 + bionic + recursive
-DT_NEEDED closure, including the ART and i18n APEX lib dirs), embeds all three
-in `tests/android_launch.rs` and runs the guest through the same v2 mechanism
-emulation used by easyos.
+DT_NEEDED closure including the ART/i18n APEX lib dirs; it also runs
+`tools/android_props.py` to synthesize `/dev/__properties__` and
+`/linkerconfig/ld.config.txt`), embeds all three in `tests/android_launch.rs`
+and runs the guest through the same v2 mechanism emulation used by easyos.
+`EXPECT` (default `ANDROID_LINKER_OK`) selects the pass marker.
 
 ## Results
 
 | binary | result | notes |
 |---|---|---|
-| `linker64 toybox echo ANDROID_LINKER_OK` | PASS | linker warning about `/linkerconfig/ld.config.txt` only |
-| `linker64 toybox uname -a` | PASS | `Linux easyos 6.1.0 #1 SMP x86_64 Toybox` |
-| `linker64 toybox ls /system/bin` | PASS | rootfs VFS visible to Bionic |
-| `linker64 sh -c echo ...` | PASS | `/system/bin/sh` (toybox ash) runs |
-| `linker64 logcat -g` | partial | links + runs; needs logd socket/buffers (`/dev/socket/logd`) and `/dev/__properties__` |
+| `linker64 toybox echo ANDROID_LINKER_OK` | PASS | no linkerconfig warning anymore |
+| `linker64 toybox uname/ls/sh` | PASS | |
+| `linker64 getprop ro.build.version.sdk` | PASS | synthetic property store: prints `35`; full `getprop` dump lists all build.prop entries |
+| `linker64 logcat -g` | PASS | synthetic `/dev/socket/{logd,logdr,logdw}`: ring buffer sizes |
+| `linker64 logcat -c` | PASS | logd control protocol "clear" -> success |
 | `linker64 servicemanager` | partial | links + runs; stops at `open("/dev/binder")` = ENOENT |
-| `linker64 app_process64 --zygote --start-system-server` | running | links and loads the system library graph (~120 MB rootfs, 236 files); after the leak fixes it keeps making progress through constructor registration (`__cxa_atexit` → `mremap`/`mprotect`); base-linux traps cost ~0.3 ms/syscall so a full zygote start needs minutes and still lacks `/dev/binder` |
+| `linker64 app_process64 --zygote --start-system-server` | running | links and loads the full system library graph (347 files, ~52 MB rootfs); keeps making progress through constructor registration (`__cxa_atexit` → `mremap`/`mprotect`); base-linux traps cost ~0.3 ms/syscall so a full zygote start needs minutes and still lacks `/dev/binder` |
+
+## What is synthesized
+
+* **`/dev/__properties__/`** (`tools/android_props.py`): the real Bionic
+  property-store binary format, generated offline from the image's
+  `build.prop` + `etc/selinux/plat_property_contexts`:
+  * `property_info` — serialized property-context trie (AOSP
+    `PropertyInfoAreaHeader` / `TrieNodeInternal` / `PropertyEntry`),
+  * `properties_serial` — global serial area,
+  * `<context>` — one 128 KiB `prop_area` hybrid trie per SELinux property
+    context with all properties belonging to it,
+  * `linkerconfig/ld.config.txt` — minimal default namespace config
+    (silences the linker warning, allows `/system/lib64`, the runtime/art/i18n
+    APEX bionic dirs, `/system/bin`, `/data`, `/linkerconfig`).
+* **`/dev/socket/logd`, `logdr`, `logdw`** (`src/logd.rs`): AF_UNIX listeners
+  created at server startup; connected sockets carry a `synth` tag so the
+  ABI layer answers the logd control protocol (`getLogSize*`, `clear`,
+  `getPruneList`, `setPruneList`), returns EOF on log reads and discards log
+  writes.
 
 ## Gaps fixed (unixulator `andrulator` branch)
 
-| syscall | issue | fix |
+| syscall / area | issue | fix |
 |---|---|---|
-| `mremap` (25) | ENOSYS; Bionic linker CFI `ShadowWrite` mmap/mremap fails and aborts | implemented grow/shrink in place + `MREMAP_MAYMOVE`/`MREMAP_FIXED` move of VMAs **and materialised pages** |
+| `mremap` (25) | ENOSYS; Bionic linker CFI `ShadowWrite` mmap/mremap fails and aborts | implemented grow/shrink in place + `MREMAP_MAYMOVE`/`MREMAP_FIXED` moving VMAs **and materialised pages** |
 | `rt_tgsigqueueinfo` (297) | ENOSYS; Bionic uses it for thread-directed signals | queue signal on target tid |
 | `mprotect` (10) | walked the range page by page O(len/4K); Android linker mprotects multi-GB shadow ranges → multi-minute hang | iterate only materialised pages (`p.pages.range`) |
-| `vfs` `OP_READ_AT` | argument words off by one → lazy-loaded `.so` pages were all read from offset 0 | corrected argument shape (passed 0 was consumed by the session transport; offset now lands in `words[0]`) |
+| `vfs` `OP_READ_AT` | argument words off by one → lazy-loaded `.so` pages were all read from offset 0 | corrected argument shape (leading 0 consumed by the session transport; offset now lands in `words[0]`) |
 | fault delivery | Bionic raises SIGILL/SIGBUS/SIGFPE and user SIGSEGV through the same trap | pack signal number + `si_code` into the high bits of fault err; non-page exceptions delivered as fatal process-group signals |
+| `stat` (vfs) | `fill_stat_from` wrote `1` into st_gid (offset 32): Bionic's property-store loader (`uid==0 && gid==0`) rejected every area file, so guest `getprop` read an empty store | write st_uid=0 at 28 and st_gid=0 at 32; st_nlink omitted |
+| sockets | no `/dev/socket/*` | synthetic logd/logdr/logdw listeners + `synth` tag on UnixSock |
 
 ## Gaps fixed (easyrt base-linux, `easy-os-easyrt`)
 
@@ -60,22 +84,17 @@ emulation used by easyos.
 2. **`/dev/ashmem` + `memfd` semantics**: ART/SurfaceFlinger allocate shared
    buffers via ashmem ioctls (`ASHMEM_SET_NAME/SIZE/PROT_MASK`) — map onto shm
    objects.
-3. **`/dev/__properties__` / property service** (`libc` `__system_property_get`):
-   bionic reads the property area from `/dev/__properties__/properties_serial`
-   and per-context files; synthesize a small read-only property store from
-   `build.prop`/`default.prop`.
-4. **logd/logcat**: synthesize `/dev/socket/logd` (and `logdr`/`logdw`) or at
-   least the `LOG_GET_READABLE_SIZES` path so logcat and liblog connect.
-5. **`/linkerconfig/ld.config.txt`**: emit a minimal config (or provide the
-   generated one) to silence the warning and control namespace search paths
-   (`/system/lib64`, `/apex/com.android.runtime/lib64/bionic`, vendor/product).
-6. **`/dev/null` fd 0 reassumption**: after a fatal signal bionic's
-   `debuggerd`/`__libc_fatal` expects `/dev/null` at fd 0 when re-execing; our
-   fd table should keep 0/1/2 sane across exec/fork (check `close_all_fds`).
-7. **base-linux performance**: each guest syscall trap costs ~0.3 ms; a real
+3. **logd full protocol**: `logdr` currently returns EOF; a real reader/stream
+   (or a small ring buffer) is only needed for `logcat` text output and logd
+   client tests.
+4. **`/dev/null` fd 0 reassumption**: after a fatal signal bionic's
+   `debuggerd`/`__libc_fatal` expects `/dev/null` at fd 0 when re-execing.
+5. **base-linux performance**: each guest syscall trap costs ~0.3 ms; a real
    zygote start issues tens of thousands of syscalls during library
-   construction. Options: loosen `REPLY_RECV_REGS` fast path (batch register
-   read/write), or accept minutes on base-linux and focus on correctness; easyos
-   traps are cheaper.
-8. **`process_vm_readv`/`ptrace`-free unwind**: crash_dump64 not needed unless
+   construction. Options: loosen the `REPLY_RECV_REGS` fast path, or accept
+   minutes on base-linux and focus on correctness; easyos traps are cheaper.
+6. **`process_vm_readv`/`ptrace`-free unwind**: crash_dump64 not needed unless
    we want tombstone parity.
+7. **properties writability**: the generated property store is read-only;
+   `__system_property_set` in guest processes would need a writable overlay
+   (memfd-backed area) and a property service.
