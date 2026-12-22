@@ -2611,6 +2611,7 @@ fn unix_sock_fd(p: &Proc, fd: i32) -> Option<(usize, Fd)> {
     if f.is_dev == 7 { Some((f.file, f)) } else { None }
 }
 fn sock_close(sid: usize) {
+    mark_io_dirty();
     let us = unix_socks();
     if sid >= us.len() { return; }
     if let Some(Some(u)) = us.get_mut(sid) {
@@ -2649,6 +2650,7 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
     true
 }
 fn close_fd_entry(f: &Fd) {
+    if f.is_dev == 7 || fd_pipe_end(f).is_some() { mark_io_dirty(); }
     if f.is_dev == 14 {
         if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) {
             if sf.refs > 1 { sf.refs -= 1; }
@@ -2704,7 +2706,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if !is_read { return -9; }
             let r = pipe_read(id, ptr, len, p);
             if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
-            if r > 0 { unsafe { PIPE_DRAINED = true; } }
+            if r > 0 { mark_io_dirty(); }
             return r;
         }
         if fdinfo.is_dev == 2 {
@@ -2801,6 +2803,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let n = core::cmp::min(len, rx_len);
             let mut tmp = alloc::vec![0u8; n];
             if let Some(Some(u)) = us.get_mut(sid) { tmp.copy_from_slice(&u.rx[..n]); u.rx.drain(..n); }
+            mark_io_dirty();
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 {
@@ -2882,6 +2885,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if is_read { return -9; }
             let r = pipe_write(id, ptr, len, p);
             if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
+            if r > 0 { mark_io_dirty(); }
             return r;
         }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 { return -22; } // evdev is read-only here
@@ -2893,6 +2897,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let v = u64::from_le_bytes(b);
             if v == u64::MAX { return -22; }
             if let Some(ef) = eventfds()[fdinfo.file].as_mut() { ef.count = ef.count.saturating_add(v); }
+            mark_io_dirty();
             return 8;
         }
         if fdinfo.is_dev == 12 || fdinfo.is_dev == 13 { return -22; } // timerfd/signalfd are read-only
@@ -2932,6 +2937,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let got = gread(p, ptr, &mut tmp);
             if got == 0 { return 0; }
             if let Some(Some(pu)) = us.get_mut(peer) { pu.rx.extend_from_slice(&tmp[..got]); }
+            mark_io_dirty();
             return got as i64;
         }
         if fdinfo.is_dev == 6 {
@@ -4652,6 +4658,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         if let Some(Some(cl)) = us.get_mut(sid) { cl.kind = 1; cl.peer = csid; cl.bound_path = lpath.clone(); }
                         if let Some(Some(sv)) = us.get_mut(csid) { sv.kind = 1; sv.peer = sid; sv.listener = lid; sv.bound_path = lpath.clone(); }
                         if let Some(Some(l)) = us.get_mut(lid) { l.pending.push(csid); }
+                        mark_io_dirty();
                         ret = 0;
                     } else if !path.is_empty() && path[0] != 0 && vfs().lstat(&path).is_err() {
                         ret = -2; // ENOENT (pathname socket does not exist)
@@ -4667,6 +4674,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match pending_pop {
                 Some(peer_sid) => {
                     if let Some(Some(l)) = us.get_mut(sid) { l.pending.remove(0); }
+                    mark_io_dirty();
                     let aflags = if nr == 288 { a[3] as u32 } else { 0 };
                     let mut fl = 0u32;
                     if aflags & 0x800 != 0 { fl |= 0x800; }       // SOCK_NONBLOCK
@@ -5964,12 +5972,8 @@ fn main() -> ! {
         // end (new data, freed buffer room for EPOLLOUT, HUP/EOF), so re-scan
         // waiters after any I/O-family syscall; unrelated syscalls (mmap,
         // futex, getpid, ...) skip the scan.
-        let io_syscall = nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20
-            || nr == 41 || nr == 42 || nr == 43 || nr == 44 || nr == 45 || nr == 46 || nr == 47
-            || nr == 48 || nr == 49 || nr == 50 || nr == 51 || nr == 52 || nr == 53 || nr == 288
-            || nr == 217 || nr == 232 || nr == 281 || nr == 7 || nr == 271
-            || nr == 60 || nr == 231;
-        if io_syscall {
+        let io_dirty = unsafe { let d = IO_DIRTY; IO_DIRTY = false; d };
+        if io_dirty {
             let a0 = if stats_enabled() { mono_ns() } else { 0 };
             let _ = wake_pipe_waiters(&mut procs);
             if a0 != 0 { unsafe { ST_WK_PIPE_NS += mono_ns().saturating_sub(a0); } }
@@ -6170,9 +6174,14 @@ fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
 /// Resume tasks parked in epoll_wait whose fds became ready or whose timeout
 /// expired (or a signal is pending). Returns true if any waiter was resumed.
 static mut EP_OUT: [u8; 12 * 64] = [0; 12 * 64];
-/// Set by pipe_read when it consumed bytes, so a writer-side epoll waiter can
-/// be re-checked (read-like syscalls otherwise do not need an epoll scan).
-static mut PIPE_DRAINED: bool = false;
+/// Set whenever an operation changes the readiness of a pollable object (pipe
+/// bytes / buffer room, socket rx / HUP / accept backlog, eventfd count, or a
+/// close of such an fd). The main loop only re-scans epoll/poll waiters when
+/// this is set, instead of after every read/write (most of which are regular
+/// files and can never wake an epoll waiter).
+static mut IO_DIRTY: bool = false;
+#[inline]
+fn mark_io_dirty() { unsafe { IO_DIRTY = true; } }
 fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
     // Fast path: most syscalls have no poll/epoll waiter at all.
     if !procs.iter().any(|p| !p.exited && (p.pending_epoll.is_some() || p.pending_poll.is_some())) {
