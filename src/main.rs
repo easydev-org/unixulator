@@ -179,6 +179,9 @@ static mut ST_MSG_NS: u64 = 0;
 static mut ST_WAKE_NS: u64 = 0;
 static mut ST_SCAN_NS: u64 = 0;
 static mut ST_NR_NS: [u64; 512] = [0; 512];
+static mut ST_WK_PIPE_NS: u64 = 0;
+static mut ST_WK_EPOLL_NS: u64 = 0;
+static mut ST_WK_SLEEP_NS: u64 = 0;
 static mut ST_NR: [u64; 512] = [0; 512];
 static mut ST_EP_FD: [u64; 64] = [0; 64];
 static mut ST_EP_FD_DEV: [u64; 256] = [0; 256];
@@ -421,6 +424,9 @@ fn stats_dump(tag: &[u8]) {
         console(b" msg="); putn(ST_MSG_NS/1_000_000);
         console(b" wake="); putn(ST_WAKE_NS/1_000_000);
         console(b" scan="); putn(ST_SCAN_NS/1_000_000);
+        console(b" wp="); putn(ST_WK_PIPE_NS/1_000_000);
+        console(b" we="); putn(ST_WK_EPOLL_NS/1_000_000);
+        console(b" ws="); putn(ST_WK_SLEEP_NS/1_000_000);
         console(b" wall="); putn((mono_ns().saturating_sub(ST_T0_NS))/1_000_000);
         console(b"\n");
         // top syscall numbers since last dump
@@ -2698,6 +2704,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if !is_read { return -9; }
             let r = pipe_read(id, ptr, len, p);
             if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
+            if r > 0 { unsafe { PIPE_DRAINED = true; } }
             return r;
         }
         if fdinfo.is_dev == 2 {
@@ -5945,16 +5952,27 @@ fn main() -> ! {
         // fd readiness can only change on I/O, close, or a timer signal, so
         // skip the (potentially large) epoll re-scan for unrelated syscalls
         // (mmap, futex, getpid, ... — the vast majority).
+        // A read or write on a pipe/socket may change readiness on either
+        // end (new data, freed buffer room for EPOLLOUT, HUP/EOF), so re-scan
+        // waiters after any I/O-family syscall; unrelated syscalls (mmap,
+        // futex, getpid, ...) skip the scan.
         let io_syscall = nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20
             || nr == 41 || nr == 42 || nr == 43 || nr == 44 || nr == 45 || nr == 46 || nr == 47
             || nr == 48 || nr == 49 || nr == 50 || nr == 51 || nr == 52 || nr == 53 || nr == 288
-            || nr == 217 || nr == 232 || nr == 281 || nr == 7 || nr == 271;
+            || nr == 217 || nr == 232 || nr == 281 || nr == 7 || nr == 271
+            || nr == 60 || nr == 231;
         if io_syscall {
+            let a0 = if stats_enabled() { mono_ns() } else { 0 };
             let _ = wake_pipe_waiters(&mut procs);
+            if a0 != 0 { unsafe { ST_WK_PIPE_NS += mono_ns().saturating_sub(a0); } }
+            let a1 = if stats_enabled() { mono_ns() } else { 0 };
             let _ = wake_epoll_waiters(&mut procs);
+            if a1 != 0 { unsafe { ST_WK_EPOLL_NS += mono_ns().saturating_sub(a1); } }
+        }
+        {
+            let a2 = if stats_enabled() { mono_ns() } else { 0 };
             let _ = wake_sleepers(&mut procs);
-        } else {
-            let _ = wake_sleepers(&mut procs);
+            if a2 != 0 { unsafe { ST_WK_SLEEP_NS += mono_ns().saturating_sub(a2); } }
         }
         if twk0 != 0 { unsafe { ST_WAKE_NS += mono_ns().saturating_sub(twk0); } }
         // One syscall: write the edited register context into the TCB, reply to
@@ -6143,6 +6161,10 @@ fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
 
 /// Resume tasks parked in epoll_wait whose fds became ready or whose timeout
 /// expired (or a signal is pending). Returns true if any waiter was resumed.
+static mut EP_OUT: [u8; 12 * 64] = [0; 12 * 64];
+/// Set by pipe_read when it consumed bytes, so a writer-side epoll waiter can
+/// be re-checked (read-like syscalls otherwise do not need an epoll scan).
+static mut PIPE_DRAINED: bool = false;
 fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
     // Fast path: most syscalls have no poll/epoll waiter at all.
     if !procs.iter().any(|p| !p.exited && (p.pending_epoll.is_some() || p.pending_poll.is_some())) {
@@ -6191,21 +6213,27 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
             None => continue,
         };
         let mut ready = 0i64;
-        let mut out: Vec<u8> = Vec::new();
+        let nmax = core::cmp::min(maxev, 64);
         unsafe {
             for &(fd, ev, data) in (*ep_ptr).fds.iter() {
-                if ready as usize >= maxev { break; }
+                if ready as usize >= nmax { break; }
                 let rev = fd_ready(&procs[i], fd, ev);
                 if rev != 0 {
-                    out.extend_from_slice(&(rev).to_le_bytes());
-                    out.extend_from_slice(&data.to_le_bytes());
+                    let o = (ready as usize) * 12;
+                    EP_OUT[o..o + 4].copy_from_slice(&rev.to_le_bytes());
+                    EP_OUT[o + 4..o + 12].copy_from_slice(&data.to_le_bytes());
                     ready += 1;
                 }
             }
         }
         let mut result: Option<i64> = None;
         if ready > 0 {
-            if evp != 0 { gwrite(&mut procs[i], evp, &out); }
+            if evp != 0 {
+                let n = (ready as usize) * 12;
+                let mut tmp = [0u8; 12 * 64];
+                unsafe { tmp[..n].copy_from_slice(&EP_OUT[..n]); }
+                gwrite(&mut procs[i], evp, &tmp[..n]);
+            }
             result = Some(ready);
         } else if !procs[i].sig_pending.is_empty() {
             result = Some(-4);
