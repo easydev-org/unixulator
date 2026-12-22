@@ -1222,7 +1222,7 @@ fn shm_files() -> &'static mut Vec<Option<ShmFile>> {
 fn shm_create(size: usize, path: Option<Vec<u8>>) -> Option<usize> {
     let sf = shm_files();
     let id = sf.len();
-    sf.push(Some(ShmFile { size, pages: BTreeMap::new(), path, refs: 1 }));
+    sf.push(Some(ShmFile { size, pages: BTreeMap::new(), path, refs: 0 }));
     Some(id)
 }
 fn shm_find_path(path: &[u8]) -> Option<usize> {
@@ -1231,8 +1231,26 @@ fn shm_find_path(path: &[u8]) -> Option<usize> {
     }
     None
 }
+/// Drop one reference to shm object `id` (an fd or a mapped page). When the
+/// last reference goes away, recycle all of its Frames and retire the object.
+fn shm_release(id: usize) {
+    let sf = shm_files();
+    if id >= sf.len() { return; }
+    let mut free_now = false;
+    if let Some(Some(f)) = sf.get_mut(id) {
+        if f.refs > 1 { f.refs -= 1; return; }
+        f.refs = 0;
+        free_now = true;
+    }
+    if free_now {
+        if let Some(f) = sf.get_mut(id).and_then(|x| x.take()) {
+            for (_pg, slot) in f.pages.into_iter() { free_frame(slot, 0); }
+        }
+    }
+}
 /// Get (allocating if needed) the shared Frame slot backing page `idx` of shm
-/// object `id`. The frame is owned by the shm object (never freed by proc exit).
+/// object `id`. The frame is owned by the shm object until `shm_release` drops
+/// its last reference.
 fn shm_page_slot(id: usize, idx: u64) -> Option<usize> {
     let sf = shm_files();
     if id >= sf.len() { return None; }
@@ -1444,9 +1462,7 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
 fn close_fd_entry(f: &Fd) {
     if f.is_dev == 7 || fd_pipe_end(f).is_some() { mark_io_dirty(); }
     if f.is_dev == 14 {
-        if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) {
-            if sf.refs > 1 { sf.refs -= 1; }
-        }
+        shm_release(f.file);
         return;
     }
     if f.is_dev == 7 {
@@ -2101,8 +2117,17 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
                         va += 4096; k += 1;
                     }
-                    if k == 0 { ret = -12; }
-                    else {
+                    if k < npages {
+                        // Out of memory / mapping failure: roll back the partial
+                        // mapping instead of returning a success that leaves the
+                        // tail unmapped (the guest then faults writing it).
+                        for j in 0..k {
+                            let vj = base + (j as u64) * 4096;
+                            let _ = e::vspace_unmap_va(p.vspace, vj);
+                            if let Some(pg) = p.pages.remove(&vj) { release_page(&pg); }
+                        }
+                        ret = -12;
+                    } else {
                         push_vma(p, Vma { start: base, end: base + (k * 4096) as u64, rights, backing: Backing::Shm { id } });
                         ret = base as i64;
                     }
@@ -2697,6 +2722,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut fd = 3i32;
             while p.fds.contains_key(&fd) { fd += 1; }
             let flags = if a[1] & 1 != 0 { 0x80000u32 } else { 0 }; // MFD_CLOEXEC
+            if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
             p.fds.insert(fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 14, flags });
             ret = fd as i64;
         }
@@ -3921,6 +3947,18 @@ impl GuestFs for LsrvFs {
         copy_node_chunk_to_frame(idx, fpos, want, slot, dst_off);
     }
     fn fallback_size(&self) -> u64 { INIT_GUEST_ELF.len() as u64 }
+    fn release_shared(&self, pg: &Page) {
+        if pg.shm {
+            // shm pages are keyed by Frame slot in SHM_FILES; the object id is
+            // not stored on Page, so scan (a process has few shm objects).
+            let n = shm_files().len();
+            for i in 0..n {
+                let hit = shm_files().get(i).and_then(|x| x.as_ref())
+                    .map(|f| f.pages.values().any(|&s| s == pg.slot)).unwrap_or(false);
+                if hit { shm_release(i); break; }
+            }
+        }
+    }
 }
 static LSRV_FS: LsrvFs = LsrvFs;
 
@@ -4245,11 +4283,65 @@ fn main() -> ! {
             let tf0 = if stats_enabled() { mono_ns() } else { 0 };
             let ok = handle_fault(&mut procs[pi], page, is_write);
             if stats_enabled() { unsafe { ST_FAULT_NS += mono_ns().saturating_sub(tf0); } }
+            if stats_enabled() {
+                static mut LAST_FA: (u64, u64, u64) = (0, 0, 0);
+                static mut FA_N: u32 = 0;
+                let rw0 = tf_load(&procs[pi]);
+                let key = (procs[pi].pid, faddr, rw0[R_RIP]);
+                unsafe {
+                    if LAST_FA == key { FA_N += 1; } else { LAST_FA = key; FA_N = 1; }
+                    if FA_N == 100 {
+                        console(b"[lsrv] vmfault_loop n="); putn(FA_N as u64);
+                        console(b" pid="); putn(procs[pi].pid);
+                        console(b" addr="); hex(faddr); console(b" err="); hex(ferr);
+                        console(b" rip="); hex(rw0[R_RIP]); console(b" rsp="); hex(rw0[R_RSP]);
+                        console(b" ok="); putn(if ok {1} else {0});
+                        if let Some(pg) = procs[pi].pages.get(&page) {
+                            console(b" pg="); putn(pg.slot as u64); console(b" cow="); putn(if pg.cow {1} else {0});
+                            console(b" fb="); putn(if pg.fb {1} else {0}); console(b" shm="); putn(if pg.shm {1} else {0}); console(b" fc="); putn(if pg.fcache {1} else {0});
+                        } else { console(b" pg=none"); }
+                        if let Some(v) = vma_for(&procs[pi], page) {
+                            console(b" vma="); hex(v.start); console(b"-"); hex(v.end); console(b" r="); putn(v.rights as u64);
+                            if let Backing::File { idx, vaddr, off, .. } = v.backing {
+                                if let Some(i) = idx { if i < vfs().nodes.len() { console(b" f="); console(&vfs().nodes[i].path); } }
+                                console(b" vo="); hex(off + (faddr.saturating_sub(vaddr)));
+                            }
+                        } else { console(b" vma=none"); }
+                        console(b"\n");
+                    }
+                }
+            }
             if !ok {
                 let mut rw = tf_load(&procs[pi]);
                 let fpc = rw[R_RIP];
                 let frsp = rw[R_RSP];
-                console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" prog="); console(&procs[pi].argv0); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp); console(b"\n");
+                console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" prog="); console(&procs[pi].argv0); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp);
+                console(b" err="); hex(ferr);
+                {
+                    let v = vfs();
+                    if let Some(vm) = vma_for(&procs[pi], fpc & !0xfff) {
+                        if let Backing::File { idx, vaddr, off, .. } = vm.backing {
+                            if let Some(i) = idx {
+                                if i < v.nodes.len() {
+                                    console(b" pcf="); console(&v.nodes[i].path);
+                                    console(b" pco="); hex(off + (fpc - vaddr));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(vm) = vma_for(&procs[pi], faddr & !0xfff) {
+                        if let Backing::File { idx, vaddr, off, .. } = vm.backing {
+                            if let Some(i) = idx {
+                                if i < v.nodes.len() {
+                                    console(b" af="); console(&v.nodes[i].path);
+                                    console(b" ao="); hex(off + (faddr - vaddr));
+                                }
+                            }
+                        }
+                        console(b" avma="); hex(vm.start); console(b"-"); hex(vm.end); console(b" ar="); putn(vm.rights as u64);
+                    }
+                }
+                console(b"\n");
                 if procs[pi].is_thread {
                     // A fatal fault in a thread kills the whole thread group.
                     let gpid = procs[pi].group_id;
@@ -5537,7 +5629,12 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
             // Frame writable (no COW break), exactly like two mmaps of the
             // same memfd.
             let r = vma_for(parent, va).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
-            if e::vspace_map_rights(tid, pg.slot, va, r) {
+            if e::vspace_map_rights(child.vspace, pg.slot, va, r) {
+                if let Some(vm) = vma_for(parent, va) {
+                    if let Backing::Shm { id } = vm.backing {
+                        if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
+                    }
+                }
                 child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: false, shm: true, fcache: false });
             }
             continue;
@@ -5546,7 +5643,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
             // Shared read-only file-cache page: map the same Frame read-only
             // in the child (writes on either side break COW privately).
             let r = vma_for(parent, va).map(|v| v.rights & !P_WRITE).unwrap_or(P_READ | P_USER);
-            if e::vspace_map_rights(tid, pg.slot, va, r) {
+            if e::vspace_map_rights(child.vspace, pg.slot, va, r) {
                 child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: true, fb: false, shm: false, fcache: true });
             }
         }

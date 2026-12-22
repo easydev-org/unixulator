@@ -474,6 +474,9 @@ pub trait GuestFs {
     fn copy_to_frame(&self, idx: Option<usize>, fpos: usize, want: usize, slot: usize, dst_off: usize);
     /// Byte size of the fallback embedded image (0 if none).
     fn fallback_size(&self) -> u64;
+    /// A page owned outside the Frame pool (fb / shm / fcache) was dropped by
+    /// one process (munmap or exit); release any server-side reference.
+    fn release_shared(&self, _pg: &Page) {}
 }
 
 static mut FS_HOOK: Option<&'static dyn GuestFs> = None;
@@ -537,7 +540,10 @@ pub fn resolve_page_objid(pg: &mut Page) -> u64 {
 /// Release one Proc's reference to `pg`; pool/destroy the Frame when it was the
 /// last reference. objid == 0 means a private (never shared) page.
 pub fn release_page(pg: &Page) {
-    if pg.fb || pg.shm || pg.fcache { return; } // owned by the zone fb / shm / file cache, not pooled
+    if pg.fb || pg.shm || pg.fcache { // owned by the zone fb / shm / file cache, not pooled
+        unsafe { if let Some(f) = FS_HOOK { f.release_shared(pg); } }
+        return;
+    }
     if pg.objid == 0 { free_frame(pg.slot, 0); return; }
     let rf = frame_refs();
     let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
