@@ -1,12 +1,1 @@
 /target
-tests/hello
-tests/fio
-tests/memtime
-core.*
-tee-line
-tests/easyos/rawhi
-tests/easyos/probe.elf
-tests/easyos/serial.log
-tests/easyos/rawhi_embed.rs
-tools/guestld
-tools/guestld2

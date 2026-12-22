@@ -4,7 +4,7 @@
 # fast-path library) that only exist to be mapped into Linux guests. Their
 # prebuilt blobs are committed so the normal build needs no C toolchain.
 set -eu
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 gcc -O2 -fPIC -fno-stack-protector -fno-asynchronous-unwind-tables -nostdlib -shared \
     -Wl,-soname,linux-vdso.so.1 -Wl,--hash-style=both -Wl,--version-script=vdso/vdso.map \
     -Wl,-z,now -o vdso/vdso.bin vdso/vdso.c

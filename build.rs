@@ -5,8 +5,12 @@ fn arr(bytes: &[u8]) -> String {
 }
 
 fn main() {
-    for k in ["LSRV_FILES","LSRV_DIRS","LSRV_ARGV","LSRV_PROG","LSRV_STDIN","LSRV_GUEST_ELF"] {
+    for k in ["LSRV_FILES","LSRV_DIRS","LSRV_ARGV","LSRV_PROG","LSRV_STDIN","LSRV_GUEST_ELF","LSRV_CMD"] {
         println!("cargo:rerun-if-env-changed={}", k);
+    }
+    // LSRV_* variables point at files; re-run when their contents change too.
+    for k in ["LSRV_ARGV","LSRV_STDIN","LSRV_CMD"] {
+        if let Ok(p) = std::env::var(k) { println!("cargo:rerun-if-changed={}", p); }
     }
     println!("cargo:rerun-if-changed=build.rs");
     let out = std::env::var("OUT_DIR").unwrap();
@@ -38,6 +42,9 @@ fn main() {
     // Initial argv (NUL-separated).
     let argv = std::env::var("LSRV_ARGV").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
     writeln!(f, "pub static INIT_ARGV: &[u8] = {};", arr(&argv)).unwrap();
+    // Optional argv override (NUL-separated), e.g. for container command tests.
+    let cmd = std::env::var("LSRV_CMD").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    writeln!(f, "pub static INIT_CMD: &[u8] = {};", arr(&cmd)).unwrap();
     let prog = std::env::var("LSRV_PROG").unwrap_or_else(|_| "/bin/guest".into());
     writeln!(f, "pub static INIT_PROG: &[u8] = {};", arr(prog.as_bytes())).unwrap();
     let stdin = std::env::var("LSRV_STDIN").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
@@ -48,7 +55,7 @@ fn main() {
 
     // Guest-side payload ELFs, embedded as prebuilt blobs (no gcc at build time;
     // the server itself stays pure Rust). vdso/vdso.c and fastlib/fastlib.c are
-    // the reference sources; rebuild with tests/easyos/linuxserver/build_payloads.sh.
+    // the reference sources; rebuild with tools/build_payloads.sh.
     println!("cargo:rerun-if-changed=vdso/vdso.bin");
     println!("cargo:rerun-if-changed=fastlib/fastlib.so");
     let vdso = std::fs::read("vdso/vdso.bin").unwrap_or_default();

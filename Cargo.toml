@@ -1,29 +1,19 @@
 [package]
-name = "unixulator"
+name = "linuxserver"
 version = "0.1.0"
 edition = "2021"
-description = "easyos binary-compat layer: run unmodified Linux ELF binaries by trapping and translating their syscalls (FreeBSD-style syscall translation), dual-backend."
+build = "build.rs"
+description = "Ring-3 Linux ABI server for easyos zones: processes, address spaces, ELF loading, VFS overlay, /dev/fb0, evdev, Wayland and X11 ABIs"
 license = "Apache-2.0"
 repository = "https://github.com/easydev-org/unixulator"
 
-[lib]
-name = "unixulator"
-path = "src/lib.rs"
-
 [[bin]]
-name = "unixulator"
+name = "linuxserver"
 path = "src/main.rs"
 
-[features]
-# `std` (default): the translate core is linked with std, used by the ptrace
-# (base-linux) binary. Build with `--no-default-features` for the no_std core
-# that the easyos backend links (uses alloc only; env/eprintln tracing compile out).
-default = ["std"]
-std = []
-
 [dependencies]
-libc = "0.2"
-smoltcp = { git = "https://github.com/smoltcp-rs/smoltcp.git", tag = "v0.11.0", default-features = false, features = ["medium-ethernet","proto-ipv4","socket-tcp","socket-udp","socket-icmp"] }
+easyrt = { git = "https://github.com/easydev-org/easy-os-easyrt.git", branch = "main" }
 
 [profile.release]
+panic = "abort"
 opt-level = 2
