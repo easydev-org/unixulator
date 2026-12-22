@@ -4805,12 +4805,16 @@ fn main() -> ! {
                     // tick (10 ms) per guest syscall; a plain spin keeps
                     // syscall latency low while still checking epoll timers.
                     idle += 1;
-                    // Yield to the guest instead of spinning: all guest tasks
-                    // are pinned to this core (created by this server), so a
-                    // bare spin here starves them. yield_now() keeps latency
-                    // low (no timer-tick wait) while letting them run.
-                    if idle % 64 == 0 { e::yield_now(); }
-                    if idle % 200000 == 0 { e::sleep(1); }
+                    // Parked tasks exist, so no guest syscall is outstanding,
+                    // but a parker's timer (epoll/poll/nanosleep) still needs
+                    // re-checking. Spinning here burns one of the two vCPUs and
+                    // starves the guest (all guest tasks created by this
+                    // server are pinned to the same CPU), making every GTK
+                    // cold start several times slower. Go to the scheduler:
+                    // other guest tasks run immediately and parked timers get
+                    // re-checked on the next wake-up.
+                    if idle % 32 == 0 { e::yield_now(); }
+                    if idle % 256 == 0 { e::sleep(1); }
                 }
             } else {
                 n = e::recvv(ep_id, &mut w[..8]);
