@@ -6175,8 +6175,9 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
     for i in 0..procs.len() {
         if procs[i].exited { continue; }
         let (fds_ptr, nfds, _timeout, deadline, cap) = match procs[i].pending_poll { Some(v) => v, None => continue };
-        let mut out = alloc::vec![0u8; nfds * 8];
-        gread(&mut procs[i], fds_ptr, &mut out);
+        let nfds = core::cmp::min(nfds, 128);
+        let mut out = [0u8; 128 * 8];
+        gread(&mut procs[i], fds_ptr, &mut out[..nfds * 8]);
         let mut ready = 0i64;
         for k in 0..nfds {
             let o = k * 8;
@@ -6195,7 +6196,7 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
         }
         let timed_out = deadline != u64::MAX && mono_ms() >= deadline;
         if ready > 0 || timed_out {
-            if ready > 0 { gwrite(&mut procs[i], fds_ptr, &out); }
+            if ready > 0 { gwrite(&mut procs[i], fds_ptr, &out[..nfds * 8]); }
             procs[i].pending_poll = None;
             let mut w = tf_load(&procs[i]);
             w[R_RAX] = ready as u64;
