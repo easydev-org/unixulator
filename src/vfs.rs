@@ -788,6 +788,11 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
             b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
             b"version" => Some(b"Linux version 6.1.0 (easyos) #1 SMP\n".to_vec()),
+            b"stat" => Some(b"cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 100 0 100 10000 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1704067200\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n".to_vec()),
+            b"uptime" => Some(b"100.00 100.00\n".to_vec()),
+            b"loadavg" => Some(b"0.00 0.00 0.00 1/1 1\n".to_vec()),
+            b"sys/kernel/osrelease" => Some(b"6.1.0\n".to_vec()),
+            b"sys/kernel/ostype" => Some(b"Linux\n".to_vec()),
             _ => None,
         };
     }
