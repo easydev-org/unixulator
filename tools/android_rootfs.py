@@ -102,6 +102,153 @@ if os.path.isdir(_etc_selinux):
                 shutil.copy2(src, os.path.join(dst_selinux, n))
                 print("android_rootfs: selinux context file", n)
 
+# ---- ART runtime / framework payload (zygote needs the full boot classpath) ----
+# The Java framework + ART APEX + i18n APEX live outside /system in a real
+# device (mounted apexes).  We assemble the same logical layout here:
+#   /system/framework/*.jar + x86_64/{boot*.art,boot*.oat}
+#   /apex/com.android.art/{bin,lib64,javalib,etc}
+#   /apex/com.android.i18n/{lib64,javalib,etc}
+#   /data/{dalvik-cache,data,misc,property,local/tmp,system}
+# and write /etc/cube/env with the CLASSPATH variables init normally derives.
+if os.environ.get("ANDROID_ART_ROOTFS", "0") == "1" or os.environ.get("ANDROID_FRAMEWORK", "0") == "1":
+    fw_src = os.path.join(sysdir, "framework")
+    fw_dst = os.path.join(out, "system", "framework")
+    os.makedirs(fw_dst, exist_ok=True)
+    for n in os.listdir(fw_src):
+        s = os.path.join(fw_src, n)
+        if os.path.isfile(s) and (n.endswith(".jar") or n.endswith(".apk") or
+                                  n.endswith(".vdex") or n.endswith(".prof") or
+                                  n in ("boot-image.bprof", "boot-image.prof")):
+            shutil.copy2(s, os.path.join(fw_dst, n))
+    x86_src = os.path.join(fw_src, "x86_64")
+    if os.path.isdir(x86_src):
+        x86_dst = os.path.join(fw_dst, "x86_64")
+        os.makedirs(x86_dst, exist_ok=True)
+        for n in os.listdir(x86_src):
+            s = os.path.join(x86_src, n)
+            if os.path.isfile(s):
+                shutil.copy2(s, os.path.join(x86_dst, n))
+    # /system/etc/classpaths + a few config files ART reads.
+    for sub in ["etc/classpaths", "etc/aconfig_flags.pb", "etc/dirty-image-objects"]:
+        s = os.path.join(sysdir, sub)
+        d = os.path.join(out, "system", sub)
+        if os.path.isdir(s):
+            shutil.copytree(s, d, dirs_exist_ok=True)
+        elif os.path.isfile(s):
+            os.makedirs(os.path.dirname(d), exist_ok=True)
+            shutil.copy2(s, d)
+
+    art = os.path.join(android, "apex_art")
+    if os.path.isdir(art):
+        for sub in ["bin", "lib64", "javalib", "etc"]:
+            s = os.path.join(art, sub)
+            d = os.path.join(out, "apex", "com.android.art", sub)
+            if os.path.isdir(s):
+                shutil.copytree(s, d, dirs_exist_ok=True)
+    i18n = os.path.join(android, "apex_i18n")
+    if os.path.isdir(i18n):
+        for sub in ["lib64", "javalib", "etc"]:
+            s = os.path.join(i18n, sub)
+            d = os.path.join(out, "apex", "com.android.i18n", sub)
+            if os.path.isdir(s):
+                shutil.copytree(s, d, dirs_exist_ok=True)
+    # com.android.os.statsd.apex carries libstatspull/libstatssocket, which
+    # libart.so needs at load time. Extract its payload (an ext2 image) with
+    # debugfs when the host has it.
+    stats_apex = os.path.join(sysdir, "apex", "com.android.os.statsd.apex")
+    if os.path.isfile(stats_apex) and shutil.which("debugfs"):
+        import zipfile, tempfile
+        try:
+            tmpd = tempfile.mkdtemp(prefix="statsd_apex_")
+            with zipfile.ZipFile(stats_apex) as z:
+                z.extract("apex_payload.img", tmpd)
+            img = os.path.join(tmpd, "apex_payload.img")
+            for lib in ["libstatspull.so", "libstatssocket.so"]:
+                outs = os.path.join(tmpd, lib)
+                subprocess.run(["debugfs", "-R", f"dump /lib64/{lib} {outs}", img],
+                               capture_output=True, check=False)
+                if os.path.exists(outs):
+                    shutil.copy2(outs, os.path.join(out, "system", "lib64", lib))
+            shutil.rmtree(tmpd, ignore_errors=True)
+        except Exception as e:
+            print("android_rootfs: statsd apex extract failed:", e)
+    for n in ["heapprofd_client_api.so", "libunwindstack.so"]:
+        src = os.path.join(sysdir, "lib64", n)
+        dst = os.path.join(out, "system", "lib64", n)
+        if os.path.isfile(src) and not os.path.exists(dst):
+            shutil.copy2(src, dst)
+    # ART's runtime libs are dlopen'd at run time; copy them and their full
+    # DT_NEEDED closure into /system/lib64 (no apexd/apex mount here).
+    art_roots = [
+        os.path.join(art, "lib64", "libart.so"),
+        os.path.join(sysdir, "lib64", "libartpalette-system.so"),
+    ]
+    extra_todo = [p for p in art_roots if os.path.isfile(p)]
+    extra_seen = set()
+    while extra_todo:
+        f = extra_todo.pop()
+        if f in extra_seen: continue
+        extra_seen.add(f)
+        for n in needed(f):
+            p = resolve(n, os.path.dirname(f))
+            if p: extra_todo.append(p)
+            else: print("android_rootfs: missing art dep %s (needed by %s)" % (n, f), file=sys.stderr)
+    for f in extra_seen:
+        if f.endswith(".so"):
+            dst = os.path.join(out, "system", "lib64", os.path.basename(f))
+            if not os.path.exists(dst):
+                shutil.copy2(f, dst)
+    # Also provide the apex paths under /system/lib64 / /system/bin as some
+    # binaries resolve libraries through /system/lib64 (no apexd mount here).
+    for src in [os.path.join(art, "lib64"), os.path.join(i18n, "lib64")]:
+        if os.path.isdir(src):
+            for n in os.listdir(src):
+                if n.endswith(".so"):
+                    dst = os.path.join(out, "system", "lib64", n)
+                    if not os.path.exists(dst):
+                        shutil.copy2(os.path.join(src, n), dst)
+    for n in os.listdir(os.path.join(art, "bin")):
+        if os.path.isfile(os.path.join(art, "bin", n)):
+            shutil.copy2(os.path.join(art, "bin", n), os.path.join(out, "system", "bin", n))
+
+    for d in ["data/dalvik-cache/x86_64", "data/data", "data/misc", "data/local/tmp",
+              "data/system", "data/property", "data/app", "data/cache"]:
+        os.makedirs(os.path.join(out, d), exist_ok=True)
+
+    # ART's GetFirstMainlineFrameworkLibraryFilename requires
+    # DEX2OATBOOTCLASSPATH to be a strict *prefix* of BOOTCLASSPATH; the entry
+    # right after the prefix is the "mainline framework library" (framework.jar).
+    # init normally derives this from the APEX classpath files.
+    dex2oat_cp = ":".join([
+        "/apex/com.android.art/javalib/core-oj.jar",
+        "/apex/com.android.art/javalib/core-libart.jar",
+        "/apex/com.android.i18n/javalib/core-icu4j.jar",
+    ])
+    boot_cp = ":".join([dex2oat_cp,
+        "/system/framework/framework.jar",
+        "/system/framework/framework-graphics.jar",
+        "/system/framework/framework-location.jar",
+        "/system/framework/ext.jar",
+        "/system/framework/telephony-common.jar",
+        "/system/framework/voip-common.jar",
+        "/system/framework/ims-common.jar",
+    ])
+    sys_cp = "/system/framework/com.android.location.provider.jar:/system/framework/services.jar"
+    env_pairs = [
+        "ANDROID_DATA=/data",
+        "ANDROID_ROOT=/system",
+        "ANDROID_ART_ROOT=/apex/com.android.art",
+        "ANDROID_I18N_ROOT=/apex/com.android.i18n",
+        "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
+        "BOOTCLASSPATH=" + boot_cp,
+        "DEX2OATBOOTCLASSPATH=" + dex2oat_cp,
+        "SYSTEMSERVERCLASSPATH=" + sys_cp,
+        "STANDALONE_SYSTEMSERVER=true",
+    ]
+    open(os.path.join(out, "etc/cube/env"), "wb").write(
+        b"".join(p.encode() + b"\0" for p in env_pairs))
+    print("android_rootfs: ART framework payload installed")
+
 # Android property store + linker namespace config.
 import subprocess as _sp
 _props_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android_props.py")

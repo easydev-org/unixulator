@@ -451,6 +451,11 @@ def generate(rootfs, android_dir, extra_props=None):
     props.setdefault("ro.build.tags", "test-keys")
     props.setdefault("ro.zygote", "zygote64")
     props.setdefault("ro.arch", "x86_64")
+    props.setdefault("ro.product.cpu.abi", "x86_64")
+    props.setdefault("ro.product.cpu.abilist", "x86_64")
+    props.setdefault("ro.product.cpu.abilist64", "x86_64")
+    props.setdefault("ro.product.cpu.abilist32", "")
+    props.setdefault("ro.zygote", "zygote64")
     props.setdefault("ro.kernel.qemu", "1")
     props.setdefault("sys.powerctl", "")
     if extra_props:

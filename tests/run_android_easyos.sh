@@ -26,7 +26,7 @@ echo "[1/4] building imagefs_rs + linuxserver ($TGT)"
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/imagefs" "$IMAGEFS_SRC" 2>&1 | grep -E "^error" -A6 | head -20 || true
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 
-cp "$UNI/src/main.rs" "$UNI/src/vfs.rs" "$UNI/src/logd.rs" "$UNI/build.rs" "$OUT/w/"
+cp "$UNI/src/"*.rs "$UNI/build.rs" "$OUT/w/"
 cp "$UNI/Cargo.toml" "$UNI/Cargo.lock" "$OUT/w/" 2>/dev/null || true
 mkdir -p "$OUT/w/vdso" "$OUT/w/fastlib" "$OUT/w/.cargo"
 cp "$UNI/vdso/"* "$OUT/w/vdso/" 2>/dev/null || true
@@ -80,7 +80,7 @@ rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launc
 
 echo "[4/4] booting easyos KVM"
 LOG="$OUT/serial.log"
-timeout "$RUNTIMEOUT" qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 512M \
+timeout "$RUNTIMEOUT" qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m ${QEMU_MEM:-1024M} \
   -nographic -no-reboot -global virtio-mmio.force-legacy=false \
   -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 || true
 tr -d '\000\r' < "$LOG" | tail -30

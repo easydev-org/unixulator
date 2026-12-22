@@ -55,7 +55,7 @@ impl<T: Clone> Clone for Shared<T> {
 // sorted free list and coalescing; every allocation carries a 16-byte header
 // immediately before the returned pointer holding its block start and size,
 // so arbitrary power-of-two alignment is supported.
-const HEAP_SIZE: usize = 64 << 20;
+const HEAP_SIZE: usize = 192 << 20;
 #[repr(align(16))]
 struct HeapMem([u8; HEAP_SIZE]);
 static mut HEAP: HeapMem = HeapMem([0; HEAP_SIZE]);
@@ -490,6 +490,7 @@ include!("vfs.rs");
 include!("logd.rs");
 include!("binder.rs");
 include!("prop.rs");
+include!("ashmem.rs");
 
 // ---- Linux stat layout helper (x86_64) ----
 fn stat_mode(out: &mut [u8; 144], mode: u32, size: u64, ino: u64) {
@@ -694,7 +695,19 @@ static mut FRAME_POOL: Option<Vec<(usize, u64, bool)>> = None;
 fn frame_pool() -> &'static mut Vec<(usize, u64, bool)> {
     unsafe { if FRAME_POOL.is_none() { FRAME_POOL = Some(Vec::new()); } FRAME_POOL.as_mut().unwrap() }
 }
+/// Upper bound on the recycled-frame pool. Every live Frame cap occupies a
+/// CapTable slot in the kernel; letting the pool grow unbounded kept tens of
+/// thousands of caps alive and forced CapTable::grow_ovf to allocate a multi-MB
+/// contiguous block (see easy-os-kernel issue #26). Beyond the cap, release
+/// the Frame object and its cap slot.
+const FRAME_POOL_MAX: usize = 1024;
 fn free_frame(slot: usize, objid: u64) {
+    // Drop any server FRAME_MAP association so a later cap_delete is clean.
+    if frame_pool().len() >= FRAME_POOL_MAX {
+        fmap_forget(slot);
+        let _ = e::cap_delete(slot);
+        return;
+    }
     // Keep the server's FRAME_MAP of a pooled Frame alive: forgetting it costs
     // an UNMAP_FRAME invoke and reusing it costs a FRAME_MAP invoke per page.
     // The mapping is still valid for the pooled Frame; the VA is revalidated by
@@ -1343,36 +1356,62 @@ fn tf_store(p: &Proc, w: &[u64; 52]) {
 /// Build the initial Linux stack: argc/argv/envp/auxv at the top of the stack.
 /// Returns the initial rsp. Writes through `p`'s pages (which must include the
 /// stack pages).
+///
+/// Layout follows the Linux kernel's `create_elf_tables` (highest address
+/// first in memory):
+///   [strings: argv[0] NUL argv[1] NUL ... env[0] NUL ...]
+///   [AT_RANDOM 16 bytes][AT_PLATFORM "x86_64\0"]
+///   [auxv pairs][AT_NULL]
+///   [envp pointers][NULL]
+///   [argv pointers][NULL]
+///   [argc]  <- rsp
+/// String addresses MUST increase with the index: Android's app_process
+/// computes the argv block size as `argv[argc-1] + strlen + 1 - argv[0]` and
+/// passes it to memset; a reversed layout makes that a huge size_t (kernel
+/// issue #26 was triggered by the resulting multi-page zero fill).
 fn build_initial_stack(p: &mut Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[Vec<u8>], auxv: &[(u64, u64)]) -> u64 {
-    let mut sp = (stack_top - 16) & !0xfu64;
+    // --- string block, laid out at the top of the stack in ascending order ---
     let mut str_ptrs: Vec<u64> = Vec::new();
-    for a in argv {
-        let mut s = a.clone(); s.push(0);
-        sp -= s.len() as u64;
-        sp &= !0x7u64;
-        gwrite(p, sp, &s);
-        str_ptrs.push(sp);
-    }
     let mut env_ptrs: Vec<u64> = Vec::new();
-    for e in envp {
-        let mut s = e.clone(); s.push(0);
-        sp -= s.len() as u64;
-        sp &= !0x7u64;
-        gwrite(p, sp, &s);
-        env_ptrs.push(sp);
+    // Lay out: argv strings, envp strings, AT_RANDOM, AT_PLATFORM.
+    let mut strings: Vec<u8> = Vec::new();
+    for a in argv {
+        str_ptrs.push(0); // placeholder, fixed below
+        strings.extend_from_slice(a);
+        strings.push(0);
     }
-    // AT_RANDOM 16 bytes
-    sp -= 16; sp &= !0xfu64;
-    let rand_va = sp;
-    let mut seed: u64 = 0x9e3779b97f4a7c15 ^ sp ^ mono_ms();
-    let mut rb = [0u8; 16];
-    for i in 0..16 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; rb[i] = seed as u8; }
-    gwrite(p, rand_va, &rb);
-    // AT_PLATFORM "x86_64\0"
-    let plat = b"x86_64\0";
-    sp -= plat.len() as u64; sp &= !0x7u64;
-    let plat_va = sp;
-    gwrite(p, plat_va, plat);
+    for e in envp {
+        env_ptrs.push(0);
+        strings.extend_from_slice(e);
+        strings.push(0);
+    }
+    // AT_RANDOM: 16 random bytes, aligned to 16.
+    while strings.len() % 16 != 0 { strings.push(0); }
+    let rand_off = strings.len();
+    let mut seed: u64 = 0x9e3779b97f4a7c15 ^ stack_top ^ mono_ms();
+    for _ in 0..16 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; strings.push(seed as u8); }
+    // AT_PLATFORM "x86_64\0", 8-aligned.
+    while strings.len() % 8 != 0 { strings.push(0); }
+    let plat_off = strings.len();
+    strings.extend_from_slice(b"x86_64\0");
+
+    let mut sp = (stack_top - 16) & !0xfu64;
+    sp -= strings.len() as u64;
+    sp &= !0xfu64;
+    let str_base = sp;
+    gwrite(p, str_base, &strings);
+    // Recompute the pointers now that str_base is known.
+    let mut cur = str_base;
+    for (i, a) in argv.iter().enumerate() {
+        str_ptrs[i] = cur;
+        cur += a.len() as u64 + 1;
+    }
+    for (i, e) in envp.iter().enumerate() {
+        env_ptrs[i] = cur;
+        cur += e.len() as u64 + 1;
+    }
+    let rand_va = str_base + rand_off as u64;
+    let plat_va = str_base + plat_off as u64;
     let execfn_va = str_ptrs.first().copied().unwrap_or(plat_va);
 
     let mut entries: Vec<(u64, u64)> = auxv.to_vec();
@@ -1386,8 +1425,9 @@ fn build_initial_stack(p: &mut Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[V
     entries.push((8, 0));           // AT_FLAGS
     entries.push((0, 0));           // AT_NULL
 
-    // Push auxv (highest of the block), then envp ptrs + NULL, argv NULL,
-    // argv ptrs, argc.
+    // Below the string block: auxv, envp ptrs, argv ptrs, argc (all descending).
+    sp &= !0x7u64;
+    sp -= 8;
     let mut i = entries.len();
     while i > 0 {
         i -= 1;
@@ -1395,7 +1435,6 @@ fn build_initial_stack(p: &mut Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[V
         sp -= 8; gwrite(p, sp, &v.to_le_bytes());
         sp -= 8; gwrite(p, sp, &k.to_le_bytes());
     }
-    let aux_lo = sp;
     sp -= 8; gwrite(p, sp, &0u64.to_le_bytes()); // envp NULL
     let mut j = env_ptrs.len();
     while j > 0 {
@@ -1409,41 +1448,8 @@ fn build_initial_stack(p: &mut Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[V
         sp -= 8; gwrite(p, sp, &str_ptrs[k2].to_le_bytes());
     }
     sp -= 8; gwrite(p, sp, &(str_ptrs.len() as u64).to_le_bytes()); // argc
-    let block_lo = sp;
-    let block_hi = aux_lo + entries.len() as u64 * 16;
-    // SysV: rsp at entry is 16-byte aligned at the argc slot.
-    if sp % 16 != 0 {
-        let n = ((block_hi - block_lo) / 8) as usize;
-        let mut buf = alloc::vec![0u8; n * 8];
-        gread(p, block_lo, &mut buf);
-        let mut newbuf = alloc::vec![0u8; n * 8 + 8];
-        newbuf[..n * 8].copy_from_slice(&buf);
-        gwrite(p, block_lo - 8, &newbuf);
-        // fix pointers that point INTO the moved block (helper fn, not closure,
-        // so the &mut Proc borrow does not conflict)
-        fn fix_ptr(p: &mut Proc, block_lo: u64, block_hi: u64, idx: usize) {
-            let a = block_lo - 8 + idx as u64 * 8;
-            let mut b = [0u8; 8];
-            gread(p, a, &mut b);
-            let v = u64::from_le_bytes(b);
-            if v >= block_lo && v < block_hi { gwrite(p, a, &(v - 8).to_le_bytes()); }
-        }
-        let argc = str_ptrs.len();
-        for k in 0..argc { fix_ptr(p, block_lo, block_hi, 1 + k); }
-        // envp starts after argv[argc] NULL; skip its NULL terminator too.
-        let env_base = 1 + argc + 1;
-        let envc = env_ptrs.len();
-        for k in 0..envc { fix_ptr(p, block_lo, block_hi, env_base + k); }
-        let aux_base = env_base + envc + 1;
-        for k in 0..entries.len() {
-            let key_idx = aux_base + k * 2;
-            let mut kb = [0u8; 8];
-            gread(p, block_lo - 8 + key_idx as u64 * 8, &mut kb);
-            let key = u64::from_le_bytes(kb);
-            if key == 25 || key == 15 || key == 31 { fix_ptr(p, block_lo, block_hi, key_idx + 1); }
-        }
-        sp = block_lo - 8;
-    }
+    // SysV: rsp at entry is 16-byte aligned (argc slot).
+    if sp % 16 != 0 { sp -= 8; }
     sp
 }
 
@@ -1973,15 +1979,23 @@ struct ShmFile {
     pages: BTreeMap<u64, usize>, // page index -> Frame cap slot (owned by this object)
     path: Option<Vec<u8>>,       // Some for /dev/shm/<name> (unlink removes it)
     refs: u32,                   // open fds + mappings
+    ashmem: bool,                // opened via /dev/ashmem (char device, size via ioctl)
+    name: Vec<u8>,               // ASHMEM_SET_NAME / memfd name
+    prot_mask: u32,              // ASHMEM_SET_PROT_MASK
+    seals: u32,                  // memfd F_ADD_SEALS
 }
 static mut SHM_FILES: Option<Vec<Option<ShmFile>>> = None;
 fn shm_files() -> &'static mut Vec<Option<ShmFile>> {
     unsafe { if SHM_FILES.is_none() { SHM_FILES = Some(Vec::new()); } SHM_FILES.as_mut().unwrap() }
 }
 fn shm_create(size: usize, path: Option<Vec<u8>>) -> Option<usize> {
+    shm_create_ex(size, path, false)
+}
+fn shm_create_ex(size: usize, path: Option<Vec<u8>>, ashmem: bool) -> Option<usize> {
     let sf = shm_files();
     let id = sf.len();
-    sf.push(Some(ShmFile { size, pages: BTreeMap::new(), path, refs: 1 }));
+    sf.push(Some(ShmFile { size, pages: BTreeMap::new(), path, refs: 1,
+        ashmem, name: Vec::new(), prot_mask: 3, seals: 0 }));
     Some(id)
 }
 fn shm_find_path(path: &[u8]) -> Option<usize> {
@@ -2630,6 +2644,53 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let raw = gread_cstr(p, ptr, 256);
             let path = resolve_at(p, dirfd, &raw);
             let path = match path { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            // /proc/self/maps: synthesized from the process VMAs (bionic's
+            // pthread_getattr_np scans it for the stack range, and ART's
+            // unwinder/profiler read it).
+            if path == b"/proc/self/maps" || (path.starts_with(b"/proc/") && path.ends_with(b"/maps")) {
+                let mut m: Vec<u8> = Vec::new();
+                let hx = |v: u64, out: &mut Vec<u8>| {
+                    let h = b"0123456789abcdef";
+                    let mut started = false;
+                    for i in (0..16).rev() {
+                        let d = ((v >> (i * 4)) & 0xf) as u8;
+                        if d != 0 || started || i == 0 { started = true; out.push(h[d as usize]); }
+                    }
+                };
+                for v in p.vmas.iter() {
+                    hx(v.start, &mut m); m.push(b'-'); hx(v.end, &mut m);
+                    m.push(b' ');
+                    // perms: rwxp from the VMA rights
+                    m.push(if v.rights & P_READ != 0 { b'r' } else { b'-' });
+                    m.push(if v.rights & P_WRITE != 0 { b'w' } else { b'-' });
+                    m.push(if v.rights & P_EXEC != 0 { b'x' } else { b'-' });
+                    m.push(b'p');
+                    m.extend_from_slice(b" 00000000 00:00 0 ");
+                    match v.backing {
+                        Backing::Rootfs { idx: Some(i), .. } => {
+                            let vf = vfs();
+                            if i < vf.nodes.len() { m.extend_from_slice(&vf.nodes[i].path.clone()); }
+                        }
+                        Backing::Anon => {
+                            // bionic's pthread_getattr_np looks for the stack
+                            // mapping: it scans /proc/self/maps for the line
+                            // containing sp and requires the [stack] name.
+                            if v.end == 0x80_2000_0000u64 { m.extend_from_slice(b"[stack]"); }
+                            else { m.extend_from_slice(b"[anon]"); }
+                        }
+                        Backing::Fb => { m.extend_from_slice(b"[anon]"); }
+                        Backing::Shm { .. } => { m.extend_from_slice(b"[shm]"); }
+                        Backing::Rootfs { idx: None, .. } => { m.extend_from_slice(b"[guest]"); }
+                    }
+                    m.push(b'\n');
+                }
+                let node = vfs().create_upper(&path, KIND_FILE, m, 0o100444);
+                let mut fd = 3i32;
+                while p.fds.contains_key(&fd) { fd += 1; }
+                p.fds.insert(fd, Fd { file: node, pos: 0, is_dir: false, is_dev: 0, flags: (flags as u32) & 0x80800 });
+                ret = fd as i64;
+                return Some(ret);
+            }
             match fs_open(&path, flags) {
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
@@ -2641,6 +2702,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let tgid = if p.is_thread { p.group_id } else { p.pid };
                         binder_id = binder_open(tgid);
                         is_dev = 15;
+                    }
+                    let mut ashmem_id = usize::MAX;
+                    if path == b"/dev/ashmem" || path.starts_with(b"/dev/ashmem") {
+                        // libcutils builds /dev/ashmem<boot_id> and falls back to
+                        // /dev/ashmem; both open a fresh ashmem region.
+                        ashmem_id = match ashmem_create() { Some(i) => i, None => usize::MAX };
+                        if ashmem_id != usize::MAX { is_dev = 14; }
                     }
                     let mut shm_id = 0usize;
                     if path.starts_with(b"/dev/shm/") {
@@ -2660,7 +2728,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // allocate lowest free fd >= 3
                     let mut fd = 3i32;
                     while p.fds.contains_key(&fd) { fd += 1; }
-                    let file_field = if is_dev == 14 { shm_id } else if is_dev == 15 { binder_id } else { file };
+                    let file_field = if ashmem_id != usize::MAX { ashmem_id } else if is_dev == 14 { shm_id } else if is_dev == 15 { binder_id } else { file };
                     p.fds.insert(fd, Fd { file: file_field, pos: 0, is_dir, is_dev, flags: (flags as u32) & 0x80800 });
                     ret = fd as i64;
                 }
@@ -2758,7 +2826,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some((id, _)) = fd_pipe_end(&f) {
                         let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
                         stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
-                    } else if f.is_dev == 7 || f.is_dev == 8 || (f.is_dev >= 11 && f.is_dev <= 14) {
+                    } else if f.is_dev == 14 {
+                        let ok = shm_fstat(&f, &mut st); if ok { Ok(()) } else { Err(-9) }
+                    } else if f.is_dev == 7 || f.is_dev == 8 || (f.is_dev >= 11 && f.is_dev <= 13) {
                         stat_mode(&mut st, 0o140777, 0, 700 + fd as u64); Ok(())
                     } else { fs_fstat(f.file, &mut st) }
                 } else { Err(-9) }
@@ -2773,6 +2843,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some((id, _)) = fd_pipe_end(&f) {
                         let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
                         stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else if f.is_dev == 14 {
+                        let ok = shm_fstat(&f, &mut st); if ok { Ok(()) } else { Err(-9) }
                     } else { fs_fstat(f.file, &mut st) }
                 } else { Err(-9) };
                     if r.is_ok() { gwrite(p, a[2], &st); }
@@ -2801,6 +2873,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some((id, _)) = fd_pipe_end(&f) {
                         let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
                         stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else if f.is_dev == 14 {
+                        let ok = shm_fstat(&f, &mut st); if ok { Ok(()) } else { Err(-9) }
                     } else { fs_fstat(f.file, &mut st) }
                 } else { Err(-9) }
             } else {
@@ -2877,10 +2951,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = -17; // EEXIST
                 return Some(ret);
             }
+            // easyos user space starts at USER_BASE (0x80_0000_0000); lower
+            // addresses are the kernel identity map and cannot be mapped into
+            // a guest.  Ignore low hints (ART's compressed-pointer space asks
+            // for 0x10000000 by hint) and fall back to the allocator.
+            const USER_VA_FLOOR: u64 = 0x80_0000_0000;
+            if (fixed || fixed_noreplace) && addr != 0 && addr < USER_VA_FLOOR {
+                ret = -22; // EINVAL: cannot MAP_FIXED into kernel space
+                return Some(ret);
+            }
             let base = if (fixed || fixed_noreplace) && addr != 0 { addr & !0xfff } else {
-                // Non-fixed: honour a free page-aligned hint, else allocate
-                // from mmap_next, skipping over any existing mapping.
-                let mut b = if addr != 0 && addr & 0xfff == 0 && !overlaps(p, addr, addr + len) { addr } else { p.mmap_next };
+                // Non-fixed: honour a free page-aligned hint (only in user space),
+                // else allocate from mmap_next, skipping over any existing mapping.
+                let mut b = if addr >= USER_VA_FLOOR && addr & 0xfff == 0 && !overlaps(p, addr, addr + len) { addr } else { p.mmap_next };
                 while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
                 b
             };
@@ -3023,57 +3106,113 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let newsz = (a[2] + 0xfff) & !0xfff; let flags = a[3]; let newaddr = a[4];
             let mremap_fixed = flags & 2 != 0; // MREMAP_FIXED
             let mremap_maymove = flags & 1 != 0; // MREMAP_MAYMOVE
-            if newsz == 0 { ret = -22; return Some(ret); }
-            if newsz <= oldsz {
-                if oldsz > newsz { remove_vmas(p, old + newsz, old + oldsz); }
+            if newsz == 0 || oldsz == 0 { ret = -22; return Some(ret); }
+            if newsz <= oldsz && !mremap_fixed {
+                if oldsz > newsz {
+                    remove_vmas(p, old + newsz, old + oldsz);
+                    let victims: Vec<u64> = p.pages.keys().copied()
+                        .filter(|&va| va >= old + newsz && va < old + oldsz).collect();
+                    for va in victims { remove_page(p, va); }
+                }
                 ret = old as i64;
                 return Some(ret);
             }
             let overlaps = |p: &Proc, s: u64, e: u64| -> bool {
                 p.vmas.iter().any(|v| v.start < e && v.end > s) ||
-                p.pages.range(s..e).next().is_some()
+                p.pages.range(s..e).next().is_some() ||
+                p.huge.iter().any(|(&hb, _)| hb < e && hb + 0x20_0000 > s)
             };
-            let mut dst = if mremap_fixed && newaddr != 0 { newaddr & !0xfff } else { 0u64 };
-            if dst == 0 {
+            // Growing: try to extend in place first (the delta range must be
+            // free); otherwise MREMAP_MAYMOVE / MREMAP_FIXED relocates the whole
+            // mapping to a region that fits the full new size.
+            let mut dst = old;
+            let mut in_place = false;
+            if !mremap_fixed && newsz > oldsz && !overlaps(p, old + oldsz, old + newsz) {
+                in_place = true;
+            } else if !mremap_fixed && newsz <= oldsz {
+                in_place = true;
+            } else if mremap_fixed && newaddr != 0 {
+                dst = newaddr & !0xfff;
+            } else if mremap_maymove {
+                // Find a free range of newsz bytes.
                 let mut b = old + oldsz;
-                while overlaps(p, b, b + (newsz - oldsz)) { b = (b + newsz + 0x1000) & !0xfff; }
+                while overlaps(p, b, b + newsz) { b = (b + newsz + 0x1000) & !0xfff; }
                 dst = b;
-            } else if dst != old && overlaps(p, dst, dst + (newsz - oldsz)) {
-                ret = -17; return Some(ret);
-            }
-            if dst == old {
-                if let Some(v) = p.vmas.iter_mut().find(|v| v.start <= old && v.end >= old + oldsz) { v.end = old + newsz; }
-                else { push_vma(p, Vma { start: old, end: old + newsz, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon }); }
-                ret = old as i64;
-            } else if !mremap_maymove && !mremap_fixed {
-                ret = -12;
             } else {
-                let old_vmas: Vec<Vma> = p.vmas.iter().filter(|v| v.end > old && v.start < old + oldsz).cloned().collect();
-                remove_vmas(p, old, old + oldsz);
-                for v in old_vmas {
-                    let s2 = dst + (v.start.saturating_sub(old));
-                    let e2 = s2 + (v.end - v.start);
-                    push_vma(p, Vma { start: s2, end: e2, rights: v.rights, backing: v.backing });
-                }
-                // Move materialised pages: keep the same Frames, map them at the
-                // new VA and drop the old mapping (contents are preserved).
-                let victims: Vec<(u64, Page)> = p.pages.iter()
-                    .filter(|(&va, _)| va >= old && va < old + oldsz)
-                    .map(|(&va, &pg)| (va, pg)).collect();
-                for (va, pg) in &victims { let _ = e::vspace_unmap_va(p.vspace, *va); }
-                for (va, pg) in &victims { p.pages.remove(va); }
-                for (va, pg) in victims {
-                    let nva = dst + (va - old);
-                    let mut rights = P_READ | P_USER;
-                    if let Some(v) = p.vmas.iter().find(|v| v.start <= nva && v.end > nva) { rights = v.rights; }
-                    if e::vspace_map_rights(p.vspace, pg.slot, nva, rights) {
-                        p.pages.insert(nva, pg);
-                    } else {
-                        release_page(&pg);
-                    }
-                }
-                ret = dst as i64;
+                ret = -12; // ENOMEM (cannot grow in place, no MAYMOVE)
+                return Some(ret);
             }
+            if in_place {
+                if let Some(v) = p.vmas.iter_mut().find(|v| v.start <= old && v.end >= old + oldsz) {
+                    v.end = old + newsz;
+                } else {
+                    push_vma(p, Vma { start: old, end: old + newsz, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon });
+                }
+                if newsz < oldsz {
+                    remove_vmas(p, old + newsz, old + oldsz);
+                    let victims: Vec<u64> = p.pages.keys().copied()
+                        .filter(|&va| va >= old + newsz && va < old + oldsz).collect();
+                    for va in victims { remove_page(p, va); }
+                }
+                ret = old as i64;
+                return Some(ret);
+            }
+            // Relocate: MREMAP_FIXED unmaps the destination range first.
+            if mremap_fixed {
+                let victims: Vec<u64> = p.pages.keys().copied()
+                    .filter(|&va| va >= dst && va < dst + newsz).collect();
+                for va in victims { remove_page(p, va); }
+                let hbases: Vec<u64> = p.huge.keys().copied()
+                    .filter(|&hb| hb < dst + newsz && hb + 0x20_0000 > dst).collect();
+                for hb in hbases {
+                    if hb >= dst && hb + 0x20_0000 <= dst + newsz {
+                        if let Some(hp) = p.huge.remove(&hb) {
+                            let _ = e::vspace_unmap_va(p.vspace, hb);
+                            let rf = frame_refs();
+                            let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+                            if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+                            else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+                        }
+                    } else { let _ = split_huge_page(p, hb); }
+                }
+                remove_vmas(p, dst, dst + newsz);
+            }
+            let old_vmas: Vec<Vma> = p.vmas.iter().filter(|v| v.end > old && v.start < old + oldsz).cloned().collect();
+            remove_vmas(p, old, old + oldsz);
+            // Move materialised pages (split huge pages first so contents survive).
+            let mut hbs: Vec<u64> = p.huge.keys().copied()
+                .filter(|&hb| hb < old + oldsz && hb + 0x20_0000 > old).collect();
+            hbs.sort();
+            for hb in hbs { let _ = split_huge_page(p, hb); }
+            let victims: Vec<(u64, Page)> = p.pages.iter()
+                .filter(|(&va, _)| va >= old && va < old + oldsz)
+                .map(|(&va, &pg)| (va, pg)).collect();
+            for (va, pg) in &victims { let _ = e::vspace_unmap_va(p.vspace, *va); }
+            for (va, pg) in &victims { p.pages.remove(va); }
+            for v in old_vmas {
+                let s2 = dst + (v.start.saturating_sub(old));
+                let e2 = s2 + (v.end - v.start);
+                push_vma(p, Vma { start: s2, end: e2, rights: v.rights, backing: v.backing });
+            }
+            // Extend the moved last VMA over any grown tail pages.
+            if newsz > oldsz {
+                if let Some(v) = p.vmas.iter_mut().find(|v| v.start <= dst + oldsz - 0x1000 && v.end >= dst + oldsz) {
+                    v.end = dst + newsz;
+                } else {
+                    push_vma(p, Vma { start: dst + oldsz, end: dst + newsz, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon });
+                }
+            }
+            for (va, pg) in victims {
+                let nva = dst + (va - old);
+                let mut rights = P_READ | P_USER;
+                if let Some(v) = p.vmas.iter().find(|v| v.start <= nva && v.end > nva) { rights = v.rights; }
+                if e::vspace_map_rights(p.vspace, pg.slot, nva, rights) {
+                    p.pages.insert(nva, pg);
+                } else {
+                    release_page(&pg);
+                }
+            }
+            ret = dst as i64;
         }
         12 => { // brk(nva)
             let nva = a[0];
@@ -3568,6 +3707,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         319 => { // memfd_create(name, flags): anonymous shm object fd
             let id = match shm_create(0, None) { Some(i) => i, None => { ret = -12; return Some(ret); } };
+            let mname = gread_cstr(p, a[0], 64);
+            if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.name = mname; }
             let mut fd = 3i32;
             while p.fds.contains_key(&fd) { fd += 1; }
             let flags = if a[1] & 1 != 0 { 0x80000u32 } else { 0 }; // MFD_CLOEXEC
@@ -3709,6 +3850,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if dev_fd == 15 {
                 let bid = p.fds.get(&(a[0] as i32)).map(|f| f.file).unwrap_or(0);
                 ret = binder_ioctl_one(p, bid, req, a[2]);
+            } else if dev_fd == 14 {
+                let sid = p.fds.get(&(a[0] as i32)).map(|f| f.file).unwrap_or(0);
+                ret = ashmem_ioctl(p, sid, req, a[2]);
             } else if dev_fd == 9 || dev_fd == 10 {
                 ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
             } else if is_fb_fd {
@@ -3736,6 +3880,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 2 => { if let Some(f) = p.fds.get_mut(&fd) { if a[2] as u32 & 1 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; } } ret = 0; } // F_SETFD
                 3 => { ret = p.fds.get(&fd).map(|f| (f.flags as i64) | 2).unwrap_or(0); } // F_GETFL
                 4 => { if let Some(f) = p.fds.get_mut(&fd) { f.flags = (a[2] as u32) & 0x80800; } ret = 0; } // F_SETFL
+                1033 | 1034 => { // F_ADD_SEALS / F_GET_SEALS (memfd)
+                    ret = match p.fds.get(&fd).copied() {
+                        Some(f) if f.is_dev == 14 => shm_fcntl_seals(f.file, cmd, a[2]),
+                        _ => -25,
+                    };
+                }
                 0 | 1030 => { // F_DUPFD / F_DUPFD_CLOEXEC
                     if let Some(f) = p.fds.get(&fd).copied() {
                         let minfd = if a[2] < 3 { 3 } else { a[2] as i32 };
@@ -4624,6 +4774,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = match opt { 23 => 1, _ => 0 };
         }
         95 => { ret = 0o022; } // umask
+        92 | 94 | 260 => { ret = 0; } // chown / lchown / fchownat: accept
         86 => { // link(oldpath, newpath)
             let oldraw = gread_cstr(p, a[0], 256); let newraw = gread_cstr(p, a[1], 256);
             let op = resolve_at(p, 0xffff_ffff, &oldraw); let np = resolve_at(p, 0xffff_ffff, &newraw);

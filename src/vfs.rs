@@ -686,7 +686,7 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let v = vfs();
     if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0"
         || path == b"/dev/input/event0" || path == b"/dev/input/event1" || path == b"/dev/binder"
-        || path == b"/dev/kmsg" {
+        || path == b"/dev/kmsg" || path == b"/dev/ashmem" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
@@ -787,6 +787,7 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
             b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
             b"version" => Some(b"Linux version 6.1.0 (easyos) #1 SMP\n".to_vec()),
+            b"sys/kernel/random/boot_id" => Some(b"12345678-1234-1234-1234-123456789abc\n".to_vec()),
             _ => None,
         };
     }
@@ -807,10 +808,27 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             Some(s)
         }
         b"stat" => {
-            s.extend_from_slice(&argv0); s.extend_from_slice(b" (proc) R 0 ");
-            num_bytes(pid, &mut s); s.push(b' ');
-            num_bytes(pid, &mut s);
-            s.extend_from_slice(b" 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n");
+            // /proc/<pid>/stat (proc(5), fields 1..52). Bionic's
+            // __find_main_stack_limits sscanf()s " %*c" (state) + 5 %*d + 7 %*u
+            // + 6 %*d + 2 %*u + %*d + 3 %*u, then the 28th field (startstack),
+            // and requires a /proc/self/maps range containing startstack.
+            s.extend_from_slice(&argv0); s.extend_from_slice(b" (proc) R ");
+            num_bytes(ppid, &mut s); s.push(b' ');   // 4 ppid
+            num_bytes(pid, &mut s); s.push(b' ');    // 5 pgrp
+            num_bytes(pid, &mut s); s.push(b' ');    // 6 session
+            // 7 tty_nr, 8 tpgid, 9 flags, 10..13 faults (4), 14..16 utime/stime/cutime
+            s.extend_from_slice(b"0 0 0 0 0 0 0 0 0 0 ");
+            // 17 cstime, 18 priority, 19 nice, 20 num_threads, 21 itrealvalue, 22 starttime
+            s.extend_from_slice(b"0 20 0 1 0 0 ");
+            // 23 vsize, 24 rss, 25 rsslim, 26 startcode, 27 endcode
+            s.extend_from_slice(b"0 0 0 0 0 ");
+            // 28 startstack: an address inside the stack VMA [0x80_1ffc_0000, 0x80_2000_0000)
+            num_bytes(0x80_1ffc_0000u64, &mut s); s.push(b' ');
+            // 29..52: kstkesp kstkeip signal blocked sigignore sigcatch wchan
+            // nswap cnswap exit_signal processor rt_priority policy delayacct
+            // guest_time cguest_time start_data end_data start_brk arg_start
+            // arg_end env_start env_end exit_code
+            s.extend_from_slice(b"0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
             Some(s)
         }
         b"cmdline" => {
@@ -890,6 +908,7 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     mkfile(v, b"/dev/input/event1", b"");
     mkfile(v, b"/dev/binder", b"");
     mkfile(v, b"/dev/kmsg", b"");
+    mkfile(v, b"/dev/ashmem", b"");
     // kmsgd control node (liblog's KernelLogger writes here via a local socket).
     mkdir(v, b"/dev/socket");
     mkfile(v, b"/dev/socket/kmsgd", b"");
