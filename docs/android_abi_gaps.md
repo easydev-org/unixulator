@@ -98,3 +98,21 @@ and runs the guest through the same v2 mechanism emulation used by easyos.
 7. **properties writability**: the generated property store is read-only;
    `__system_property_set` in guest processes would need a writable overlay
    (memfd-backed area) and a property service.
+
+## easyos (QEMU/KVM) verification
+
+`tests/run_android_easyos.sh` builds `imagefs_rs` and `linuxserver` for
+`x86_64-unknown-none` (using the `x86_64-unknown-none` rust-std target), packs
+the Android rootfs and boots the easyos microkernel under QEMU/KVM with the
+launcher as the PVH initrd module. The same Android binaries that pass on
+base-linux also pass on easyos:
+
+| binary | result |
+|---|---|
+| `linker64 toybox echo ANDROID_EASYOS_OK` | PASS |
+| `linker64 getprop ro.build.version.sdk` (EXPECT=`^35$`) | PASS (`35`) |
+| `linker64 logcat -g` (EXPECT=`ring buffer`) | PASS (ring buffer sizes) |
+
+Prerequisites in the dev container: `rustup target add x86_64-unknown-none`
+(or a rust-std package for that target), `qemu-system-x86_64` with KVM, and
+the kernel at `easy-os-kernel/build/kernel.elf`. No kernel changes were needed.
