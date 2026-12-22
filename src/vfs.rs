@@ -152,6 +152,61 @@ fn vfs() -> &'static mut Vfs {
     unsafe { VFS.as_mut().unwrap() }
 }
 
+// ---- lower-layer caches ----
+// The lower layer (imagefs session) is immutable for the lifetime of the
+// server, so every metadata lookup / readdir / readlink answer can be cached
+// forever. GTK applications probe tens of thousands of paths during startup
+// (icon themes, mime types, .desktop files, fontconfig, XDG dirs) and most of
+// them do not exist; without a negative cache every probe becomes a
+// synchronous fs-session round-trip and cold start takes minutes.
+#[derive(Clone, Copy)]
+struct CachedStat { k: u8, sz: u64, err: i64 }
+static mut LOWER_STAT: Option<BTreeMap<Vec<u8>, CachedStat>> = None;
+static mut LOWER_READDIR: Option<BTreeMap<Vec<u8>, (i64, Vec<(u8, Vec<u8>)>)>> = None;
+static mut LOWER_READLINK: Option<BTreeMap<Vec<u8>, (i64, Vec<u8>)>> = None;
+
+fn lower_stat_cache() -> &'static mut BTreeMap<Vec<u8>, CachedStat> {
+    unsafe { if LOWER_STAT.is_none() { LOWER_STAT = Some(BTreeMap::new()); } LOWER_STAT.as_mut().unwrap() }
+}
+fn lower_readdir_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<(u8, Vec<u8>)>)> {
+    unsafe { if LOWER_READDIR.is_none() { LOWER_READDIR = Some(BTreeMap::new()); } LOWER_READDIR.as_mut().unwrap() }
+}
+fn lower_readlink_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<u8>)> {
+    unsafe { if LOWER_READLINK.is_none() { LOWER_READLINK = Some(BTreeMap::new()); } LOWER_READLINK.as_mut().unwrap() }
+}
+
+/// Small read cache for lazy lower files: dynamic libraries and ELF segments
+/// are loaded page by page through `read_at`; caching 64 KiB-aligned chunks
+/// turns 16 fs-session round-trips into one. FIFO eviction bounds it to
+/// 96 chunks (6 MiB).
+const READ_CACHE_CHUNK: usize = 64 * 1024;
+const READ_CACHE_MAX: usize = 96;
+struct ReadChunk { path: Vec<u8>, chunk: u64, data: Vec<u8> }
+static mut READ_CACHE: Option<Vec<ReadChunk>> = None;
+static mut READ_CACHE_HEAD: usize = 0;
+fn read_cache() -> &'static mut Vec<ReadChunk> {
+    unsafe { if READ_CACHE.is_none() { READ_CACHE = Some(Vec::new()); } READ_CACHE.as_mut().unwrap() }
+}
+fn read_cache_get(path: &[u8], chunk: u64) -> Option<Vec<u8>> {
+    let c = read_cache();
+    for e in c.iter() {
+        if e.chunk == chunk && e.path.as_slice() == path { return Some(e.data.clone()); }
+    }
+    None
+}
+fn read_cache_put(path: &[u8], chunk: u64, data: Vec<u8>) {
+    let c = read_cache();
+    if c.len() >= READ_CACHE_MAX {
+        unsafe {
+            let idx = if READ_CACHE_HEAD < c.len() { READ_CACHE_HEAD } else { 0 };
+            READ_CACHE_HEAD = (idx + 1) % READ_CACHE_MAX;
+            c[idx] = ReadChunk { path: path.to_vec(), chunk, data };
+        }
+    } else {
+        c.push(ReadChunk { path: path.to_vec(), chunk, data });
+    }
+}
+
 fn path_parent(path: &[u8]) -> Vec<u8> {
     if path.len() <= 1 { return b"/".to_vec(); }
     match path.iter().rposition(|&c| c == b'/') {
@@ -231,7 +286,19 @@ impl Vfs {
                 Some((k, d)) => Ok((*k, if *k == KIND_FILE { d.len() as u64 } else { 0 })),
                 None => Err(-2),
             },
-            Lower::Session(c) => c.stat(path),
+            Lower::Session(c) => {
+                if let Some(&e) = lower_stat_cache().get(path) {
+                    if e.err != 0 { return Err(e.err); }
+                    return Ok((e.k, e.sz));
+                }
+                let r = c.stat(path);
+                let e = match r {
+                    Ok((k, sz)) => CachedStat { k, sz, err: 0 },
+                    Err(err) => CachedStat { k: 0, sz: 0, err },
+                };
+                lower_stat_cache().insert(path.to_vec(), e);
+                r
+            }
         }
     }
     fn lower_read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
@@ -266,7 +333,18 @@ impl Vfs {
                 }
                 Ok(out)
             }
-            Lower::Session(c) => c.readdir(path),
+            Lower::Session(c) => {
+                if let Some((err, ents)) = lower_readdir_cache().get(path) {
+                    if *err != 0 { return Err(*err); }
+                    return Ok(ents.clone());
+                }
+                let r = c.readdir(path);
+                match &r {
+                    Ok(ents) => { lower_readdir_cache().insert(path.to_vec(), (0, ents.clone())); }
+                    Err(e) => { lower_readdir_cache().insert(path.to_vec(), (*e, Vec::new())); }
+                }
+                r
+            }
         }
     }
     fn lower_readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
@@ -277,7 +355,18 @@ impl Vfs {
                 Some(_) => Err(-22),
                 None => Err(-2),
             },
-            Lower::Session(c) => c.readlink(path),
+            Lower::Session(c) => {
+                if let Some((err, tgt)) = lower_readlink_cache().get(path) {
+                    if *err != 0 { return Err(*err); }
+                    return Ok(tgt.clone());
+                }
+                let r = c.readlink(path);
+                match &r {
+                    Ok(t) => { lower_readlink_cache().insert(path.to_vec(), (0, t.clone())); }
+                    Err(e) => { lower_readlink_cache().insert(path.to_vec(), (*e, Vec::new())); }
+                }
+                r
+            }
         }
     }
 
@@ -392,12 +481,41 @@ impl Vfs {
             let end = core::cmp::min(d.len(), off.saturating_add(len));
             return Ok(d[off..end].to_vec());
         }
-        // lazy lower file: read the requested chunk from the fs session
+        // lazy lower file: read through the 64 KiB chunk cache
         let size = n.lazy_size as usize;
         if off >= size { return Ok(Vec::new()); }
         let want = core::cmp::min(len, size - off);
         match &self.lower {
-            Lower::Session(c) => c.read_at(&n.path, off as u64, want as usize),
+            Lower::Session(c) => {
+                let mut out = Vec::with_capacity(want);
+                let mut cur = off;
+                let end = off + want;
+                while cur < end {
+                    let ci = (cur / READ_CACHE_CHUNK) as u64;
+                    let coff = ci as usize * READ_CACHE_CHUNK;
+                    let clen = core::cmp::min(READ_CACHE_CHUNK, size.saturating_sub(coff));
+                    if read_cache_get(&n.path, ci).is_none() {
+                        let x = c.read_at(&n.path, coff as u64, clen)?;
+                        read_cache_put(&n.path, ci, x);
+                    }
+                    // Copy straight out of the cache (no per-call 64 KiB clone).
+                    let cache = read_cache();
+                    let inside = cur - coff;
+                    let mut got = 0usize;
+                    for e in cache.iter() {
+                        if e.chunk == ci && e.path.as_slice() == n.path.as_slice() {
+                            if inside >= e.data.len() { break; }
+                            let take = core::cmp::min(end - cur, e.data.len() - inside);
+                            out.extend_from_slice(&e.data[inside..inside + take]);
+                            got = take;
+                            break;
+                        }
+                    }
+                    if got == 0 { break; }
+                    cur += got;
+                }
+                Ok(out)
+            }
             _ => {
                 // Embedded lower was already loaded eagerly; fall back to data.
                 let d = &n.data;
