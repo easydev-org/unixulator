@@ -190,10 +190,12 @@ static mut READ_CACHE_HEAD: usize = 0;
 fn read_cache() -> &'static mut Vec<ReadChunk> {
     unsafe { if READ_CACHE.is_none() { READ_CACHE = Some(Vec::new()); } READ_CACHE.as_mut().unwrap() }
 }
-fn read_cache_get(path: &[u8], chunk: u64) -> Option<Vec<u8>> {
+/// Index of a cached chunk (None on miss). Avoids cloning the 64 KiB chunk
+/// just to test for presence (the caller copies the wanted slice directly).
+fn read_cache_find(path: &[u8], chunk: u64) -> Option<usize> {
     let c = read_cache();
-    for e in c.iter() {
-        if e.chunk == chunk && e.path.as_slice() == path { return Some(e.data.clone()); }
+    for (i, e) in c.iter().enumerate() {
+        if e.chunk == chunk && e.path.as_slice() == path { return Some(i); }
     }
     None
 }
@@ -291,10 +293,14 @@ impl Vfs {
             },
             Lower::Session(c) => {
                 if let Some(&e) = lower_stat_cache().get(path) {
+                    unsafe { ST_LOWER_CACHE_HIT += 1; }
                     if e.err != 0 { return Err(e.err); }
                     return Ok((e.k, e.sz));
                 }
+                unsafe { ST_LOWER_CACHE_MISS += 1; ST_FS_STAT += 1; }
+                let tf0 = if stats_enabled() { crate::mono_ns() } else { 0 };
                 let r = c.stat(path);
+                if tf0 != 0 { unsafe { ST_FS_NS += crate::mono_ns() - tf0; } }
                 let e = match r {
                     Ok((k, sz)) => CachedStat { k, sz, err: 0 },
                     Err(err) => CachedStat { k: 0, sz: 0, err },
@@ -341,6 +347,7 @@ impl Vfs {
                     if *err != 0 { return Err(*err); }
                     return Ok(ents.clone());
                 }
+                unsafe { ST_FS_READDIR += 1; }
                 let r = c.readdir(path);
                 match &r {
                     Ok(ents) => { lower_readdir_cache().insert(path.to_vec(), (0, ents.clone())); }
@@ -363,6 +370,7 @@ impl Vfs {
                     if *err != 0 { return Err(*err); }
                     return Ok(tgt.clone());
                 }
+                unsafe { ST_FS_READLINK += 1; }
                 let r = c.readlink(path);
                 match &r {
                     Ok(t) => { lower_readlink_cache().insert(path.to_vec(), (0, t.clone())); }
@@ -497,21 +505,23 @@ impl Vfs {
                     let ci = (cur / READ_CACHE_CHUNK) as u64;
                     let coff = ci as usize * READ_CACHE_CHUNK;
                     let clen = core::cmp::min(READ_CACHE_CHUNK, size.saturating_sub(coff));
-                    if read_cache_get(&n.path, ci).is_none() {
+                    if read_cache_find(&n.path, ci).is_none() {
+                        unsafe { ST_FS_READ += 1; ST_FS_READ_BYTES += clen as u64; }
+                        let tf0 = if stats_enabled() { crate::mono_ns() } else { 0 };
                         let x = c.read_at(&n.path, coff as u64, clen)?;
+                        if tf0 != 0 { unsafe { ST_FS_NS += crate::mono_ns() - tf0; } }
                         read_cache_put(&n.path, ci, x);
                     }
                     // Copy straight out of the cache (no per-call 64 KiB clone).
                     let cache = read_cache();
                     let inside = cur - coff;
                     let mut got = 0usize;
-                    for e in cache.iter() {
-                        if e.chunk == ci && e.path.as_slice() == n.path.as_slice() {
-                            if inside >= e.data.len() { break; }
+                    if let Some(ei) = read_cache_find(&n.path, ci) {
+                        let e = &cache[ei];
+                        if inside < e.data.len() {
                             let take = core::cmp::min(end - cur, e.data.len() - inside);
                             out.extend_from_slice(&e.data[inside..inside + take]);
                             got = take;
-                            break;
                         }
                     }
                     if got == 0 { break; }
