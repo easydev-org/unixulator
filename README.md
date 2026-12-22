@@ -58,5 +58,21 @@ Runtime (inside a zone) the server can also read its rootfs from an
 
 * `easydev-org/easy-os-cube` — the zone runtime (`cube_rs` embeds this binary
   and spawns it per zone alongside `imagefs_rs`; its E2E tests copy
-  `src/main.rs`, `src/vfs.rs`, `build.rs`, `vdso/` and `fastlib/` from here,
-  overridable with `LSRV_SRC`).
+  `src/main.rs`, `src/vfs.rs`, `src/common.rs`, `build.rs`, `vdso/` and
+  `fastlib/` from here, overridable with `LSRV_SRC`).
+
+## Layout
+
+* `src/common.rs` — ABI-agnostic mechanism layer shared by easyos ring-3 ABI
+  servers (linuxserver now; freebsdserver / illumosserver later): free-list
+  global allocator with untyped-backed growth arenas, persistent FRAME_MAP
+  caching (`frame_read`/`frame_write`, `map_shared_tracked`), 4 KiB / 2 MiB
+  Frame pools + object refcounts + retype arenas, guest address-space state
+  (lazy `Vma`, materialised `Page`, huge pages, `gread`/`gwrite`, shared
+  read-only `FCACHE`), and ELF64 loading (`load_elf`, `load_elf_into`,
+  `elf_interp`). A server embeds it with `mod common; use common::*;` and
+  supplies two hooks: `GuestFs` (VFS sizing/reading of file-backed pages) and
+  `AsCtx` (how its process type exposes vspace/pages/huge/vmas).
+* `src/main.rs` — the Linux ABI server (syscalls, processes, fds, VFS glue,
+  /dev/fb0, evdev, Wayland/X11 ABIs).
+* `src/vfs.rs` — pluggable VFS (imagefs FsSession lower + in-memory upper).
