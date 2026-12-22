@@ -2883,13 +2883,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 }
             }
             set_vma_prot(p, addr, addr + len, rights);
-            let mut va = addr;
-            while va < addr + len {
-                if p.pages.contains_key(&va) {
-                    let _ = e::vspace_protect(p.vspace, va, rights);
-                    if let Some(pg) = p.pages.get_mut(&va) { if rights & P_WRITE != 0 { pg.cow = false; } }
-                }
-                va += 0x1000;
+            // Only materialised pages need a PTE update. Walking the range page
+            // by page is O(len/4K) — and Android's linker mprotects multi-GB
+            // reserved shadow ranges, which made that a multi-minute hang. Walk
+            // the page map's range instead.
+            let pages: Vec<u64> = p.pages.range(addr..addr + len).map(|(&va, _)| va).collect();
+            for va in pages {
+                let _ = e::vspace_protect(p.vspace, va, rights);
+                if let Some(pg) = p.pages.get_mut(&va) { if rights & P_WRITE != 0 { pg.cow = false; } }
             }
             ret = 0;
         }
@@ -2956,6 +2957,23 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let s2 = dst + (v.start.saturating_sub(old));
                     let e2 = s2 + (v.end - v.start);
                     push_vma(p, Vma { start: s2, end: e2, rights: v.rights, backing: v.backing });
+                }
+                // Move materialised pages: keep the same Frames, map them at the
+                // new VA and drop the old mapping (contents are preserved).
+                let victims: Vec<(u64, Page)> = p.pages.iter()
+                    .filter(|(&va, _)| va >= old && va < old + oldsz)
+                    .map(|(&va, &pg)| (va, pg)).collect();
+                for (va, pg) in &victims { let _ = e::vspace_unmap_va(p.vspace, *va); }
+                for (va, pg) in &victims { p.pages.remove(va); }
+                for (va, pg) in victims {
+                    let nva = dst + (va - old);
+                    let mut rights = P_READ | P_USER;
+                    if let Some(v) = p.vmas.iter().find(|v| v.start <= nva && v.end > nva) { rights = v.rights; }
+                    if e::vspace_map_rights(p.vspace, pg.slot, nva, rights) {
+                        p.pages.insert(nva, pg);
+                    } else {
+                        release_page(&pg);
+                    }
                 }
                 ret = dst as i64;
             }
@@ -4887,7 +4905,39 @@ fn main() -> ! {
         // still alive; otherwise a plain reply.
         if kind == e::FAULT_VM || kind == e::FAULT_USER {
             let faddr = w[1];
-            let ferr = w[3];
+            let ferr_raw = w[3];
+            // Qualify exception faults: bits 48..55 carry the signal number and
+            // bits 32..47 the si_code (packed by base-linux's SIGSEGV handler;
+            // easyos packs the same bits). A memory fault has err in bits 0..31.
+            let fsig = ((ferr_raw >> 48) & 0xff) as u32;
+            let ferr = ferr_raw & 0xffff_ffff;
+            if fsig != 0 && (fsig != 11 || faddr == 0) {
+                // Not a demand-page fault (SIGILL/SIGTRAP/SIGBUS/SIGFPE, or a
+                // SIGSEGV without a qualifying address). Deliver as a fatal
+                // signal to the process group.
+                let code = -(fsig as i32);
+                let t = procs[pi].tid;
+                let _ = e::task_kill(t);
+                procs[pi].exited = true;
+                procs[pi].exit_code = code;
+                let gpid = if procs[pi].is_thread { procs[pi].group_id } else { procs[pi].pid };
+                let tids: Vec<usize> = procs.iter()
+                    .filter(|p| p.pid == gpid || (p.is_thread && p.group_id == gpid))
+                    .map(|p| p.tid).collect();
+                for th in tids {
+                    if let Some(i) = procs.iter().position(|p| p.tid == th && !p.exited) {
+                        procs[i].exited = true; procs[i].exit_code = code;
+                        let _ = e::task_kill(th);
+                    }
+                }
+                if let Some(li) = procs.iter().position(|p| p.pid == gpid) {
+                    destroy_proc_space(&mut procs[li]);
+                    close_all_fds(&mut procs[li]);
+                }
+                wake_pipe_waiters(&mut procs);
+                reap_waiters(&mut procs);
+                continue;
+            }
             let page = faddr & !0xfff;
             let is_write = ferr & 2 != 0;
             let ok = handle_fault(&mut procs[pi], page, is_write);
@@ -4946,7 +4996,6 @@ fn main() -> ! {
         let mut wregs = tf_load(&procs[pi]);
         let nr = wregs[R_RAX];
         let a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
-
         if nr == 60 || nr == 231 { // exit / exit_group
             if procs[pi].is_thread {
                 // A thread shares VSpace/fds with its leader: just retire this TCB.
@@ -5699,6 +5748,11 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // re-execute (the kernel refuses to map a 4 KiB page over a huge leaf).
     if p.huge.contains_key(&(page & !(0x20_0000u64 - 1))) { return true; }
     if let Some(pg) = p.pages.get(&page).copied() {
+        // Page is materialised but its PTE rights may be narrower than the
+        // current VMA (mremap move, or mprotect widening). Widen the PTE.
+        if is_write && vma.rights & P_WRITE != 0 {
+            let _ = e::vspace_protect(p.vspace, page, vma.rights);
+        }
         if pg.cow && is_write {
             // COW break: copy the shared Frame into a fresh writable Frame.
             let (nslot, _nobjid) = match alloc_frame_zeroed() { Some(x) => x, None => return false };
@@ -5738,7 +5792,20 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // read through at startup, so they get a much larger window than anonymous
     // mappings (which may be large and sparse, e.g. a 2 MiB heap or a mmap).
     let win_pages: u64 = match vma.backing { Backing::Rootfs { .. } => 512, Backing::Anon | Backing::Fb | Backing::Shm { .. } => 64 };
-    populate_window(p, page, win_pages, &vma)
+    if populate_window(p, page, win_pages, &vma) { return true; }
+    // Window population can fail on its first batch (e.g. a 2 MiB huge page
+    // was split concurrently); retry just the faulting page as a zero page so
+    // a single allocation failure does not turn a lazy fault into SIGSEGV.
+    let hb = page & !(0x20_0000u64 - 1);
+    if p.huge.contains_key(&hb) { let _ = split_huge_page(p, hb); }
+    if let Some((slot, _)) = alloc_frame_zeroed() {
+        if e::vspace_map_rights(p.vspace, slot, page, vma.rights) {
+            p.pages.insert(page, Page { slot, objid: 0, cow: false, fb: false, shm: false });
+            return true;
+        }
+        free_frame(slot, 0);
+    }
+    false
 }
 
 /// Materialise the faulting page and a forward window of its VMA, mapping the

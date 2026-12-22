@@ -83,6 +83,9 @@ impl FsClient {
         while done < len {
             let want = core::cmp::min(chunk, len - done);
             e::wr_cstr(buf.as_mut_slice(), 0, path);
+            // The session transport delivers inw[2..n-1] as Request::words, so
+            // the leading 0 shifts the byte offset into words[0] where imagefs
+            // OP_READ_AT expects it.
             let r = vfs_err(self.sess.call_buffer(OP_READ_AT, &[0, off + done as u64], buf));
             let n = r? as usize;
             if n == 0 { break; }

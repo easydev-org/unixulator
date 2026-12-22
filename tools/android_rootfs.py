@@ -33,10 +33,17 @@ def needed(path):
     return re.findall(r"Shared library: \[(.+?)\]", s)
 
 
+APEX_LIBDIRS = [
+    os.path.join(apex, "lib64", "bionic"),
+    os.path.join(android, "apex_art", "lib64"),
+    os.path.join(android, "apex_i18n", "lib64"),
+    os.path.join(sysdir, "lib64"),
+    os.path.join(sysdir, "lib64", "bionic"),
+]
+
+
 def resolve(name, cur):
-    for d in [cur, os.path.join(sysdir, "lib64"),
-              os.path.join(sysdir, "lib64", "bionic"),
-              os.path.join(apex, "lib64", "bionic")]:
+    for d in [cur] + APEX_LIBDIRS:
         p = os.path.join(d, name)
         if os.path.exists(p):
             return p
