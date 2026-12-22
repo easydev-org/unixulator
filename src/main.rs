@@ -2920,6 +2920,46 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             for va in victims { remove_page(p, va); }
             ret = 0;
         }
+        25 => { // mremap(old, oldsz, newsz, flags, newaddr)
+            let old = a[0] & !0xfff; let oldsz = (a[1] + 0xfff) & !0xfff;
+            let newsz = (a[2] + 0xfff) & !0xfff; let flags = a[3]; let newaddr = a[4];
+            let mremap_fixed = flags & 2 != 0; // MREMAP_FIXED
+            let mremap_maymove = flags & 1 != 0; // MREMAP_MAYMOVE
+            if newsz == 0 { ret = -22; return Some(ret); }
+            if newsz <= oldsz {
+                if oldsz > newsz { remove_vmas(p, old + newsz, old + oldsz); }
+                ret = old as i64;
+                return Some(ret);
+            }
+            let overlaps = |p: &Proc, s: u64, e: u64| -> bool {
+                p.vmas.iter().any(|v| v.start < e && v.end > s) ||
+                p.pages.range(s..e).next().is_some()
+            };
+            let mut dst = if mremap_fixed && newaddr != 0 { newaddr & !0xfff } else { 0u64 };
+            if dst == 0 {
+                let mut b = old + oldsz;
+                while overlaps(p, b, b + (newsz - oldsz)) { b = (b + newsz + 0x1000) & !0xfff; }
+                dst = b;
+            } else if dst != old && overlaps(p, dst, dst + (newsz - oldsz)) {
+                ret = -17; return Some(ret);
+            }
+            if dst == old {
+                if let Some(v) = p.vmas.iter_mut().find(|v| v.start <= old && v.end >= old + oldsz) { v.end = old + newsz; }
+                else { push_vma(p, Vma { start: old, end: old + newsz, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon }); }
+                ret = old as i64;
+            } else if !mremap_maymove && !mremap_fixed {
+                ret = -12;
+            } else {
+                let old_vmas: Vec<Vma> = p.vmas.iter().filter(|v| v.end > old && v.start < old + oldsz).cloned().collect();
+                remove_vmas(p, old, old + oldsz);
+                for v in old_vmas {
+                    let s2 = dst + (v.start.saturating_sub(old));
+                    let e2 = s2 + (v.end - v.start);
+                    push_vma(p, Vma { start: s2, end: e2, rights: v.rights, backing: v.backing });
+                }
+                ret = dst as i64;
+            }
+        }
         12 => { // brk(nva)
             let nva = a[0];
             if nva == 0 { ret = p.brk_cur as i64; }
@@ -3372,6 +3412,16 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 b[0..8].copy_from_slice(&v.to_le_bytes());
                 b[8..16].copy_from_slice(&v.to_le_bytes());
                 gwrite(p, oldp, &b);
+            }
+            ret = 0;
+        }
+        297 => { // rt_tgsigqueueinfo(tgid, tid, sig, info)
+            let sig = a[2] as i32;
+            if sig > 0 && sig < 64 {
+                let tid = a[1] as usize;
+                if let Some(q) = procs.iter_mut().find(|q| q.tid == tid && !q.exited) {
+                    q.sig_pending.push(sig as u32);
+                }
             }
             ret = 0;
         }
