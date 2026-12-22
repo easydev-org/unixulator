@@ -597,12 +597,18 @@ struct Proc {
     brk_cur: u64,
     mmap_next: u64,
     fs_base: u64,
+    /// x86_64 per-thread GS base. easyos keeps the hardware GS base pinned to
+    /// the kernel per-CPU area (no swapgs), so ARCH_SET_GS is recorded here and
+    /// %gs:-relative accesses are emulated on fault (see gs_emulate()).
+    gs_base: u64,
     fds: Shared<BTreeMap<i32, Fd>>,
     exited: bool,
     exit_code: i32,
     parent_pid: u64,
     /// pending exec/fork state
     argv0: Vec<u8>,
+    /// full argv for /proc/self/cmdline
+    cmdline: Vec<Vec<u8>>,
     /// blocked in wait4: (want_pid, status_ptr)
     wait_for: Option<(i64, u64)>,
     /// saved one-shot Reply capability (TCB_SaveCaller) for a task parked on
@@ -700,7 +706,7 @@ fn frame_pool() -> &'static mut Vec<(usize, u64, bool)> {
 /// thousands of caps alive and forced CapTable::grow_ovf to allocate a multi-MB
 /// contiguous block (see easy-os-kernel issue #26). Beyond the cap, release
 /// the Frame object and its cap slot.
-const FRAME_POOL_MAX: usize = 1024;
+const FRAME_POOL_MAX: usize = 8192;
 fn free_frame(slot: usize, objid: u64) {
     // Drop any server FRAME_MAP association so a later cap_delete is clean.
     if frame_pool().len() >= FRAME_POOL_MAX {
@@ -772,6 +778,9 @@ fn try_map_huge(p: &mut Proc, page: u64, vma: &Vma) -> bool {
     // Anonymous VMAs only: file-backed segments are copied lazily and eagerly
     // filling a whole 2 MiB frame per segment costs more than it saves.
     if !matches!(vma.backing, Backing::Anon) { return false; }
+    // Low (< 4 GiB) addresses sit on top of the kernel identity map; map 4 KiB
+    // pages there so prepare_low_va can split the identity leaf per page.
+    if page < 0x80_0000_0000 { return false; }
     if p.pages.contains_key(&page) || p.huge.contains_key(&(page & !0x1f_ffff)) { return false; }
     let hb = page & !(0x20_0000u64 - 1);
     // The whole 2 MiB range must lie inside the VMA.
@@ -953,6 +962,7 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
         }
         if n == 0 { page += 0x1000; continue; }
         let mut ok = 0usize;
+        if vas[0] < 0x80_0000_0000 { for k in 0..n { prepare_low_va(p, vas[k]); } }
         if e::vspace_map_range(p.vspace, &slots[..n], vas[0], vma.rights) == n as u64 {
             ok = n;
         } else {
@@ -1263,8 +1273,21 @@ fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
     }
     true
 }
+/// Prepare a low (< 4 GiB) user VA above RAM for mapping: the kernel's
+/// identity map covers it with 2 MiB supervisor leaves. Split the covering
+/// leaf into 4 KiB PTEs (with the same supervisor permissions) so the
+/// guest VSpace can install user Frames there. Harmless/no-op if the leaf
+/// was already split or there is no huge leaf.
+fn prepare_low_va(p: &Proc, va: u64) {
+    if va >= 0x80_0000_0000 { return; }
+    let hb = va & !(0x20_0000u64 - 1);
+    if p.huge.contains_key(&hb) { return; }
+    let _ = e::vspace_split(p.vspace, hb);
+}
+
 /// Allocate a Frame and map it into the process VSpace at `va`.
 fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
+    prepare_low_va(p, va);
     let (slot, objid) = alloc_frame_zeroed()?;
     map_frame_slot(p, va, rights, slot, objid)
 }
@@ -1887,9 +1910,10 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut p = Proc {
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: Shared::new(Vec::new()),
-        brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0,
+        brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0, gs_base: 0,
         fds: Shared::new(BTreeMap::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
+        cmdline: if argv.is_empty() { alloc::vec![path.to_vec()] } else { argv.to_vec() },
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None,
@@ -2624,9 +2648,225 @@ fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// x86_64 register number -> TrapFrame word index.
+fn x86reg_word(r: usize) -> usize {
+    match r { 0=>R_RAX,1=>R_RCX,2=>R_RDX,3=>R_RBX,4=>R_RSP,5=>R_RBP,6=>R_RSI,7=>R_RDI,
+              8=>R_R8,9=>R_R9,10=>R_R10,11=>R_R11,12=>R_R12,13=>R_R13,14=>R_R14,15=>R_R15,_=>R_RAX }
+}
+
+fn gs_set_flags(w: &mut [u64; 52], res: u64, size: usize, cf: bool, of: bool) {
+    let bits = size * 8;
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let r = res & mask;
+    let sign = (r >> (bits - 1)) & 1;
+    let mut f = w[R_RFLAGS] & !(0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x800);
+    if cf { f |= 0x1; }
+    if r == 0 { f |= 0x40; }
+    if sign != 0 { f |= 0x80; }
+    if (r as u8).count_ones() % 2 == 0 { f |= 0x4; }
+    if of { f |= 0x800; }
+    w[R_RFLAGS] = f;
+}
+
+fn gs_read_sz(p: &mut Proc, va: u64, sz: usize) -> Option<u64> {
+    let mut b = [0u8; 8];
+    if gread(p, va, &mut b[..sz]) < sz { return None; }
+    Some(match sz { 1 => b[0] as u64, 2 => u16::from_le_bytes([b[0], b[1]]) as u64,
+                    4 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64,
+                    _ => u64::from_le_bytes(b) })
+}
+fn gs_write_sz(p: &mut Proc, va: u64, sz: usize, v: u64) -> bool {
+    let b = v.to_le_bytes();
+    gwrite(p, va, &b[..sz]) == sz
+}
+
+/// Emulate one GS-segment-overridden instruction whose memory access faulted
+/// on the kernel per-CPU page.  easyos pins the hardware GS base to its per-CPU
+/// area (no swapgs, and TCB tls_base only drives FS_BASE), so ART's
+/// `arch_prctl(ARCH_SET_GS, this)` and `%gs:`-relative thread-self accesses
+/// must be serviced here.  On success the trap frame is advanced/edited.
+fn gs_emulate(p: &mut Proc, w: &mut [u64; 52]) -> bool {
+    let rip = w[R_RIP];
+    let mut code = [0u8; 16];
+    if gread(p, rip, &mut code) < 8 { return false; }
+    let mut i = 0usize;
+    let mut gs = false; let mut addr32 = false; let mut opsz16 = false;
+    let mut rex = 0u8;
+    while i < code.len() {
+        match code[i] {
+            0x65 => { gs = true; i += 1; }
+            0x67 => { addr32 = true; i += 1; }
+            0x66 => { opsz16 = true; i += 1; }
+            0xf0 | 0xf2 | 0xf3 => { i += 1; }
+            0x40..=0x4f => { rex = code[i]; i += 1; }
+            _ => break,
+        }
+    }
+    if !gs || p.gs_base == 0 || i >= code.len() { return false; }
+    let rex_w = rex & 8 != 0;
+    let rex_r = ((rex & 4) >> 2) as usize;
+    let rex_x = ((rex & 2) >> 1) as usize;
+    let rex_b = (rex & 1) as usize;
+    let op = code[i]; i += 1;
+    // Opcode categories: (kind, operand size encoded in opcode)
+    // kind: 0=load, 1=store, 2=cmp/test imm, 3=cmp/test reg, 4=mov imm, 5=call, 6=push
+    let mut kind: u8;
+    let mut sz: usize = if rex_w { 8 } else if opsz16 { 2 } else { 4 };
+    let mut imm_sz: usize = 0;
+    let mut is_test = false;
+    match op {
+        0x8b => { kind = 0; }
+        0x8a => { kind = 0; sz = 1; }
+        0x89 => { kind = 1; }
+        0x88 => { kind = 1; sz = 1; }
+        0x0f => {
+            if i >= code.len() { return false; } let o2 = code[i]; i += 1;
+            match o2 {
+                0xb7 => { kind = 0; sz = 2; }
+                0xb6 => { kind = 0; sz = 1; }
+                _ => return false,
+            }
+        }
+        0x83 => { kind = 2; imm_sz = 1; if !rex_w && !opsz16 { sz = 4; } }
+        0x81 => { kind = 2; imm_sz = 4; }
+        0xf7 => { kind = 2; imm_sz = 4; is_test = true; }
+        0x85 => { kind = 3; is_test = true; }
+        0x39 | 0x3b => { kind = 3; }
+        0xc7 => { kind = 4; imm_sz = 4; }
+        0xc6 => { kind = 4; imm_sz = 1; sz = 1; }
+        0xff => { kind = 5; }
+        _ => { return false; }
+    }
+    if i >= code.len() { return false; }
+    let modrm = code[i]; i += 1;
+    let md = modrm >> 6;
+    let reg = (((modrm >> 3) & 7) as usize) | (rex_r << 3);
+    let rm = ((modrm & 7) as usize) | (rex_b << 3);
+    // Effective address (segment base added later)
+    let mut ea: u64;
+    if md == 3 {
+        return false; // register-only form: cannot have faulted on a GS memory access
+    } else if rm & 7 == 4 {
+        if i >= code.len() { return false; }
+        let sib = code[i]; i += 1;
+        let scale = (sib >> 6) & 3;
+        let index = (((sib >> 3) & 7) as usize) | (rex_x << 3);
+        let base = ((sib & 7) as usize) | (rex_b << 3);
+        if md == 0 && base & 7 == 5 {
+            if i + 4 > code.len() { return false; }
+            ea = i32::from_le_bytes([code[i], code[i+1], code[i+2], code[i+3]]) as i64 as u64;
+            i += 4;
+        } else {
+            let mut b = w[x86reg_word(base)];
+            if addr32 { b &= 0xffff_ffff; }
+            let mut idxv = if index & 7 == 4 { 0 } else { w[x86reg_word(index)] };
+            if addr32 { idxv &= 0xffff_ffff; }
+            ea = b.wrapping_add(idxv << scale);
+            if md == 1 { if i >= code.len() { return false; } ea = ea.wrapping_add(code[i] as i8 as i64 as u64); i += 1; }
+            else if md == 2 { if i + 4 > code.len() { return false; } ea = ea.wrapping_add(i32::from_le_bytes([code[i], code[i+1], code[i+2], code[i+3]]) as i64 as u64); i += 4; }
+        }
+        if addr32 { ea &= 0xffff_ffff; }
+    } else if md == 0 && rm & 7 == 5 {
+        if i + 4 > code.len() { return false; }
+        let disp = i32::from_le_bytes([code[i], code[i+1], code[i+2], code[i+3]]) as i64 as u64;
+        i += 4;
+        ea = rip.wrapping_add(i as u64).wrapping_add(disp);
+    } else {
+        let mut b = w[x86reg_word(rm)];
+        if addr32 { b &= 0xffff_ffff; }
+        ea = b;
+        if md == 1 { if i >= code.len() { return false; } ea = ea.wrapping_add(code[i] as i8 as i64 as u64); i += 1; }
+        else if md == 2 { if i + 4 > code.len() { return false; } ea = ea.wrapping_add(i32::from_le_bytes([code[i], code[i+1], code[i+2], code[i+3]]) as i64 as u64); i += 4; }
+        if addr32 { ea &= 0xffff_ffff; }
+    }
+    let va = p.gs_base.wrapping_add(ea);
+    match kind {
+        0 => { // load memory -> reg
+            let v = match gs_read_sz(p, va, sz) { Some(v) => v, None => return false };
+            let rw = x86reg_word(reg);
+            if sz == 4 { w[rw] = (w[rw] & 0xffff_ffff_0000_0000) | (v & 0xffff_ffff); }
+            else if sz == 2 { w[rw] = (w[rw] & !0xffff) | (v & 0xffff); }
+            else if sz == 1 { w[rw] = (w[rw] & !0xff) | (v & 0xff); }
+            else { w[rw] = v; }
+        }
+        1 => { // store reg -> memory (low sz bytes)
+            let v = w[x86reg_word(reg)];
+            if !gs_write_sz(p, va, sz, v) { return false; }
+        }
+        2 => { // cmp/test memory with imm (or reg)
+            let imm: u64 = if imm_sz == 0 {
+                w[x86reg_word(reg)]
+            } else {
+                if i + imm_sz > code.len() { return false; }
+                let v: i64 = match imm_sz {
+                    1 => code[i] as i8 as i64,
+                    4 => i32::from_le_bytes([code[i], code[i+1], code[i+2], code[i+3]]) as i64,
+                    _ => 0 };
+                i += imm_sz;
+                v as u64
+            };
+            let lhs = match gs_read_sz(p, va, sz) { Some(v) => v, None => return false };
+            let lhs_m = if sz == 8 { lhs } else { lhs & ((1u64 << (sz * 8)) - 1) };
+            let rhs_m = if sz == 8 { imm } else { imm & ((1u64 << (sz * 8)) - 1) };
+            if is_test {
+                gs_set_flags(w, lhs_m & rhs_m, sz, false, false);
+            } else {
+                let r = lhs_m.wrapping_sub(rhs_m);
+                let cf = lhs_m < rhs_m;
+                let signbit = 1u64 << (sz * 8 - 1);
+                let of = (((lhs_m ^ rhs_m) & (lhs_m ^ r)) & signbit) != 0;
+                gs_set_flags(w, r, sz, cf, of);
+            }
+        }
+        3 => { // cmp/test memory with reg (opcode 0x39/0x3b/0x85)
+            let rhs = w[x86reg_word(reg)];
+            let lhs = match gs_read_sz(p, va, sz) { Some(v) => v, None => return false };
+            let mask = if sz == 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+            let (lhs_m, rhs_m) = (lhs & mask, rhs & mask);
+            if is_test {
+                gs_set_flags(w, lhs_m & rhs_m, sz, false, false);
+            } else {
+                let r = lhs_m.wrapping_sub(rhs_m);
+                let cf = lhs_m < rhs_m;
+                let signbit = 1u64 << (sz * 8 - 1);
+                let of = (((lhs_m ^ rhs_m) & (lhs_m ^ r)) & signbit) != 0;
+                gs_set_flags(w, r, sz, cf, of);
+            }
+        }
+        4 => { // mov imm -> memory
+            if i + imm_sz > code.len() { return false; }
+            let v: i64 = match imm_sz {
+                1 => code[i] as i8 as i64,
+                4 => i32::from_le_bytes([code[i], code[i+1], code[i+2], code[i+3]]) as i64,
+                _ => 0 };
+            i += imm_sz;
+            if !gs_write_sz(p, va, sz, v as u64) { return false; }
+        }
+        5 => { // 0xff /2 call, /6 push, /0 inc etc
+            let sub = (modrm >> 3) & 7;
+            if sub == 2 { // call *mem
+                let target = match gs_read_sz(p, va, 8) { Some(v) => v, None => return false };
+                w[R_RSP] = w[R_RSP].wrapping_sub(8);
+                let ret = rip + i as u64;
+                if gwrite(p, w[R_RSP], &ret.to_le_bytes()) < 8 { return false; }
+                w[R_RIP] = target;
+                return true;
+            } else if sub == 6 { // push mem
+                let v = match gs_read_sz(p, va, if rex_w { 8 } else { 8 }) { Some(v) => v, None => return false };
+                w[R_RSP] = w[R_RSP].wrapping_sub(8);
+                if gwrite(p, w[R_RSP], &v.to_le_bytes()) < 8 { return false; }
+            } else { return false; }
+        }
+        _ => return false,
+    }
+    w[R_RIP] = rip + i as u64;
+    true
+}
+
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> Option<i64> {
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
+    set_proc_cmdline(&p.cmdline);
     let mut ret: i64 = -38; // -ENOSYS
     match nr {
         0 => { // read(fd, buf, len)
@@ -2951,26 +3191,51 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = -17; // EEXIST
                 return Some(ret);
             }
-            // easyos user space starts at USER_BASE (0x80_0000_0000); lower
-            // addresses are the kernel identity map and cannot be mapped into
-            // a guest.  Ignore low hints (ART's compressed-pointer space asks
-            // for 0x10000000 by hint) and fall back to the allocator.
+            // easyos user space normally starts at USER_BASE (0x80_0000_0000),
+            // but the kernel identity map only covers [0, ram_top rounded up to
+            // GiB) — with <= 2 GiB guests the window [0x8000_0000, 0x1_0000_0000)
+            // is free for user mappings.  ART's low-4GB heap allocator
+            // (MapInternalArtLow4GBAllocator) requires its mappings below 4 GiB
+            // and passes a hint in that window; honour it.
             const USER_VA_FLOOR: u64 = 0x80_0000_0000;
-            if (fixed || fixed_noreplace) && addr != 0 && addr < USER_VA_FLOOR {
+            // easyos identity-maps [0, ram_top rounded to GiB).  ART's low-4GB
+            // allocator needs addresses below 4 GiB; with <= 1.5 GiB guests the
+            // whole [0x6000_0000, 0x1_0000_0000) window is above RAM (its 2 MiB
+            // identity leaves can be split and replaced by user mappings).  A
+            // low hint from ART (e.g. boot image base 0x70320000) is honoured
+            // as-is; other low hints are bumped into this window.
+            const LOW_VA_FLOOR: u64 = 0x6000_0000;
+            const LOW_VA_END: u64 = 0x1_0000_0000;   // 4 GiB (compressed-ref window)
+            let hint_valid = addr != 0 && addr & 0xfff == 0
+                && (addr >= USER_VA_FLOOR || addr >= LOW_VA_FLOOR);
+            if (fixed || fixed_noreplace) && addr != 0 && !hint_valid {
                 ret = -22; // EINVAL: cannot MAP_FIXED into kernel space
                 return Some(ret);
             }
             let base = if (fixed || fixed_noreplace) && addr != 0 { addr & !0xfff } else {
-                // Non-fixed: honour a free page-aligned hint (only in user space),
-                // else allocate from mmap_next, skipping over any existing mapping.
-                let mut b = if addr >= USER_VA_FLOOR && addr & 0xfff == 0 && !overlaps(p, addr, addr + len) { addr } else { p.mmap_next };
-                while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
-                b
+                // Non-fixed: honour a free page-aligned hint (only in user space
+                // or the low-4GB window), else allocate from mmap_next, skipping
+                // over any existing mapping.  A low hint below LOW_VA_FLOOR means
+                // the caller (ART's MapInternalArtLow4GBAllocator) needs a mapping
+                // below 4 GiB: satisfy it from the free [2 GiB, 4 GiB) window.
+                if hint_valid && !overlaps(p, addr, addr + len) {
+                    addr
+                } else if addr != 0 && addr < USER_VA_FLOOR {
+                    let mut b = core::cmp::max(LOW_VA_FLOOR, (addr + 0xfff) & !0xfff);
+                    while b + len <= LOW_VA_END && overlaps(p, b, b + len) {
+                        b = (b + len + 0x1000) & !0xfff;
+                    }
+                    if b + len <= LOW_VA_END { b } else { p.mmap_next }
+                } else {
+                    let mut b = p.mmap_next;
+                    while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
+                    b
+                }
             };
             // MAP_FIXED mappings must also advance the bump pointer so later
             // non-fixed mmaps never overlap them.
             let end = base + len + 0x1000;
-            if end > p.mmap_next { p.mmap_next = end; }
+            if end > p.mmap_next && base >= LOW_VA_END { p.mmap_next = end; }
             // A fixed mapping replaces whatever was there: drop stale
             // materialised pages in the range (push_vma clips the VMAs).
             if fixed || fixed_noreplace {
@@ -3009,6 +3274,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     while k < npages {
                         let pg = base_off + k as u64;
                         let slot = match shm_page_slot(id, pg) { Some(s) => s, None => break };
+                        prepare_low_va(p, va);
                         if !e::vspace_map_rights(p.vspace, slot, va, rights) { break; }
                         p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false, shm: true });
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
@@ -3095,10 +3361,22 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 }
             }
             remove_vmas(p, addr, addr + len);
-            // only walk pages that actually exist in this range
+            // only walk pages that actually exist in this range; unmap in
+            // batches (one VSPACE_UNMAP_RANGE per 64 pages) instead of one
+            // TLB-shooting unmap per page -- ART munmaps multi-MB reservations
+            // during runtime init, and per-page unmaps took ~600ms each.
             let victims: Vec<u64> = p.pages.keys().copied()
                 .filter(|&va| va >= addr && va < addr + len).collect();
-            for va in victims { remove_page(p, va); }
+            let mut k = 0usize;
+            while k < victims.len() {
+                let mut n = 1usize;
+                while k + n < victims.len() && n < 64 && victims[k + n] == victims[k] + (n as u64) * 0x1000 { n += 1; }
+                let _ = e::vspace_unmap_range(p.vspace, victims[k], n as u64);
+                for j in 0..n {
+                    if let Some(pg) = p.pages.remove(&victims[k + j]) { release_page(&pg); }
+                }
+                k += n;
+            }
             ret = 0;
         }
         25 => { // mremap(old, oldsz, newsz, flags, newaddr)
@@ -3628,6 +3906,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 0x1003 => { // GET_FS: read the live TLS base from the kernel
                     let base = e::get_tls(p.tid).unwrap_or(p.fs_base);
                     if a[1] != 0 { gwrite(p, a[1], &base.to_le_bytes()); }
+                    ret = 0;
+                }
+                0x1001 => { // SET_GS: recorded; %gs: accesses are emulated on fault
+                    p.gs_base = a[1];
+                    ret = 0;
+                }
+                0x1004 => { // GET_GS
+                    if a[1] != 0 { gwrite(p, a[1], &p.gs_base.to_le_bytes()); }
                     ret = 0;
                 }
                 _ => { ret = -22; }
@@ -4199,6 +4485,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 0x1003 => { // GET_FS: read the live TLS base from the kernel
                     let base = e::get_tls(p.tid).unwrap_or(p.fs_base);
                     if a[1] != 0 { gwrite(p, a[1], &base.to_le_bytes()); }
+                    ret = 0;
+                }
+                0x1001 => { // SET_GS: recorded; %gs: accesses are emulated on fault
+                    p.gs_base = a[1];
+                    ret = 0;
+                }
+                0x1004 => { // GET_GS
+                    if a[1] != 0 { gwrite(p, a[1], &p.gs_base.to_le_bytes()); }
                     ret = 0;
                 }
                 _ => { ret = -22; }
@@ -4914,6 +5208,7 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
     }
     let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
     p.argv0 = args.first().cloned().unwrap_or_default();
+    p.cmdline = args.clone();
     Ok((loaded.entry, rsp))
 }
 
@@ -5218,7 +5513,16 @@ fn main() -> ! {
             }
             let page = faddr & !0xfff;
             let is_write = ferr & 2 != 0;
-            let ok = handle_fault(&mut procs[pi], page, is_write);
+            let mut ok = handle_fault(&mut procs[pi], page, is_write);
+            if !ok && procs[pi].gs_base != 0 {
+                // easyos pins GS to the kernel per-CPU area; service the %gs:
+                // access against the recorded per-thread GS base.
+                let mut gw = tf_load(&procs[pi]);
+                if gs_emulate(&mut procs[pi], &mut gw) {
+                    tf_store(&procs[pi], &gw);
+                    ok = true;
+                }
+            }
             if !ok {
                 let mut rw = tf_load(&procs[pi]);
                 let fpc = rw[R_RIP];
@@ -6230,6 +6534,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
             break;
         }
         // Map the batch in one invoke (<=64 pages); fall back per page.
+        if va_list[0] < 0x80_0000_0000 { for k in 0..n { prepare_low_va(p, va_list[k]); } }
         let mapped = e::vspace_map_range(p.vspace, &slots[..n], va_list[0], vma.rights);
         let mut ok = 0usize;
         if mapped == n as u64 {
@@ -6275,8 +6580,8 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
     let mut t = Proc {
         pid, tid, vspace: parent.vspace, pages: parent.pages.clone_shallow(), huge: parent.huge.clone_shallow(),
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur,
-        mmap_next: parent.mmap_next, fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
-        exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
+        mmap_next: parent.mmap_next, fs_base: if tls != 0 { tls } else { parent.fs_base }, gs_base: parent.gs_base, fds: parent.fds.clone_shallow(),
+        exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(), cmdline: parent.cmdline.clone(),
         wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None,
@@ -6306,8 +6611,8 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let mut child = Proc {
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
-        fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
+        fs_base: parent.fs_base, gs_base: parent.gs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), cmdline: parent.cmdline.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,

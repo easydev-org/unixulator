@@ -215,16 +215,25 @@ if os.environ.get("ANDROID_ART_ROOTFS", "0") == "1" or os.environ.get("ANDROID_F
               "data/system", "data/property", "data/app", "data/cache"]:
         os.makedirs(os.path.join(out, d), exist_ok=True)
 
-    # ART's GetFirstMainlineFrameworkLibraryFilename requires
-    # DEX2OATBOOTCLASSPATH to be a strict *prefix* of BOOTCLASSPATH; the entry
-    # right after the prefix is the "mainline framework library" (framework.jar).
-    # init normally derives this from the APEX classpath files.
-    dex2oat_cp = ":".join([
+    # Boot classpath must match the on-device classpath protos so the prebuilt
+    # boot image's component count lines up:
+    #   /apex/com.android.art/etc/classpaths/bootclasspath.pb:
+    #     core-oj, core-libart, okhttp, bouncycastle, apache-xml
+    #   /system/etc/classpaths/bootclasspath.pb:
+    #     framework, framework-graphics, framework-location, ext,
+    #     telephony-common, voip-common, ims-common, core-icu4j
+    # ART's GetFirstMainlineFrameworkLibraryFilename additionally requires
+    # DEX2OATBOOTCLASSPATH to be a strict prefix of BOOTCLASSPATH; the entry
+    # right after the prefix is the mainline framework jar (framework.jar,
+    # matching the boot-framework.art image extension).
+    art_bcp = ":".join([
         "/apex/com.android.art/javalib/core-oj.jar",
         "/apex/com.android.art/javalib/core-libart.jar",
-        "/apex/com.android.i18n/javalib/core-icu4j.jar",
+        "/apex/com.android.art/javalib/okhttp.jar",
+        "/apex/com.android.art/javalib/bouncycastle.jar",
+        "/apex/com.android.art/javalib/apache-xml.jar",
     ])
-    boot_cp = ":".join([dex2oat_cp,
+    sys_bcp = ":".join([
         "/system/framework/framework.jar",
         "/system/framework/framework-graphics.jar",
         "/system/framework/framework-location.jar",
@@ -232,7 +241,10 @@ if os.environ.get("ANDROID_ART_ROOTFS", "0") == "1" or os.environ.get("ANDROID_F
         "/system/framework/telephony-common.jar",
         "/system/framework/voip-common.jar",
         "/system/framework/ims-common.jar",
+        "/apex/com.android.i18n/javalib/core-icu4j.jar",
     ])
+    dex2oat_cp = art_bcp
+    boot_cp = art_bcp + ":" + sys_bcp
     sys_cp = "/system/framework/com.android.location.provider.jar:/system/framework/services.jar"
     env_pairs = [
         "ANDROID_DATA=/data",

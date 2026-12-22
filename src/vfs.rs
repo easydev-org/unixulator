@@ -750,11 +750,32 @@ static mut PROC_PPID: u64 = 0;
 static mut PROC_TID: u64 = 1;
 static mut PROC_CWD: Option<Vec<u8>> = None;
 static mut PROC_ARGV0: Option<Vec<u8>> = None;
+static mut PROC_CMDLINE: Option<Vec<u8>> = None;
 pub fn set_proc_ctx(pid: u64, ppid: u64, tid: u64, cwd: &[u8], argv0: &[u8]) {
     unsafe {
         PROC_PID = pid; PROC_PPID = ppid; PROC_TID = tid;
         PROC_CWD = Some(cwd.to_vec()); PROC_ARGV0 = Some(argv0.to_vec());
+        PROC_CMDLINE = None;
     }
+}
+/// Full /proc/self/cmdline contents (argv[0] NUL argv[1] NUL ...). ART reads
+/// it to find runtime options such as -Xgc:CMC on the command line.
+pub fn set_proc_cmdline(argv: &[Vec<u8>]) {
+    let mut out: Vec<u8> = Vec::new();
+    for a in argv { out.extend_from_slice(a); out.push(0); }
+    // The prebuilt x86_64 boot image in the Android 15 system image was
+    // generated with the userfaultfd mark-compact GC (boot.oat
+    // concurrent-copying=false).  easyos has no userfaultfd, so ART would
+    // otherwise pick the CC read-barrier GC, reject the boot image
+    // ("ValidateOatFile found read barrier state mismatch") and fall back to
+    // imageless running.  mark_compact.cc::FetchCmdlineGcType() scans
+    // /proc/self/cmdline for -Xgc:CMC, so append it here (adding it to the
+    // real argv would be eaten by Android's linker64 option parser).
+    let is_art = argv.iter().any(|a| a.windows(14).any(|w| w == b"app_process64") || a == b"--zygote");
+    if is_art && !out.windows(8).any(|w| w == b"-Xgc:CMC") {
+        out.extend_from_slice(b"-Xgc:CMC\0");
+    }
+    unsafe { PROC_CMDLINE = Some(out); }
 }
 fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
     let mut b = [0u8; 20]; let mut n = 0usize;
@@ -832,9 +853,9 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             Some(s)
         }
         b"cmdline" => {
-            // argv0 NUL-terminated (only argv[0] is tracked).
-            s.extend_from_slice(&argv0); s.push(0);
-            Some(s)
+            // NUL-separated argv (ART's FetchCmdlineGcType scans it for -Xgc:).
+            if let Some(c) = unsafe { PROC_CMDLINE.clone() } { Some(c) }
+            else { s.extend_from_slice(&argv0); s.push(0); Some(s) }
         }
         b"comm" => { s.extend_from_slice(&argv0); s.push(b'\n'); Some(s) }
         b"cwd" => { let mut v = cwd; v.push(0); Some(v) }

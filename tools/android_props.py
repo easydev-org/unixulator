@@ -455,6 +455,13 @@ def generate(rootfs, android_dir, extra_props=None):
     props.setdefault("ro.product.cpu.abilist", "x86_64")
     props.setdefault("ro.product.cpu.abilist64", "x86_64")
     props.setdefault("ro.product.cpu.abilist32", "")
+    # The prebuilt boot image in the Android 15 x86_64 system image was
+    # generated for the userfaultfd mark-compact GC (boot.oat header:
+    # concurrent-copying=false == gUseReadBarrier=false).  ART selects CMC only
+    # when this property is set (see mark_compact.cc SysPropSaysUffdGc);
+    # otherwise it picks CC, rejects the boot image ("ValidateOatFile found
+    # read barrier state mismatch") and falls back to slow imageless running.
+    props.setdefault("ro.dalvik.vm.enable_uffd_gc", "true")
     props.setdefault("ro.zygote", "zygote64")
     props.setdefault("ro.kernel.qemu", "1")
     props.setdefault("sys.powerctl", "")
