@@ -174,6 +174,11 @@ static mut ST_SYSCALL_NS: u64 = 0;
 static mut ST_FS_NS: u64 = 0;
 static mut ST_MAP_NS: u64 = 0;
 static mut ST_REPLY_NS: u64 = 0;
+static mut ST_TF_NS: u64 = 0;
+static mut ST_MSG_NS: u64 = 0;
+static mut ST_WAKE_NS: u64 = 0;
+static mut ST_SCAN_NS: u64 = 0;
+static mut ST_NR_NS: [u64; 512] = [0; 512];
 static mut ST_NR: [u64; 512] = [0; 512];
 static mut ST_EP_FD: [u64; 64] = [0; 64];
 static mut ST_EP_FD_DEV: [u64; 256] = [0; 256];
@@ -412,6 +417,10 @@ fn stats_dump(tag: &[u8]) {
         console(b" fs="); putn(ST_FS_NS/1_000_000);
         console(b" map="); putn(ST_MAP_NS/1_000_000);
         console(b" reply="); putn(ST_REPLY_NS/1_000_000);
+        console(b" tf="); putn(ST_TF_NS/1_000_000);
+        console(b" msg="); putn(ST_MSG_NS/1_000_000);
+        console(b" wake="); putn(ST_WAKE_NS/1_000_000);
+        console(b" scan="); putn(ST_SCAN_NS/1_000_000);
         console(b" wall="); putn((mono_ns().saturating_sub(ST_T0_NS))/1_000_000);
         console(b"\n");
         // top syscall numbers since last dump
@@ -420,6 +429,12 @@ fn stats_dump(tag: &[u8]) {
         console(b"[lsrv] stats_nr");
         for &(v, nr) in top.iter().take(10) { console(b" "); putn(nr); console(b"="); putn(v); }
         console(b"\n");
+        let mut nrt: Vec<(u64, u64)> = ST_NR_NS.iter().enumerate().filter(|(_, &v)| v > 0).map(|(i, &v)| (v, i as u64)).collect();
+        nrt.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        console(b"[lsrv] stats_nr_ms");
+        for &(v, nr) in nrt.iter().take(12) { console(b" "); putn(nr); console(b"="); putn(v/1_000_000); }
+        console(b"\n");
+        for x in ST_NR_NS.iter_mut() { *x = 0; }
         // per-pid syscall counts since last dump
         if let Some(m) = ST_PID.as_mut() {
             let mut pv: Vec<(u64, u64)> = m.iter().map(|(&pid, &v)| (v, pid)).collect();
@@ -1267,12 +1282,34 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
         }
         if n == 0 { page += 0x1000; continue; }
         let mut ok = 0usize;
-        if e::vspace_map_range(p.vspace, &slots[..n], vas[0], vma.rights) == n as u64 {
-            ok = n;
-        } else {
-            for k in 0..n {
-                if e::vspace_map_rights(p.vspace, slots[k], vas[k], vma.rights) { ok = k + 1; } else { break; }
+        // Cached pages must be mapped read-only (they are shared across
+        // processes); writable private pages use the VMA rights.
+        let all_cached = cached[..n].iter().all(|&c| c);
+        let any_cached = cached[..n].iter().any(|&c| c);
+        if !any_cached {
+            if e::vspace_map_range(p.vspace, &slots[..n], vas[0], vma.rights) == n as u64 {
+                ok = n;
+            } else {
+                for k in 0..n {
+                    if e::vspace_map_rights(p.vspace, slots[k], vas[k], vma.rights) { ok = k + 1; } else { break; }
+                }
             }
+        } else if all_cached {
+            // All shared cache pages: one range map with read-only rights.
+            if e::vspace_map_range(p.vspace, &slots[..n], vas[0], vma.rights & !P_WRITE) == n as u64 {
+                ok = n;
+            } else {
+                for k in 0..n {
+                    if e::vspace_map_rights(p.vspace, slots[k], vas[k], vma.rights & !P_WRITE) { ok = k + 1; } else { break; }
+                }
+            }
+        } else {
+            let mut all_ok = true;
+            for k in 0..n {
+                let r = if cached[k] { vma.rights & !P_WRITE } else { vma.rights };
+                if !e::vspace_map_rights(p.vspace, slots[k], vas[k], r) { all_ok = false; break; }
+            }
+            if all_ok { ok = n; }
         }
         for k in 0..ok {
             let qv = vas[k];
@@ -1639,7 +1676,10 @@ fn vma_for<'a>(p: &'a Proc, page: u64) -> Option<Vma> {
 /// Returns Some(cache slot) when this rootfs page is a full, page-aligned,
 /// read-only file page that can be served from the shared file cache.
 fn fcache_for_vma(vma: &Vma, page: u64) -> Option<usize> {
-    if vma.rights & P_WRITE != 0 { return None; }
+    // Private writable segments can use the shared read-only cache page too:
+    // it is mapped read-only with cow=true, so the first guest write breaks
+    // COW into a private Frame (handle_fault). This avoids re-reading and
+    // copying file pages that are never written.
     match vma.backing {
         Backing::Rootfs { idx: Some(i), vaddr, off, filesz } => {
             if page >= vaddr && page + 0x1000 <= vaddr + filesz && vfs().is_lazy(i) {
@@ -1689,7 +1729,7 @@ fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
     };
     if full_page {
         if let Some(cslot) = fcache_for_vma(&vma, page) {
-            if e::vspace_map_rights(p.vspace, cslot, page, vma.rights) {
+            if e::vspace_map_rights(p.vspace, cslot, page, vma.rights & !P_WRITE) {
                 p.pages.insert(page, Page { slot: cslot, objid: 0, cow: true, fb: false, shm: false, fcache: true });
                 return Some(cslot);
             }
@@ -3340,7 +3380,28 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // only walk pages that actually exist in this range
             let victims: Vec<u64> = p.pages.keys().copied()
                 .filter(|&va| va >= addr && va < addr + len).collect();
-            for va in victims { remove_page(p, va); }
+            if !victims.is_empty() {
+                // Batch contiguous runs into VSPACE_UNMAP_RANGE (one TLB
+                // shootdown per run instead of one per page: munmap of a
+                // large mapping was a top syscall cost during GTK startup).
+                let mut i = 0usize;
+                while i < victims.len() {
+                    let mut j = i + 1;
+                    while j < victims.len() && j - i < 4096
+                        && victims[j] == victims[i] + ((j - i) as u64) * 0x1000 { j += 1; }
+                    if j - i > 1 {
+                        let _ = e::vspace_unmap_range(p.vspace, victims[i], (j - i) as u64);
+                    } else {
+                        let _ = e::vspace_unmap_va(p.vspace, victims[i]);
+                    }
+                    i = j;
+                }
+                for va in victims {
+                    if let Some(pg) = p.pages.remove(&va) {
+                        release_page(&pg);
+                    }
+                }
+            }
             ret = 0;
         }
         12 => { // brk(nva)
@@ -5288,30 +5349,19 @@ fn main() -> ! {
                         let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
                         if woke { continue; }
                     }
-                    // Yield while waiting for guest syscalls (a 10 ms sleep per
-                    // message would slow every guest syscall); back off to a
-                    // real sleep when the guest is quiet so timers still fire.
-                    // Busy-poll: yield_now/sleep here would cost a full timer
-                    // tick (10 ms) per guest syscall; a plain spin keeps
-                    // syscall latency low while still checking epoll timers.
+                    // No guest message pending: yield immediately so the guest
+                    // tasks (same CPU as the server) get the CPU instead of
+                    // competing with a server spin loop. The next guest syscall
+                    // wakes us via the fault endpoint.
                     idle += 1;
-                    // Parked tasks exist, so no guest syscall is outstanding,
-                    // but a parker's timer (epoll/poll/nanosleep) still needs
-                    // re-checking. Spinning here burns one of the two vCPUs and
-                    // starves the guest (all guest tasks created by this
-                    // server are pinned to the same CPU), making every GTK
-                    // cold start several times slower. Go to the scheduler:
-                    // other guest tasks run immediately and parked timers get
-                    // re-checked on the next wake-up.
                     unsafe { ST_SPIN += 1; }
-                    if idle % 32 == 0 { unsafe { ST_YIELD += 1; } e::yield_now(); }
-                    if idle % 256 == 0 { unsafe { ST_SLEEP += 1; } e::sleep(1); }
+                    if idle % 4 == 0 { unsafe { ST_SLEEP += 1; } e::sleep(1); } else { unsafe { ST_YIELD += 1; } e::yield_now(); }
                 }
-                if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns() - tw0; } }
+                if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns().saturating_sub(tw0); } }
             } else {
                 let tw0 = if stats_enabled() { mono_ns() } else { 0 };
                 n = e::recvv(ep_id, &mut w[..8]);
-                if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns() - tw0; } }
+                if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns().saturating_sub(tw0); } }
             }
         }
         have_msg = false;
@@ -5354,7 +5404,7 @@ fn main() -> ! {
             let is_write = ferr & 2 != 0;
             let tf0 = if stats_enabled() { mono_ns() } else { 0 };
             let ok = handle_fault(&mut procs[pi], page, is_write);
-            if stats_enabled() { unsafe { ST_FAULT_NS += mono_ns() - tf0; } }
+            if stats_enabled() { unsafe { ST_FAULT_NS += mono_ns().saturating_sub(tf0); } }
             if !ok {
                 let mut rw = tf_load(&procs[pi]);
                 let fpc = rw[R_RIP];
@@ -5408,7 +5458,9 @@ fn main() -> ! {
             } else { let _ = e::reply(0); }
             continue;
         }
+        let ttf0 = if stats_enabled() { mono_ns() } else { 0 };
         let mut wregs = tf_load(&procs[pi]);
+        if ttf0 != 0 { unsafe { ST_TF_NS += mono_ns().saturating_sub(ttf0); } }
         let nr = wregs[R_RAX];
         let a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
         if stats_enabled() {
@@ -5761,7 +5813,10 @@ fn main() -> ! {
         }
         let ts0 = if stats_enabled() { mono_ns() } else { 0 };
         let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
-        if stats_enabled() { unsafe { ST_SYSCALL_NS += mono_ns() - ts0; } }
+        if stats_enabled() {
+            let dt = mono_ns().saturating_sub(ts0);
+            unsafe { ST_SYSCALL_NS += dt; if (nr as usize) < 512 { ST_NR_NS[nr as usize] += dt; } }
+        }
         // Deliver a pending signal: if a handler is installed, push the return
         // state (rip/rsp) on the guest stack and jump to the handler. The
         // restorer is not executed (handler usually calls _exit or returns once);
@@ -5885,29 +5940,45 @@ fn main() -> ! {
             wregs[R_RAX] = v as u64;
         }
         stats_dump(b"step");
+        let twk0 = if stats_enabled() { mono_ns() } else { 0 };
         // A pipe/socket write or close may have unblocked readers/writers.
-        if nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20 || nr == 41 || nr == 42 || nr == 43 || nr == 44 || nr == 45 || nr == 46 || nr == 47 || nr == 48 || nr == 288 {
+        // fd readiness can only change on I/O, close, or a timer signal, so
+        // skip the (potentially large) epoll re-scan for unrelated syscalls
+        // (mmap, futex, getpid, ... — the vast majority).
+        let io_syscall = nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20
+            || nr == 41 || nr == 42 || nr == 43 || nr == 44 || nr == 45 || nr == 46 || nr == 47
+            || nr == 48 || nr == 49 || nr == 50 || nr == 51 || nr == 52 || nr == 53 || nr == 288
+            || nr == 217 || nr == 232 || nr == 281 || nr == 7 || nr == 271;
+        if io_syscall {
             let _ = wake_pipe_waiters(&mut procs);
+            let _ = wake_epoll_waiters(&mut procs);
+            let _ = wake_sleepers(&mut procs);
+        } else {
+            let _ = wake_sleepers(&mut procs);
         }
-        let _ = wake_epoll_waiters(&mut procs);
-        let _ = wake_sleepers(&mut procs);
+        if twk0 != 0 { unsafe { ST_WAKE_NS += mono_ns().saturating_sub(twk0); } }
         // One syscall: write the edited register context into the TCB, reply to
         // the guest, and block for the next fault-endpoint message (L4
         // reply_and_wait + seL4 ReplyRecv).
+        let tsc0 = if stats_enabled() { mono_ns() } else { 0 };
         let has_evdev_waiter = procs.iter().any(|p| {
             p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
         });
-        if has_evdev_waiter || has_parked(&procs) {
+        let parked_any = has_parked(&procs);
+        if tsc0 != 0 { unsafe { ST_SCAN_NS += mono_ns().saturating_sub(tsc0); } }
+        if has_evdev_waiter || parked_any {
             // At least one task is parked in epoll_wait/nanosleep/evdev read:
             // reply and return to the poll loop so readiness/timers are
             // re-checked (a blocking reply_recv_regs would never reach wakers).
+            let tr0 = if stats_enabled() { mono_ns() } else { 0 };
             tf_store(&procs[pi], &wregs);
             let _ = e::reply(0);
+            if tr0 != 0 { unsafe { ST_REPLY_NS += mono_ns().saturating_sub(tr0); } }
             continue;
         }
         let tr0 = if stats_enabled() { mono_ns() } else { 0 };
         let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
-        if stats_enabled() { unsafe { ST_REPLY_NS += mono_ns() - tr0; } }
+        if stats_enabled() { unsafe { ST_REPLY_NS += mono_ns().saturating_sub(tr0); } }
 
         if nrx == usize::MAX { continue; }
         n = nrx;
@@ -6051,6 +6122,7 @@ fn has_parked(procs: &[Proc]) -> bool {
 /// Resume tasks parked in nanosleep whose deadline passed (or with a pending
 /// signal, which interrupts the sleep with -EINTR). Returns true if any woke.
 fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
+    if !procs.iter().any(|p| !p.exited && p.pending_sleep.is_some()) { return false; }
     let mut woke = false;
     for i in 0..procs.len() {
         if procs[i].exited { continue; }
@@ -6072,6 +6144,10 @@ fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
 /// Resume tasks parked in epoll_wait whose fds became ready or whose timeout
 /// expired (or a signal is pending). Returns true if any waiter was resumed.
 fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
+    // Fast path: most syscalls have no poll/epoll waiter at all.
+    if !procs.iter().any(|p| !p.exited && (p.pending_epoll.is_some() || p.pending_poll.is_some())) {
+        return false;
+    }
     let mut woke = false;
     // poll/ppoll waiters: re-scan the pollfd array.
     for i in 0..procs.len() {
@@ -6110,19 +6186,21 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
         if procs[i].exited { continue; }
         let (epfd, evp, maxev, _timeout, deadline, cap) = match procs[i].pending_epoll { Some(v) => v, None => continue };
         let epid = procs[i].fds.get(&epfd).filter(|f| f.is_dev == 8).map(|f| f.file);
-        let snapshot: Vec<(i32, u32, u64)> = match epid {
-            Some(id) => epolls().get(id).and_then(|e| e.as_ref()).map(|e| e.fds.clone()).unwrap_or_default(),
-            None => Vec::new(),
+        let ep_ptr: *const Epoll = match epid.and_then(|id| epolls().get(id)).and_then(|e| e.as_ref()) {
+            Some(e) => e as *const Epoll,
+            None => continue,
         };
         let mut ready = 0i64;
         let mut out: Vec<u8> = Vec::new();
-        for &(fd, ev, data) in snapshot.iter() {
-            if ready as usize >= maxev { break; }
-            let rev = fd_ready(&procs[i], fd, ev);
-            if rev != 0 {
-                out.extend_from_slice(&(rev).to_le_bytes());
-                out.extend_from_slice(&data.to_le_bytes());
-                ready += 1;
+        unsafe {
+            for &(fd, ev, data) in (*ep_ptr).fds.iter() {
+                if ready as usize >= maxev { break; }
+                let rev = fd_ready(&procs[i], fd, ev);
+                if rev != 0 {
+                    out.extend_from_slice(&(rev).to_le_bytes());
+                    out.extend_from_slice(&data.to_le_bytes());
+                    ready += 1;
+                }
             }
         }
         let mut result: Option<i64> = None;
@@ -6154,6 +6232,7 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
 /// Wake processes parked on a pipe read/write that can now proceed. Returns
 /// true if any waiter was resumed.
 fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
+    if !procs.iter().any(|p| !p.exited && p.pending_pipe.is_some()) { return false; }
     let mut woke = false;
     for i in 0..procs.len() {
         if procs[i].exited { continue; }
@@ -6214,7 +6293,6 @@ fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
         tf_store(&procs[i], &w);
         if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
     }
-    if wake_epoll_waiters(procs) { woke = true; }
     woke
 }
 
@@ -6381,14 +6459,35 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
             break;
         }
         // Map the batch in one invoke (<=64 pages); fall back per page.
-        let mapped = e::vspace_map_range(p.vspace, &slots[..n], va_list[0], vma.rights);
+        // Cached pages are shared read-only; writable private pages use VMA rights.
+        let all_cached = cached[..n].iter().all(|&c| c);
+        let any_cached = cached[..n].iter().any(|&c| c);
         let mut ok = 0usize;
-        if mapped == n as u64 {
-            ok = n;
-        } else {
-            for k in 0..n {
-                if e::vspace_map_rights(p.vspace, slots[k], va_list[k], vma.rights) { ok = k + 1; } else { break; }
+        if !any_cached {
+            let mapped = e::vspace_map_range(p.vspace, &slots[..n], va_list[0], vma.rights);
+            if mapped == n as u64 {
+                ok = n;
+            } else {
+                for k in 0..n {
+                    if e::vspace_map_rights(p.vspace, slots[k], va_list[k], vma.rights) { ok = k + 1; } else { break; }
+                }
             }
+        } else if all_cached {
+            let mapped = e::vspace_map_range(p.vspace, &slots[..n], va_list[0], vma.rights & !P_WRITE);
+            if mapped == n as u64 {
+                ok = n;
+            } else {
+                for k in 0..n {
+                    if e::vspace_map_rights(p.vspace, slots[k], va_list[k], vma.rights & !P_WRITE) { ok = k + 1; } else { break; }
+                }
+            }
+        } else {
+            let mut all_ok = true;
+            for k in 0..n {
+                let r = if cached[k] { vma.rights & !P_WRITE } else { vma.rights };
+                if !e::vspace_map_rights(p.vspace, slots[k], va_list[k], r) { all_ok = false; break; }
+            }
+            if all_ok { ok = n; }
         }
         // Copy contents and register the successfully mapped pages.
         for k in 0..ok {
