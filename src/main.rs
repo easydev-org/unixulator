@@ -166,6 +166,14 @@ static mut ST_LOWER_CACHE_MISS: u64 = 0;
 static mut ST_SPIN: u64 = 0;
 static mut ST_STEP: u64 = 0;
 static mut ST_LAST_MS: u64 = 0;
+static mut ST_T0_NS: u64 = 0;
+static mut ST_WAIT_NS: u64 = 0;
+static mut ST_HANDLE_NS: u64 = 0;
+static mut ST_FAULT_NS: u64 = 0;
+static mut ST_SYSCALL_NS: u64 = 0;
+static mut ST_FS_NS: u64 = 0;
+static mut ST_MAP_NS: u64 = 0;
+static mut ST_REPLY_NS: u64 = 0;
 static mut ST_NR: [u64; 512] = [0; 512];
 static mut ST_EP_FD: [u64; 64] = [0; 64];
 static mut ST_EP_FD_DEV: [u64; 256] = [0; 256];
@@ -397,6 +405,14 @@ fn stats_dump(tag: &[u8]) {
         console(b" bytes="); putn(ST_FS_READ_BYTES);
         console(b" hit="); putn(ST_LOWER_CACHE_HIT);
         console(b" miss="); putn(ST_LOWER_CACHE_MISS);
+        console(b"\n[lsrv] stats_t ms wait="); putn(ST_WAIT_NS/1_000_000);
+        console(b" handle="); putn(ST_HANDLE_NS/1_000_000);
+        console(b" fault="); putn(ST_FAULT_NS/1_000_000);
+        console(b" syscall="); putn(ST_SYSCALL_NS/1_000_000);
+        console(b" fs="); putn(ST_FS_NS/1_000_000);
+        console(b" map="); putn(ST_MAP_NS/1_000_000);
+        console(b" reply="); putn(ST_REPLY_NS/1_000_000);
+        console(b" wall="); putn((mono_ns().saturating_sub(ST_T0_NS))/1_000_000);
         console(b"\n");
         // top syscall numbers since last dump
         let mut top: Vec<(u64, u64)> = ST_NR.iter().enumerate().filter(|(_, &v)| v > 0).map(|(i, &v)| (v, i as u64)).collect();
@@ -530,7 +546,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
         for i in 0..VDSO_PAGES as usize { let _ = e::vspace_map_rights(p.vspace, slots[i], VDSO_BASE + i as u64 * 0x1000, rwx); }
     }
     for i in 0..VDSO_PAGES as usize {
-        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false, shm: false });
+        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false, shm: false, fcache: false });
     }
     // Register a VMA so fork()/mprotect()/munmap() know the vDSO's rights
     // (without it fork would derive read-only rights from a missing VMA and
@@ -868,6 +884,10 @@ struct Page {
     /// Frame into an unrelated process's heap -> cross-process memory
     /// corruption). Fork keeps these mappings shared (not COW).
     shm: bool,
+    /// true for a read-only file-backed page from the shared page cache
+    /// (FCACHE). The Frame is owned by the cache and mapped read-only into
+    /// every process loading the same file page; never pooled/freed here.
+    fcache: bool,
 }
 
 /// A 2 MiB huge page (Frame of FRAME_SIZE_2M) mapped at a 2 MiB-aligned VA.
@@ -979,7 +999,7 @@ fn resolve_page_objid(pg: &mut Page) -> u64 {
 /// Release one Proc's reference to `pg`; pool/destroy the Frame when it was the
 /// last reference. objid == 0 means a private (never shared) page.
 fn release_page(pg: &Page) {
-    if pg.fb || pg.shm { return; } // owned by the zone fb / a shared-memory object, not pooled
+    if pg.fb || pg.shm || pg.fcache { return; } // owned by the zone fb / shm / file cache, not pooled
     if pg.objid == 0 { free_frame(pg.slot, 0); return; }
     let rf = frame_refs();
     let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
@@ -1089,7 +1109,7 @@ fn split_huge_page(p: &mut Proc, hb: u64) -> bool {
         rf.insert(hp.objid, 512);
     }
     for k in 0..512u64 {
-        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false, shm: false });
+        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false, shm: false, fcache: false });
     }
     true
 }
@@ -1216,9 +1236,15 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
         // Build one batch of up to 64 contiguous missing pages.
         let mut vas = [0u64; 64];
         let mut slots = [0usize; 64];
+        let mut cached = [false; 64];
         let mut n = 0usize;
         let mut q = page;
         while q < end && n < 64 && !p.pages.contains_key(&q) {
+            if let Some(cslot) = fcache_for_vma(&vma, q) {
+                vas[n] = q; slots[n] = cslot; cached[n] = true;
+                n += 1; q += 0x1000;
+                continue;
+            }
             let full_page = match vma.backing {
                 Backing::Rootfs { idx, vaddr, off, filesz } => {
                     if q >= vaddr && q + 0x1000 <= vaddr + filesz {
@@ -1235,7 +1261,7 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
                 Some(x) => x,
                 None => break,
             };
-            vas[n] = q; slots[n] = slot;
+            vas[n] = q; slots[n] = slot; cached[n] = false;
             n += 1;
             q += 0x1000;
         }
@@ -1250,6 +1276,10 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
         }
         for k in 0..ok {
             let qv = vas[k];
+            if cached[k] {
+                p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                continue;
+            }
             if let Backing::Rootfs { idx, vaddr, off, filesz } = vma.backing {
                 let poff = qv + 0x1000;
                 let lo = core::cmp::max(qv, vaddr);
@@ -1260,9 +1290,9 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
                     copy_node_chunk_to_frame(idx, fpos, want, slots[k], (lo - qv) as usize);
                 }
             }
-            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false });
+            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false });
         }
-        for k in ok..n { free_frame(slots[k], 0); }
+        for k in ok..n { if !cached[k] { free_frame(slots[k], 0); } }
         page = q;
     }
 }
@@ -1280,6 +1310,12 @@ fn gwrite(p: &mut Proc, va: u64, data: &[u8]) -> usize {
             // fallback preserves the old permissive pager behaviour).
             if populate_page(p, page).is_none() {
                 if map_fresh_page(p, page, P_READ | P_WRITE | P_USER).is_none() { break; }
+            }
+        }
+        if let Some(pg) = p.pages.get(&page).copied() {
+            if pg.fcache {
+                let r = vma_for(p, page).map(|v| v.rights | P_WRITE | P_USER).unwrap_or(P_READ | P_WRITE | P_USER);
+                if !fcache_break(p, page, r, pg) { break; }
             }
         }
         let slot = match p.pages.get(&page) { Some(pg) => pg.slot, None => break };
@@ -1558,7 +1594,7 @@ fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
         // map_into maps with the SharedPage cap's rights (READ|WRITE), which is
         // what we want for a writable fb mapping.
         let _ = rights;
-        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true, shm: false });
+        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true, shm: false, fcache: false });
     }
     true
 }
@@ -1578,7 +1614,7 @@ fn map_frame_slot(p: &mut Proc, va: u64, rights: u8, slot: usize, objid: u64) ->
     }
     // objid stays 0 (unresolved) for a private page; resolve_page_objid is
     // called lazily if the page is shared by fork.
-    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false, fb: false, shm: false });
+    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false, fb: false, shm: false, fcache: false });
     Some(slot)
 }
 
@@ -1598,6 +1634,35 @@ fn vma_for<'a>(p: &'a Proc, page: u64) -> Option<Vma> {
         else { return Some(v); }
     }
     None
+}
+
+/// Returns Some(cache slot) when this rootfs page is a full, page-aligned,
+/// read-only file page that can be served from the shared file cache.
+fn fcache_for_vma(vma: &Vma, page: u64) -> Option<usize> {
+    if vma.rights & P_WRITE != 0 { return None; }
+    match vma.backing {
+        Backing::Rootfs { idx: Some(i), vaddr, off, filesz } => {
+            if page >= vaddr && page + 0x1000 <= vaddr + filesz && vfs().is_lazy(i) {
+                let fpos = (off + (page - vaddr)) as usize;
+                if fpos & 0xfff == 0 { return fcache_get(i, fpos); }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Break a shared file-cache page into a private writable Frame (copy once).
+fn fcache_break(p: &mut Proc, page: u64, rights: u8, old: Page) -> bool {
+    let (nslot, _) = match alloc_frame_uninit() { Some(x) => x, None => return false };
+    let mut tmp = [0u8; 4096];
+    frame_read(old.slot, 0, &mut tmp);
+    frame_write(nslot, 0, &tmp);
+    if !e::vspace_map_rights(p.vspace, nslot, page, rights) {
+        free_frame(nslot, 0); return false;
+    }
+    p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false });
+    true
 }
 
 /// Materialise a lazy page from its VMA (if any). Returns the Frame slot.
@@ -1622,6 +1687,14 @@ fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
         }
         Backing::Anon | Backing::Fb | Backing::Shm { .. } => false,
     };
+    if full_page {
+        if let Some(cslot) = fcache_for_vma(&vma, page) {
+            if e::vspace_map_rights(p.vspace, cslot, page, vma.rights) {
+                p.pages.insert(page, Page { slot: cslot, objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                return Some(cslot);
+            }
+        }
+    }
     let slot = if full_page { map_fresh_page_uninit(p, page, vma.rights)? }
                else { map_fresh_page(p, page, vma.rights)? };
     match vma.backing {
@@ -2084,6 +2157,29 @@ fn copy_node_chunk_to_frame(idx: Option<usize>, fpos: usize, want: usize, slot: 
             }
         }
     }
+}
+
+/// Cross-process cache of read-only file-backed pages (shared libraries and
+/// ELF text/rodata). Key: (vfs node index, page-aligned file offset). The
+/// Frame is owned by the cache and mapped read-only into every process that
+/// loads the page, so the 7 Xfce processes sharing libgtk/libc/libx11 pay one
+/// decode+copy instead of seven. Only complete, page-aligned file pages from
+/// read-only VMAs are cached (writable private data segments are not).
+static mut FCACHE: Option<BTreeMap<(usize, u64), usize>> = None;
+fn fcache_map() -> &'static mut BTreeMap<(usize, u64), usize> {
+    unsafe { if FCACHE.is_none() { FCACHE = Some(BTreeMap::new()); } FCACHE.as_mut().unwrap() }
+}
+const FCACHE_MAX_PAGES: usize = 48 * 1024; // ~192 MiB of unique file pages
+fn fcache_get(idx: usize, fpos: usize) -> Option<usize> {
+    if fpos & 0xfff != 0 { return None; }
+    let key = (idx, fpos as u64);
+    if let Some(&slot) = fcache_map().get(&key) { return Some(slot); }
+    if fcache_map().len() >= FCACHE_MAX_PAGES { return None; }
+    if (fpos as u64) + 4096 > vfs().size_of(idx) { return None; }
+    let (slot, _) = alloc_frame_uninit()?;
+    copy_node_chunk_to_frame(Some(idx), fpos, 4096, slot, 0);
+    fcache_map().insert(key, slot);
+    Some(slot)
 }
 
 /// For a dynamically linked ELF (PT_INTERP), resolve the interpreter path.
@@ -3148,7 +3244,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let pg = base_off + k as u64;
                         let slot = match shm_page_slot(id, pg) { Some(s) => s, None => break };
                         if !e::vspace_map_rights(p.vspace, slot, va, rights) { break; }
-                        p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false, shm: true });
+                        p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false, shm: true, fcache: false });
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
                         va += 4096; k += 1;
                     }
@@ -3203,9 +3299,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             set_vma_prot(p, addr, addr + len, rights);
             let mut va = addr;
             while va < addr + len {
-                if p.pages.contains_key(&va) {
-                    let _ = e::vspace_protect(p.vspace, va, rights);
-                    if let Some(pg) = p.pages.get_mut(&va) { if rights & P_WRITE != 0 { pg.cow = false; } }
+                if let Some(pg) = p.pages.get(&va).copied() {
+                    if pg.fcache {
+                        if rights & P_WRITE != 0 {
+                            // Break the shared cache page into a private copy.
+                            if !fcache_break(p, va, rights, pg) { ret = -12; break; }
+                        } else {
+                            let _ = e::vspace_protect(p.vspace, va, rights);
+                        }
+                    } else {
+                        let _ = e::vspace_protect(p.vspace, va, rights);
+                        if let Some(pg) = p.pages.get_mut(&va) { if rights & P_WRITE != 0 { pg.cow = false; } }
+                    }
                 }
                 va += 0x1000;
             }
@@ -5144,6 +5249,7 @@ fn main() -> ! {
     let mut w = [0u64; 9];
     let mut n = 0usize;
     let mut have_msg = false;
+    unsafe { ST_T0_NS = mono_ns(); }
     loop {
         if procs.iter().all(|p| p.exited) { break; }
         if stats_enabled() { dump_procs(&procs); }
@@ -5152,20 +5258,36 @@ fn main() -> ! {
         // err] (kind 1=VM fault, 2=user exception, 3=delegated syscall) and the
         // faulting task's tid as the message badge (seL4 fault endpoint).
         if !have_msg {
-            // If a task is parked in epoll_wait, poll (so timer deadlines and
-            // fd readiness are re-checked) instead of blocking forever.
+            // Poll only when a parked task has a finite timer deadline or an
+            // external input source (evdev/timerfd/signalfd/eventfd) that cannot
+            // wake us through a guest syscall. Infinite-timeout waiters are
+            // woken by wake_* after each guest syscall, so with none of those we
+            // can block in recvv (no kernel-trap polling while the guest runs).
             let has_epoll = procs.iter().any(|p| !p.exited && (
-                p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() ||
-                p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
+                p.pending_sleep.is_some()
+                || p.itimer_next != 0
+                || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
+                || p.pending_poll.map(|(_, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
+                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
             ));
             if has_epoll {
                 let mut idle = 0u32;
+                let mut last_chk_ms = u64::MAX;
+                let tw0 = if stats_enabled() { mono_ns() } else { 0 };
                 loop {
                     n = e::recvv_nb(ep_id, &mut w[..8]);
                     if n != 0 && n != usize::MAX { break; }
                     if procs.iter().all(|p| p.exited) { break; }
-                    let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
-                    if woke { continue; }
+                    // A parked task can only become woken by a timer deadline or
+                    // an fd becoming ready. Timers tick at 10 ms (clock page
+                    // resolution), so re-scanning every spin just burns CPU and
+                    // allocates per-waiter epoll snapshots; check once per ms.
+                    let now = mono_ms();
+                    if now != last_chk_ms {
+                        last_chk_ms = now;
+                        let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
+                        if woke { continue; }
+                    }
                     // Yield while waiting for guest syscalls (a 10 ms sleep per
                     // message would slow every guest syscall); back off to a
                     // real sleep when the guest is quiet so timers still fire.
@@ -5185,8 +5307,11 @@ fn main() -> ! {
                     if idle % 32 == 0 { unsafe { ST_YIELD += 1; } e::yield_now(); }
                     if idle % 256 == 0 { unsafe { ST_SLEEP += 1; } e::sleep(1); }
                 }
+                if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns() - tw0; } }
             } else {
+                let tw0 = if stats_enabled() { mono_ns() } else { 0 };
                 n = e::recvv(ep_id, &mut w[..8]);
+                if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns() - tw0; } }
             }
         }
         have_msg = false;
@@ -5201,19 +5326,22 @@ fn main() -> ! {
             None => { let _ = e::reply(0); continue; }
         };
         let kind = w[0];
-        if procs[pi].first_sys_ms == 0 { procs[pi].first_sys_ms = mono_ms().max(1); }
-        procs[pi].last_sys_ms = mono_ms();
-        unsafe { if kind == e::FAULT_SYSCALL { ST_SYSCALL += 1; } else { ST_FAULT += 1; } }
-        if kind == e::FAULT_SYSCALL {
-            let nr0 = wregs_get_rax(&procs[pi]);
-            stats_nr(nr0);
-            stats_pid(procs[pi].pid);
-            unsafe {
-                if ST_LAST_NR.is_none() { ST_LAST_NR = Some(BTreeMap::new()); }
-                ST_LAST_NR.as_mut().unwrap().insert(procs[pi].pid, nr0);
-                if ST_LAST_NRS.is_none() { ST_LAST_NRS = Some(BTreeMap::new()); }
-                let r = ST_LAST_NRS.as_mut().unwrap().entry(procs[pi].pid).or_insert_with(Vec::new);
-                r.push(nr0); if r.len() > 8 { r.remove(0); }
+
+        if stats_enabled() {
+            if procs[pi].first_sys_ms == 0 { procs[pi].first_sys_ms = mono_ms().max(1); }
+            procs[pi].last_sys_ms = mono_ms();
+            unsafe { if kind == e::FAULT_SYSCALL { ST_SYSCALL += 1; } else { ST_FAULT += 1; } }
+            if kind == e::FAULT_SYSCALL {
+                let nr0 = wregs_get_rax(&procs[pi]);
+                stats_nr(nr0);
+                stats_pid(procs[pi].pid);
+                unsafe {
+                    if ST_LAST_NR.is_none() { ST_LAST_NR = Some(BTreeMap::new()); }
+                    ST_LAST_NR.as_mut().unwrap().insert(procs[pi].pid, nr0);
+                    if ST_LAST_NRS.is_none() { ST_LAST_NRS = Some(BTreeMap::new()); }
+                    let r = ST_LAST_NRS.as_mut().unwrap().entry(procs[pi].pid).or_insert_with(Vec::new);
+                    r.push(nr0); if r.len() > 8 { r.remove(0); }
+                }
             }
         }
         // Reply to the current event and receive the next one in one syscall
@@ -5224,7 +5352,9 @@ fn main() -> ! {
             let ferr = w[3];
             let page = faddr & !0xfff;
             let is_write = ferr & 2 != 0;
+            let tf0 = if stats_enabled() { mono_ns() } else { 0 };
             let ok = handle_fault(&mut procs[pi], page, is_write);
+            if stats_enabled() { unsafe { ST_FAULT_NS += mono_ns() - tf0; } }
             if !ok {
                 let mut rw = tf_load(&procs[pi]);
                 let fpc = rw[R_RIP];
@@ -5281,8 +5411,10 @@ fn main() -> ! {
         let mut wregs = tf_load(&procs[pi]);
         let nr = wregs[R_RAX];
         let a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
-        stats_trace(procs[pi].pid, nr, a);
-        g_ring_push(mono_ms(), procs[pi].pid, nr, a[0], a[1], a[2]);
+        if stats_enabled() {
+            stats_trace(procs[pi].pid, nr, a);
+            g_ring_push(mono_ms(), procs[pi].pid, nr, a[0], a[1], a[2]);
+        }
 
         if stats_enabled() && (nr == 60 || nr == 231) {
             console(b"[lsrv] exit pid="); putn(procs[pi].pid);
@@ -5627,7 +5759,9 @@ fn main() -> ! {
                 continue;
             }
         }
+        let ts0 = if stats_enabled() { mono_ns() } else { 0 };
         let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
+        if stats_enabled() { unsafe { ST_SYSCALL_NS += mono_ns() - ts0; } }
         // Deliver a pending signal: if a handler is installed, push the return
         // state (rip/rsp) on the guest stack and jump to the handler. The
         // restorer is not executed (handler usually calls _exit or returns once);
@@ -5771,7 +5905,9 @@ fn main() -> ! {
             let _ = e::reply(0);
             continue;
         }
+        let tr0 = if stats_enabled() { mono_ns() } else { 0 };
         let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
+        if stats_enabled() { unsafe { ST_REPLY_NS += mono_ns() - tr0; } }
 
         if nrx == usize::MAX { continue; }
         n = nrx;
@@ -6149,7 +6285,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             }
             // release this Proc's reference to the shared old Frame
             release_page(&pg);
-            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false });
+            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false });
             return true;
         }
         // Already mapped and writable (or a read fault): re-execute.
@@ -6164,7 +6300,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             let idx = ((page - vma.start) / 0x1000) as usize;
             if idx < f.pages.len() && p.tid != 0 {
                 if e::map_into(p.tid, f.pages[idx], page).is_some() {
-                    p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false });
+                    p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false, fcache: false });
                     return true;
                 }
             }
@@ -6175,7 +6311,15 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // faulting page in one trap. File-backed (rootfs) segments are dense and
     // read through at startup, so they get a much larger window than anonymous
     // mappings (which may be large and sparse, e.g. a 2 MiB heap or a mmap).
-    let win_pages: u64 = match vma.backing { Backing::Rootfs { .. } => 512, Backing::Anon | Backing::Fb | Backing::Shm { .. } => 64 };
+    // Forward-fault window. Read-only file pages come from the shared file
+    // cache (cheap, shared across processes), so a moderate window is enough;
+    // writable file segments are private copies, and eagerly copying 512 pages
+    // (2 MiB) on the first data-segment fault wastes a lot of CPU on mostly
+    // untouched .data/.bss pages, so keep it small.
+    let win_pages: u64 = match vma.backing {
+        Backing::Rootfs { .. } => if vma.rights & P_WRITE != 0 { 8 } else { 512 },
+        Backing::Anon | Backing::Fb | Backing::Shm { .. } => 64,
+    };
     populate_window(p, page, win_pages, &vma)
 }
 
@@ -6197,6 +6341,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
         let mut va_list = [0u64; 64];
         let mut slots = [0usize; 64];
         let mut objs = [0u64; 64];
+        let mut cached = [false; 64];
         let mut n = 0usize;
         let mut q = cur;
         while q < win_end && n < 64 {
@@ -6205,6 +6350,11 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                 // in the VA sequence because MAP_RANGE maps consecutive pages).
                 if n == 0 { cur = q + 0x1000; q += 0x1000; continue; }
                 break;
+            }
+            if let Some(cslot) = fcache_for_vma(vma, q) {
+                va_list[n] = q; slots[n] = cslot; objs[n] = 0; cached[n] = true;
+                n += 1; q += 0x1000;
+                continue;
             }
             let full_page = match vma.backing {
                 Backing::Rootfs { idx, vaddr, off, filesz } => {
@@ -6222,7 +6372,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                 Some(x) => x,
                 None => break,
             };
-            va_list[n] = q; slots[n] = slot; objs[n] = objid;
+            va_list[n] = q; slots[n] = slot; objs[n] = objid; cached[n] = false;
             n += 1;
             q += 0x1000;
         }
@@ -6243,6 +6393,10 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
         // Copy contents and register the successfully mapped pages.
         for k in 0..ok {
             let va = va_list[k];
+            if cached[k] {
+                p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                continue;
+            }
             if let Backing::Rootfs { idx, vaddr, off, filesz } = vma.backing {
                 let poff = va + 0x1000;
                 let lo = core::cmp::max(va, vaddr);
@@ -6253,10 +6407,10 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                     copy_node_chunk_to_frame(idx, fpos, want, slots[k], (lo - va) as usize);
                 }
             }
-            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false });
+            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false });
         }
         // Release any frames that failed to map (or were never mapped).
-        for k in ok..n { free_frame(slots[k], objs[k]); }
+        for k in ok..n { if !cached[k] { free_frame(slots[k], objs[k]); } }
         if ok < n { break; }
         cur = q;
     }
@@ -6337,7 +6491,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     let mut i = 0usize;
     while i < pages_sorted.len() {
         let (va0, pg0) = pages_sorted[i];
-        if pg0.fb || pg0.shm { i += 1; continue; } // re-mapped shared in the child below
+        if pg0.fb || pg0.shm || pg0.fcache { i += 1; continue; } // re-mapped shared in the child below
         let vma0 = vma_for(parent, va0);
         let x0 = if vma0.map(|v| v.rights & P_EXEC != 0).unwrap_or(false) { P_EXEC } else { 0 };
         let ro0 = P_READ | P_USER | x0;
@@ -6376,7 +6530,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
                 o
             } else { 0 };
             frame_ref_inc(oid);
-            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false, shm: false });
+            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false, shm: false, fcache: false });
         }
         if np0 {
             let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
@@ -6412,7 +6566,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     for (&va, pg) in parent.pages.iter() {
         if pg.fb {
             if e::map_into(tid, pg.slot, va).is_some() {
-                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true, shm: false });
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true, shm: false, fcache: false });
             }
             continue;
         }
@@ -6422,7 +6576,16 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
             // same memfd.
             let r = vma_for(parent, va).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
             if e::vspace_map_rights(tid, pg.slot, va, r) {
-                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: false, shm: true });
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: false, shm: true, fcache: false });
+            }
+            continue;
+        }
+        if pg.fcache {
+            // Shared read-only file-cache page: map the same Frame read-only
+            // in the child (writes on either side break COW privately).
+            let r = vma_for(parent, va).map(|v| v.rights & !P_WRITE).unwrap_or(P_READ | P_USER);
+            if e::vspace_map_rights(tid, pg.slot, va, r) {
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: true, fb: false, shm: false, fcache: true });
             }
         }
     }

@@ -295,7 +295,9 @@ impl Vfs {
                     return Ok((e.k, e.sz));
                 }
                 unsafe { ST_LOWER_CACHE_MISS += 1; ST_FS_STAT += 1; }
+                let tf0 = if stats_enabled() { crate::mono_ns() } else { 0 };
                 let r = c.stat(path);
+                if tf0 != 0 { unsafe { ST_FS_NS += crate::mono_ns() - tf0; } }
                 let e = match r {
                     Ok((k, sz)) => CachedStat { k, sz, err: 0 },
                     Err(err) => CachedStat { k: 0, sz: 0, err },
@@ -502,7 +504,9 @@ impl Vfs {
                     let clen = core::cmp::min(READ_CACHE_CHUNK, size.saturating_sub(coff));
                     if read_cache_find(&n.path, ci).is_none() {
                         unsafe { ST_FS_READ += 1; ST_FS_READ_BYTES += clen as u64; }
+                        let tf0 = if stats_enabled() { crate::mono_ns() } else { 0 };
                         let x = c.read_at(&n.path, coff as u64, clen)?;
+                        if tf0 != 0 { unsafe { ST_FS_NS += crate::mono_ns() - tf0; } }
                         read_cache_put(&n.path, ci, x);
                     }
                     // Copy straight out of the cache (no per-call 64 KiB clone).
