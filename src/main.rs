@@ -5616,7 +5616,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: true, group_id: if parent.is_thread { parent.group_id } else { parent.pid },
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
-        uid: 0, euid: 0, gid: 0, egid: 0,
+        uid: parent.uid, euid: parent.euid, gid: parent.gid, egid: parent.egid,
     };
     // Threads share the leader's fd table (CLONE_FILES): no refcount change.
     // Wire the thread's TCB exactly like a process task: fault endpoint,
@@ -5647,7 +5647,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
-        uid: 0, euid: 0, gid: 0, egid: 0,
+        uid: parent.uid, euid: parent.euid, gid: parent.gid, egid: parent.egid,
     };
     for f in child.fds.values() { inc_pipe_end(f); }
     // COW fork: share the parent's materialised Frames read-only with the child.
