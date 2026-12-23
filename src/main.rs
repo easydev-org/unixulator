@@ -5559,12 +5559,15 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                 }
             }
         } else {
-            let mut all_ok = true;
+            // Mixed cached/private batch: map page by page and count the
+            // prefix that actually mapped. A partial failure must NOT free the
+            // frames of pages already mapped (their PTEs would stay pointing at
+            // frames recycled for other pages -> aliasing/corruption).
             for k in 0..n {
                 let r = if cached[k] { vma.rights & !P_WRITE } else { vma.rights };
-                if !e::vspace_map_rights(p.vspace, slots[k], va_list[k], r) { all_ok = false; break; }
+                if e::vspace_map_rights(p.vspace, slots[k], va_list[k], r) { ok = k + 1; }
+                else { break; }
             }
-            if all_ok { ok = n; }
         }
         // Copy contents and register the successfully mapped pages.
         for k in 0..ok {
