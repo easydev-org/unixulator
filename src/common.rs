@@ -100,13 +100,20 @@ unsafe fn heap_add_arena(block: *mut u8, size: usize) {
 
 /// Grow the heap by one untyped-backed arena. Returns false if the untyped
 /// pool cannot supply it (or we are not running on easyos).
-unsafe fn heap_grow() -> bool {
+unsafe fn heap_grow(need: usize) -> bool {
     if HEAP_ARENAS.is_none() { HEAP_ARENAS = Some(Vec::new()); }
     if HEAP_ARENAS.as_ref().unwrap().len() >= 64 { return false; }
-    let rgn = match e::region_create_scatter(HEAP_ARENA_PAGES) { Some(r) => r, None => return false };
+    // A single allocation can be larger than the default 16 MiB arena (e.g.
+    // reading a large ELF like Hyprland's 17 MB binary). Size the arena so the
+    // request fits, with 16 MiB of slack for smaller allocations.
+    let mut pages = HEAP_ARENA_PAGES;
+    let want = ((need as u64 + 0x1000 - 1) / 0x1000) + HEAP_ARENA_PAGES;
+    if want > pages { pages = want; }
+    if pages > 32768 { pages = 32768; } // 128 MiB cap per arena
+    let rgn = match e::region_create_scatter(pages) { Some(r) => r, None => return false };
     let va = match e::region_map(rgn) { Some(v) => v, None => return false };
     HEAP_ARENAS.as_mut().unwrap().push(rgn);
-    heap_add_arena(va as *mut u8, (HEAP_ARENA_PAGES as usize) * 4096);
+    heap_add_arena(va as *mut u8, (pages as usize) * 4096);
     true
 }
 
@@ -158,7 +165,7 @@ unsafe impl core::alloc::GlobalAlloc for HeapAlloc {
             }
             // Out of free space: grow with an untyped-backed arena and retry.
             // (Growth uses only kernel invokes, never the Rust allocator.)
-            if !heap_grow() { break; }
+            if !heap_grow(size + 16) { break; }
         }
         e::console_write(b"[lsrv] OOM heap size="); putn(layout.size() as u64); e::console_write(b"\n");
         core::ptr::null_mut()
