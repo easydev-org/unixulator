@@ -1313,6 +1313,11 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
             if let Some((h, t)) = input_head_tail(dev) { if h != t { rev = EPOLLIN; } }
         } else if f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 {
             rev = fd_ready_extra(p, &f);
+        } else if f.is_dev == 8 {
+            // nested epoll: ready when any fd registered in the inner epoll is
+            // ready. Python's asyncio selector watches wlroots' wl_event_loop fd
+            // (an epoll fd) this way.
+            if epoll_any_ready(p, f.file, 0) { rev = EPOLLIN; }
         } else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
@@ -1320,6 +1325,31 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
         else { rev = EPOLLIN | EPOLLOUT; }
     } else if fd <= 2 { rev = EPOLLOUT; if fd == 0 { rev |= EPOLLIN; } }
     rev & (want | EPOLLERR | EPOLLHUP)
+}
+/// True if any fd registered in epoll `id` is currently ready.
+fn epoll_any_ready(p: &Proc, id: usize, depth: u32) -> bool {
+    if depth > 4 { return false; }
+    let es = epolls();
+    let Some(Some(ep)) = es.get(id) else { return false; };
+    for &(fd, want, _) in ep.fds.iter() {
+        // Look at the raw readiness including HUP/ERR (wakeups even if the
+        // caller only asked for IN).
+        let r = fd_ready_inner(p, fd, want | EPOLLIN | EPOLLOUT, depth + 1);
+        if r != 0 { return true; }
+        let _ = r;
+    }
+    false
+}
+/// fd_ready with recursion depth for nested epolls.
+fn fd_ready_inner(p: &Proc, fd: i32, want: u32, depth: u32) -> u32 {
+    if fd < 0 { return 0; }
+    if let Some(f) = p.fds.get(&fd).copied() {
+        if f.is_dev == 8 {
+            let r = if epoll_any_ready(p, f.file, depth) { EPOLLIN } else { 0 };
+            return r & (want | EPOLLERR | EPOLLHUP);
+        }
+    }
+    fd_ready(p, fd, want)
 }
 
 // ---- pipes (Phase 4) ----
@@ -2327,7 +2357,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // that failure; accepting it makes the fd "always ready",
                     // and the guest spins in epoll_wait re-dispatching it
                     // forever (starves every other task).
-                    let regular = p.fds.get(&fd).map(|f| f.is_dev == 0 || f.is_dir || matches!(f.is_dev, 4 | 5 | 8)).unwrap_or(false);
+                    let regular = p.fds.get(&fd).map(|f| f.is_dev == 0 || f.is_dir || matches!(f.is_dev, 4 | 5)).unwrap_or(false);
                     if regular { ret = -1; }
                     else if tbl.fds.iter().any(|&(f, _, _)| f == fd) { ret = -17; }
                     else { tbl.fds.push((fd, ev, data)); ret = 0; }
