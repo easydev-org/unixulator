@@ -2126,10 +2126,16 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = -17; // EEXIST
                 return Some(ret);
             }
+            // A non-zero hint must be a canonical user address; glibc passes
+            // garbage/high hints (e.g. 0x98968de4...) that produce non-canonical
+            // mappings and #GP when touched. Ignore such hints (Linux treats
+            // addr as a hint only when not MAP_FIXED).
+            let hint_ok = addr >= 0x10000 && addr < 0x0000_8000_0000_0000 && addr & 0xfff == 0;
+            if (fixed || fixed_noreplace) && addr >= 0x0000_8000_0000_0000 { ret = -22; return Some(ret); }
             let base = if (fixed || fixed_noreplace) && addr != 0 { addr & !0xfff } else {
-                // Non-fixed: honour a free page-aligned hint, else allocate
-                // from mmap_next, skipping over any existing mapping.
-                let mut b = if addr != 0 && addr & 0xfff == 0 && !overlaps(p, addr, addr + len) { addr } else { p.mmap_next };
+                // Non-fixed: honour a free page-aligned in-range hint, else
+                // allocate from mmap_next, skipping over any existing mapping.
+                let mut b = if hint_ok && !overlaps(p, addr, addr + len) { addr } else { p.mmap_next };
                 while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
                 b
             };
@@ -2357,7 +2363,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // that failure; accepting it makes the fd "always ready",
                     // and the guest spins in epoll_wait re-dispatching it
                     // forever (starves every other task).
-                    let regular = p.fds.get(&fd).map(|f| f.is_dev == 0 || f.is_dir || matches!(f.is_dev, 4 | 5)).unwrap_or(false);
+                    // Pipes (4/5), sockets (7), eventfd/timerfd/signalfd and epoll
+                    // fds all support poll and must be accepted; only regular VFS
+                    // files and directories are rejected.
+                    let regular = p.fds.get(&fd).map(|f| f.is_dev == 0 || f.is_dir).unwrap_or(false);
                     if regular { ret = -1; }
                     else if tbl.fds.iter().any(|&(f, _, _)| f == fd) { ret = -17; }
                     else { tbl.fds.push((fd, ev, data)); ret = 0; }
