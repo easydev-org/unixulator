@@ -2929,7 +2929,24 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
             let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
             let dev_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev).unwrap_or(0);
-            if req == 0x541B { // FIONREAD: bytes available without blocking
+            // FIONBIO (0x5421): Python's setblocking(False) uses this ioctl (not
+            // fcntl F_SETFL); without it asyncio's signal.set_wakeup_fd() sees the
+            // socketpair fd as blocking and raises ValueError. FIOASYNC (0x5452)
+            // is a no-op flag toggle we acknowledge.
+            if req == 0x5421 || req == 0x5452 {
+                let mut on = false;
+                if a[2] != 0 {
+                    let mut b = [0u8; 4];
+                    gread(p, a[2], &mut b);
+                    on = u32::from_le_bytes(b) != 0;
+                }
+                if req == 0x5421 {
+                    if let Some(f) = p.fds.get_mut(&(a[0] as i32)) {
+                        if on { f.flags |= 0x800; } else { f.flags &= !0x800; }
+                    }
+                }
+                ret = 0;
+            } else if req == 0x541B { // FIONREAD: bytes available without blocking
                 let f = p.fds.get(&(a[0] as i32)).copied();
                 let mut avail: i32 = 0;
                 if let Some(f) = f {
@@ -3437,7 +3454,24 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
             let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
             let dev_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev).unwrap_or(0);
-            if req == 0x541B { // FIONREAD: bytes available without blocking
+            // FIONBIO (0x5421): Python's setblocking(False) uses this ioctl (not
+            // fcntl F_SETFL); without it asyncio's signal.set_wakeup_fd() sees the
+            // socketpair fd as blocking and raises ValueError. FIOASYNC (0x5452)
+            // is a no-op flag toggle we acknowledge.
+            if req == 0x5421 || req == 0x5452 {
+                let mut on = false;
+                if a[2] != 0 {
+                    let mut b = [0u8; 4];
+                    gread(p, a[2], &mut b);
+                    on = u32::from_le_bytes(b) != 0;
+                }
+                if req == 0x5421 {
+                    if let Some(f) = p.fds.get_mut(&(a[0] as i32)) {
+                        if on { f.flags |= 0x800; } else { f.flags &= !0x800; }
+                    }
+                }
+                ret = 0;
+            } else if req == 0x541B { // FIONREAD: bytes available without blocking
                 let f = p.fds.get(&(a[0] as i32)).copied();
                 let mut avail: i32 = 0;
                 if let Some(f) = f {
@@ -3523,7 +3557,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if gread(p, a[1] + i * 8, &mut pb) < 8 { break; }
                     let pp = rd64(&pb, 0);
                     if pp == 0 { break; }
-                    argv.push(gread_cstr(p, pp, 512));
+                    argv.push(gread_cstr(p, pp, 8192));
                 }
             }
             let mut envp_g: Vec<Vec<u8>> = Vec::new();
@@ -3533,7 +3567,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if gread(p, a[2] + i * 8, &mut pb) < 8 { break; }
                     let pp = rd64(&pb, 0);
                     if pp == 0 { break; }
-                    envp_g.push(gread_cstr(p, pp, 1024));
+                    envp_g.push(gread_cstr(p, pp, 8192));
                 }
             }
             // Load the new image into the same process's VSpace: unmap all pages,
