@@ -1318,7 +1318,8 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
             // ready. Python's asyncio selector watches wlroots' wl_event_loop fd
             // (an epoll fd) this way.
             if epoll_any_ready(p, f.file, 0) { rev = EPOLLIN; }
-        } else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
+        } else if f.is_dev == 15 { rev = EPOLLOUT; }
+        else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
         else if f.is_dev == 0 { rev = 0; } // regular VFS file: epoll never watches it
@@ -1578,6 +1579,10 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 15 { // netlink socket: no kernel uevents
+            let fl = p.fds.get(&fd).map(|f| f.flags).unwrap_or(0);
+            return if fl & 0x800 != 0 { -11 } else { -11 };
+        }
         if fdinfo.is_dev == 11 { // eventfd read: 8 bytes, consume (or decrement if semaphore)
             if fdinfo.file >= eventfds().len() { return -9; }
             let ef = match eventfds()[fdinfo.file].as_mut() { Some(e) => e, None => return -9 };
@@ -1781,6 +1786,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if let Some(f) = p.fds.get_mut(&fd) { f.pos += done; }
             return done as i64;
         }
+        if fdinfo.is_dev == 15 { return len as i64; } // netlink send: discard
         if fdinfo.is_dev == 7 {
             let sid = fdinfo.file;
             let us = unix_socks();
@@ -1857,6 +1863,11 @@ fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
     };
     if slash && out != b"/" { out.push(b'/'); }
     Some(out)
+}
+
+static mut NL_NEXT: usize = 0;
+fn netlink_next() -> usize {
+    unsafe { NL_NEXT += 1; NL_NEXT }
 }
 
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> Option<i64> {
@@ -3636,7 +3647,16 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         41 => { // socket(domain, type, protocol)
             let domain = a[0] as i32; let ty = a[1] as i32; let _proto = a[2];
-            if domain != 1 { ret = -97; } // AF_UNIX only -> EAFNOSUPPORT
+            if domain == 16 { // AF_NETLINK: udev monitor socket (no kernel events)
+                let nonblock = ty & 0x800 != 0;
+                let cloexec = ty & 0x80000 != 0;
+                let fds_nl = netlink_next();
+                let fd = 3i32; let mut fd = fd;
+                while p.fds.contains_key(&fd) { fd += 1; }
+                p.fds.insert(fd, Fd { file: fds_nl, pos: 0, is_dir: false, is_dev: 15,
+                    flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
+                ret = fd as i64;
+            } else if domain != 1 { ret = -97; } // AF_UNIX only -> EAFNOSUPPORT
             else {
                 let nonblock = ty & 0x800 != 0;
                 let cloexec = ty & 0x80000 != 0;
@@ -3652,7 +3672,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         42 => { // connect(fd, addr, len)
             let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
-            if alen < 2 || alen > 110 { ret = -22; }
+            if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
+                ret = 0; // netlink connect: nothing to connect to (no uevents)
+            }
+            else if alen < 2 || alen > 110 { ret = -22; }
             else if unix_sock_fd(p, fd).is_none() { ret = -88; } // ENOTSOCK
             else {
                 let mut sb = [0u8; 110];
@@ -3837,7 +3860,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         49 => { // bind(fd, addr, len)
             let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
-            if alen < 2 || alen > 110 { ret = -22; }
+            if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
+                ret = 0; // netlink bind: accept (no uevents will arrive)
+            }
+            else if alen < 2 || alen > 110 { ret = -22; }
             else if let Some((sid, _)) = unix_sock_fd(p, fd) {
                 let mut sb = [0u8; 110];
                 gread(p, addr, &mut sb[..alen]);
@@ -3885,7 +3911,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         51 => { // getsockname(fd, addr, alen)
             let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
-            if let Some((sid, _)) = unix_sock_fd(p, fd) {
+            if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
+                // sockaddr_nl { family=AF_NETLINK, pad, pid, groups }
+                let mut sb = [0u8; 12];
+                sb[0] = 16; sb[1] = 0;
+                sb[4..8].copy_from_slice(&(p.pid as u32).to_le_bytes());
+                let mut l = [0u8; 4];
+                gread(p, alenp, &mut l);
+                let want = (u32::from_le_bytes(l) as usize).min(12);
+                gwrite(p, addr, &sb[..want]);
+                gwrite(p, alenp, &12u32.to_le_bytes());
+                ret = 0;
+            } else if let Some((sid, _)) = unix_sock_fd(p, fd) {
                 let us = unix_socks();
                 let path = us.get(sid).and_then(|x| x.as_ref()).map(|u| u.path.clone()).unwrap_or_default();
                 let mut sb = [0u8; 110];
@@ -3943,7 +3980,24 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         55 => { // getsockopt(fd, level, opt, val, lenp)
             let fd = a[0] as i32; let _level = a[1] as i32; let opt = a[2] as i32; let val = a[3]; let lenp = a[4];
-            if unix_sock_fd(p, fd).is_none() { ret = -88; }
+            if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
+                let mut l = [0u8; 4];
+                gread(p, lenp, &mut l);
+                let lv = u32::from_le_bytes(l) as usize;
+                let v: u32 = match opt {
+                    3 => 3,      // SO_TYPE = SOCK_RAW
+                    4 => 0,      // SO_ERROR
+                    7 | 8 => 212992,
+                    39 => 16,    // SO_DOMAIN = AF_NETLINK
+                    38 => 15,    // SO_PROTOCOL = NETLINK_KOBJECT_UEVENT
+                    40 => 0,     // SO_PEERGROUPS
+                    _ => 0,
+                };
+                let want = core::cmp::min(lv, 4);
+                gwrite(p, val, &v.to_le_bytes()[..want]);
+                gwrite(p, lenp, &4u32.to_le_bytes());
+                ret = 0;
+            } else if unix_sock_fd(p, fd).is_none() { ret = -88; }
             else {
                 let mut l = [0u8; 4];
                 gread(p, lenp, &mut l);
