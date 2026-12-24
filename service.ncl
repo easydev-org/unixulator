@@ -4,7 +4,7 @@
 #   0 own request endpoint
 #   1 own Reply object
 #   2 IF_FS_OPEN (fs-image / vfsd session endpoint)
-#   3 RAM untyped (phase A: frame/object self-allocation; 24 bits = 64 MiB)
+#   3 RAM untyped (phase A: frame/object self-allocation; 25 bits = 64 MiB)
 let base = {
   name = "linuxserver",
   version = "0.1.0",
@@ -14,7 +14,7 @@ let base = {
     { kind = "own_ep" },
     { kind = "own_reply" },
     { kind = "interface", kind_id = 2 },
-    { kind = "untyped", bits = 24 },
+    { kind = "untyped", bits = 25 },
   ],
   deps = [],
   flags = [],

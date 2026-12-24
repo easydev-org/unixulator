@@ -109,6 +109,9 @@ unsafe fn heap_grow(need: usize) -> bool {
     let mut pages = HEAP_ARENA_PAGES;
     let want = ((need as u64 + 0x1000 - 1) / 0x1000) + HEAP_ARENA_PAGES;
     if want > pages { pages = want; }
+    // Round up to a whole number of 2 MiB Frames (region_create_scatter maps
+    // 2 MiB large pages on seL4).
+    pages = (pages + 511) & !511;
     if pages > 32768 { pages = 32768; } // 128 MiB cap per arena
     let rgn = match e::region_create_scatter(pages) { Some(r) => r, None => return false };
     let va = match e::region_map(rgn) { Some(v) => v, None => return false };

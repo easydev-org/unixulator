@@ -7,7 +7,7 @@ pub const REQUIRES: &[CapDecl] = &[
     CapDecl::OwnEndpoint,
     CapDecl::OwnReply,
     CapDecl::Interface(IF_FS_OPEN),
-    CapDecl::Untyped(24),
+    CapDecl::Untyped(25),
 ];
 pub const SERVICE: ServiceDecl = ServiceDecl::new(b"linuxserver", PROVIDES, REQUIRES);
 
