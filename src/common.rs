@@ -537,6 +537,8 @@ pub fn frame_ref_inc(objid: u64) {
 /// CAP_OBJID invoke.
 pub fn resolve_page_objid(pg: &mut Page) -> u64 {
     if pg.objid == 0 {
+        // seL4 has no kernel object ids; the server-side Frame cap slot is
+        // the stable identity of the Frame (dup caps are per-mapping only).
         if let Some(oid) = e::cap_objid(pg.slot) {
             pg.objid = oid;
             frame_ref_inc(oid);
@@ -628,25 +630,13 @@ pub fn free_frame_maybe_huge(slot: usize, objid: u64) {
 /// Try to map the 2 MiB huge page covering `page` for an anonymous VMA.
 /// Returns true if the whole 2 MiB range is now mapped (via a huge Frame).
 pub fn try_map_huge<P: AsCtx>(p: &mut P, page: u64, vma: &Vma) -> bool {
-    // Anonymous VMAs only: file-backed segments are copied lazily and eagerly
-    // filling a whole 2 MiB frame per segment costs more than it saves.
-    if !matches!(vma.backing, Backing::Anon) { return false; }
-    if p.pages().contains_key(&page) || p.huge().contains_key(&(page & !0x1f_ffff)) { return false; }
-    let hb = page & !(0x20_0000u64 - 1);
-    // The whole 2 MiB range must lie inside the VMA.
-    if hb < vma.start || hb + 0x20_0000 > vma.end { return false; }
-    // No 4 KiB page may already be materialised inside the range.
-    if p.pages().range(hb..hb + 0x20_0000).next().is_some() { return false; }
-    let (slot, objid) = match alloc_huge_frame() { Some(x) => x, None => return false };
-    if !e::vspace_map_rights(p.vspace(), slot, hb, vma.rights) {
-        free_frame_maybe_huge(slot, objid);
-        return false;
-    }
-    huge_objids().insert(objid, true);
-    frame_ref_inc(objid);
-    p.huge_mut().insert(hb, HugePage { slot, objid, rights: vma.rights });
-    true
+    // seL4 has no VSPACE_SPLIT: a 2 MiB huge Frame cannot be split into 4 KiB
+    // leaves for COW/fork, so huge pages stay disabled on this ABI and all
+    // mappings use 4 KiB Frames.
+    let _ = (p, page, vma);
+    false
 }
+
 /// Split a 2 MiB huge page into 512 materialised 4 KiB Pages (keeps the same
 /// Frame object; kernel VSPACE_SPLIT installs the 512 PTEs and bumps the
 /// frame's mapping refs to 512). Returns false if the split failed.
