@@ -1,5 +1,5 @@
-//! Declarative manifest for linuxserver (seL4 ABI, phase A).
-use easy_svc::proto::IF_FS_OPEN;
+//! Declarative manifest for linuxserver (seL4 ABI).
+use easy_svc::proto::{IF_DISPLAY_MGR, IF_FS_OPEN, IF_INPUT, IF_NET_REQ};
 use easy_svc::service::{CapDecl, InterfaceDecl, ServiceDecl};
 
 pub const PROVIDES: &[InterfaceDecl] = &[];
@@ -7,7 +7,10 @@ pub const REQUIRES: &[CapDecl] = &[
     CapDecl::OwnEndpoint,
     CapDecl::OwnReply,
     CapDecl::Interface(IF_FS_OPEN),
-    CapDecl::Untyped(25),
+    CapDecl::Untyped(24),
+    CapDecl::Interface(IF_DISPLAY_MGR),
+    CapDecl::Interface(IF_INPUT),
+    CapDecl::Interface(IF_NET_REQ),
 ];
 pub const SERVICE: ServiceDecl = ServiceDecl::new(b"linuxserver", PROVIDES, REQUIRES);
 

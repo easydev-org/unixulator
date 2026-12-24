@@ -42,6 +42,13 @@ pub const FRAME_SIZE_2M: u64 = 0x20_0000;
 // Startup capability slot indices (order of REQUIRES in service.rs).
 const CAP_FS_IDX: usize = 2;
 const CAP_UNTYPED_IDX: usize = 3;
+const CAP_DISPLAY_IDX: usize = 4;
+const CAP_INPUT_IDX: usize = 5;
+const CAP_NET_IDX: usize = 6;
+
+// Fixed VAs in the server's own VSpace for coreland service frames.
+const ARENA_VA: u64 = 0x7000_4000_0000;
+const NET_FRAME_VA: u64 = 0x7000_5000_0000;
 
 // Server VAs (distinct from image/stack/startup/bootinfo/clock and from the
 // easy-svc FsClient frame at 0x7000_9000_0000).
@@ -69,7 +76,22 @@ struct RegionRec {
 
 struct State {
     fs_ep: u64,
+    display_ep: u64,
+    input_ep: u64,
+    net_ep: u64,
     ut: u64,
+    // displayd arena
+    fb_ready: bool,
+    fb_w: u32,
+    fb_h: u32,
+    fb_bpp: u32,
+    fb_buf: u8,
+    fb_arena_slot: u64,
+    fb_arena_va: u64,
+    fb_arena_size: u64,
+    // netstack scratch frame
+    net_frame: u64,
+    net_frame_va: u64,
     tasks: Vec<TaskRec>,
     // (vspace_slot, va) -> (dup_cap_slot, source_frame_slot)
     vmaps: BTreeMap<(u64, u64), (u64, u64)>,
@@ -91,7 +113,10 @@ fn st() -> &'static mut State {
     unsafe {
         if STATE.is_none() {
             STATE = Some(State {
-                fs_ep: 0, ut: 0,
+                fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0,
+                fb_ready: false, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
+                fb_arena_slot: 0, fb_arena_va: 0, fb_arena_size: 0,
+                net_frame: 0, net_frame_va: 0,
                 tasks: Vec::new(),
                 vmaps: BTreeMap::new(),
                 self_maps: BTreeMap::new(),
@@ -112,6 +137,9 @@ fn st() -> &'static mut State {
 pub fn compat_init() {
     let s = st();
     s.fs_ep = easy_svc::startup::cap_slot(CAP_FS_IDX).unwrap_or(0);
+    s.display_ep = easy_svc::startup::cap_slot(CAP_DISPLAY_IDX).unwrap_or(0);
+    s.input_ep = easy_svc::startup::cap_slot(CAP_INPUT_IDX).unwrap_or(0);
+    s.net_ep = easy_svc::startup::cap_slot(CAP_NET_IDX).unwrap_or(0);
     let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
     unsafe {
         s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
@@ -220,6 +248,117 @@ pub fn create_endpoint(_rights: u8) -> Option<usize> {
 }
 pub fn create_shared_page(_rights: u8) -> Option<usize> {
     unsafe { caps::create_frame().ok().map(|s| s as usize) }
+}
+
+// ---- coreland service clients (displayd / virtio-input / netstack) ----
+/// One service Call: returns `(reply_word, recv_cap_slot)`; the extra cap
+/// slot is the caller's receive slot when the reply carried a capability.
+pub fn svc_call(ep: u64, op: u64, words: &[u64], caps: &[u64]) -> (u64, u64) {
+    if ep == 0 { return (u64::MAX, 0); }
+    let m = unsafe { easy_svc::ipc::call(ep, op, words, caps) };
+    (m.get(0), if m.ncaps > 0 { m.caps[0] } else { 0 })
+}
+
+/// Move the capability installed in our receive slot to a fresh dynamic slot
+/// (so the receive slot is free for the next reply).
+pub fn adopt_recv_cap() -> Option<u64> {
+    let src = easy_svc::ipc::RECV_SLOT;
+    unsafe {
+        if rt::debug_cap_identify(src) == 0 { return None; }
+        let dest = caps::alloc_slot();
+        rt::cnode_copy(dest, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, src, rt::ROOT_DEPTH as u64,
+                       rt::CAP_ALL_RIGHTS, rt::SELF_CNODE).ok()?;
+        let _ = rt::cnode_delete(src, rt::ROOT_DEPTH as u64);
+        Some(dest)
+    }
+}
+
+/// Query displayd: geometry, acquire a scanout buffer and obtain the arena
+/// Frame cap (mapped into our VSpace at ARENA_VA). Returns false when no
+/// displayd endpoint was granted.
+pub fn display_init() -> bool {
+    let s = st();
+    if s.display_ep == 0 { return false; }
+    let (info, _) = svc_call(s.display_ep, 1 /* OP_INFO */, &[], &[]);
+    if info & (1u64 << 63) != 0 { return false; }
+    s.fb_w = (info & 0xffff) as u32;
+    s.fb_h = ((info >> 16) & 0xffff) as u32;
+    s.fb_bpp = ((info >> 32) & 0xff) as u32;
+    if s.fb_w == 0 || s.fb_h == 0 { s.fb_w = 64; s.fb_h = 48; }
+    if s.fb_bpp == 0 { s.fb_bpp = 32; }
+    let (acq, _) = svc_call(s.display_ep, 2 /* OP_ACQUIRE */, &[0], &[]);
+    s.fb_buf = if acq & (1u64 << 63) != 0 { 0 } else { (acq & 0xff) as u8 };
+    let (fr, cap) = svc_call(s.display_ep, 10 /* OP_GET_FRAME */, &[0], &[]);
+    if fr & (1u64 << 63) != 0 || cap == 0 { return false; }
+    let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
+    if unsafe { rt::frame_map(arena, rt::SELF_VSPACE, ARENA_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
+        unsafe { let _ = rt::cnode_delete(arena, rt::ROOT_DEPTH as u64); }
+        return false;
+    }
+    s.fb_arena_slot = arena;
+    s.fb_arena_va = ARENA_VA;
+    let buf_bytes = (s.fb_w as u64) * (s.fb_h as u64) * ((s.fb_bpp as u64) / 8);
+    let need = buf_bytes * 3;
+    // init allocates the arena as a 4 KiB or 2 MiB Frame (manifest override).
+    s.fb_arena_size = if need > 4096 { 0x20_0000 } else { 4096 };
+    s.fb_ready = true;
+    true
+}
+
+pub fn fb_geometry() -> Option<(u32, u32)> {
+    let s = st();
+    if s.fb_ready { Some((s.fb_w, s.fb_h)) } else { None }
+}
+pub fn fb_arena() -> Option<(u64, u64, u64, u8)> {
+    let s = st();
+    if !s.fb_ready { return None; }
+    Some((s.fb_arena_slot, s.fb_arena_va, s.fb_arena_size, s.fb_buf))
+}
+/// Present the acquired scanout buffer (flush through virtio-gpu).
+pub fn fb_present() -> bool {
+    let s = st();
+    if s.display_ep == 0 || !s.fb_ready { return false; }
+    let (r, _) = svc_call(s.display_ep, 4 /* OP_PRESENT */, &[s.fb_buf as u64], &[]);
+    r & (1u64 << 63) == 0
+}
+
+/// Poll virtio-input for one event word (0 = none). Word layout:
+/// type<<56 | code<<32 | value (low 24 bits signed).
+pub fn has_input() -> bool { st().input_ep != 0 }
+pub fn has_net() -> bool { st().net_ep != 0 }
+pub fn input_poll() -> Option<u64> {
+    let ep = st().input_ep;
+    if ep == 0 { return None; }
+    let (r, _) = svc_call(ep, 0x31 /* OP_READ */, &[], &[]);
+    if r & (1u64 << 63) != 0 || r == 0 { None } else { Some(r) }
+}
+
+/// netstack Call with an optional data Frame cap. Returns the reply word.
+pub fn net_call(op: u64, words: &[u64], frame_cap: u64) -> u64 {
+    let ep = st().net_ep;
+    if ep == 0 { return u64::MAX; }
+    if frame_cap != 0 {
+        let (r, _) = svc_call(ep, op, words, &[frame_cap]);
+        r
+    } else {
+        let (r, _) = svc_call(ep, op, words, &[]);
+        r
+    }
+}
+
+/// Shared 4 KiB scratch Frame for netstack bulk transfers (mapped at
+/// NET_FRAME_VA in our VSpace). Returns (cap_slot, va).
+pub fn net_frame() -> Option<(u64, u64)> {
+    let s = st();
+    if s.net_frame != 0 { return Some((s.net_frame, s.net_frame_va)); }
+    let slot = unsafe { caps::create_frame().ok()? };
+    if unsafe { rt::frame_map(slot, rt::SELF_VSPACE, NET_FRAME_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
+        unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
+        return None;
+    }
+    s.net_frame = slot;
+    s.net_frame_va = NET_FRAME_VA;
+    Some((slot, NET_FRAME_VA))
 }
 
 // ---- untyped-backed allocation ----
@@ -391,6 +530,9 @@ pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
 pub fn region_create_scatter(pages: u64) -> Option<usize> {
     if pages == 0 { return None; }
     let s = st();
+    // Each region is a contiguous server VA range backed by 2 MiB Frames: one
+    // Frame cap can be mapped at one VA only, so a region of N pages uses
+    // ceil(N*4KiB / 2MiB) large Frames (1-4 caps per 16 MiB heap arena).
     let bytes = pages.checked_mul(0x1000)?;
     let n2m = (bytes + 0x1f_ffff) / 0x20_0000;
     let va_base = (s.region_va_next + 0x1f_ffff) & !0x1f_ffff;

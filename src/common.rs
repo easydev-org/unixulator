@@ -59,7 +59,7 @@ impl<T: Clone> Clone for Shared<T> {
 // 16 MiB arenas carved from this task's untyped memory (seL4: all memory comes
 // from untyped caps) and mapped through SharedRegion capabilities.
 pub const HEAP_SIZE: usize = 1 << 20;
-pub const HEAP_ARENA_PAGES: u64 = 4096; // 16 MiB growth arena
+pub const HEAP_ARENA_PAGES: u64 = 1024; // 4 MiB growth arena
 #[repr(align(16))]
 pub struct HeapMem([u8; HEAP_SIZE]);
 static mut HEAP: HeapMem = HeapMem([0; HEAP_SIZE]);
@@ -109,14 +109,19 @@ unsafe fn heap_grow(need: usize) -> bool {
     let mut pages = HEAP_ARENA_PAGES;
     let want = ((need as u64 + 0x1000 - 1) / 0x1000) + HEAP_ARENA_PAGES;
     if want > pages { pages = want; }
-    // Round up to a whole number of 2 MiB Frames (region_create_scatter maps
-    // 2 MiB large pages on seL4).
-    pages = (pages + 511) & !511;
-    if pages > 32768 { pages = 32768; } // 128 MiB cap per arena
-    let rgn = match e::region_create_scatter(pages) { Some(r) => r, None => return false };
-    let va = match e::region_map(rgn) { Some(v) => v, None => return false };
-    HEAP_ARENAS.as_mut().unwrap().push(rgn);
-    heap_add_arena(va as *mut u8, (pages as usize) * 4096);
+    if pages > 4096 { pages = 4096; } // 16 MiB cap per arena (24-bit untyped)
+    if pages > 32768 { pages = 32768; }
+    // Grow in 2 MiB (512-page) chunks: each chunk is one 2 MiB Frame from the
+    // service RAM untyped; a large arena request simply adds several chunks.
+    let mut left = pages;
+    while left > 0 {
+        let chunk = core::cmp::min(left, 512);
+        let rgn = match e::region_create_scatter(chunk) { Some(r) => r, None => return false };
+        let va = match e::region_map(rgn) { Some(v) => v, None => return false };
+        HEAP_ARENAS.as_mut().unwrap().push(rgn);
+        heap_add_arena(va as *mut u8, (chunk as usize) * 4096);
+        left -= chunk;
+    }
     true
 }
 

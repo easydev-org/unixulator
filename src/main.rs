@@ -622,8 +622,13 @@ impl Proc {
 struct FbDev {
     w: u32,
     h: u32,
-    pages: Vec<usize>, // SharedPage cap slots (owned by the launcher, not freed here)
-    map: BTreeMap<usize, usize>, // page index -> server VA (cached PAGE_MAP of the SharedPage)
+    /// displayd arena Frame (0 = legacy per-page SharedPages path)
+    arena_slot: usize,
+    arena_va: usize,
+    arena_len: usize,
+    buf: u8,
+    pages: Vec<usize>, // legacy SharedPage cap slots (fallback path)
+    map: BTreeMap<usize, usize>, // legacy page index -> server VA
     present: Vec<u8>, // last bytes written via write()/pwrite() (shadow for readback)
 }
 static mut FB_DEV: Option<FbDev> = None;
@@ -633,6 +638,10 @@ fn fb_dev() -> Option<&'static mut FbDev> { unsafe { FB_DEV.as_mut() } }
 /// FRAME_MAP/PAGE_MAP VA-window collision on each access.
 fn fb_page_va(page: usize) -> Option<usize> {
     let f = fb_dev()?;
+    if f.arena_slot != 0 {
+        if page * 0x1000 >= f.arena_len { return None; }
+        return Some(f.arena_va + page * 0x1000);
+    }
     if let Some(&va) = f.map.get(&page) { return Some(va); }
     let slot = *f.pages.get(page)?;
     let va = map_shared_tracked(slot)?;
@@ -716,6 +725,22 @@ fn fb_init(env: &[Vec<u8>]) {
         if let Some(r) = e.strip_prefix(b"FB0_W=") { w = parse_u32(r).unwrap_or(w); }
         if let Some(r) = e.strip_prefix(b"FB0_H=") { h = parse_u32(r).unwrap_or(h); }
     }
+    // Preferred: coreland displayd owns the framebuffer arena; acquire a
+    // scanout buffer and map the arena Frame into our VSpace (zero copy).
+    if e::display_init() {
+        if let Some((dw, dh)) = e::fb_geometry() {
+            if let Some((slot, va, len, buf)) = e::fb_arena() {
+                unsafe {
+                    FB_DEV = Some(FbDev {
+                        w: dw, h: dh, arena_slot: slot as usize, arena_va: va as usize,
+                        arena_len: len as usize, buf, pages: Vec::new(), map: BTreeMap::new(),
+                        present: Vec::new(),
+                    });
+                }
+                return;
+            }
+        }
+    }
     let need = ((w as usize * h as usize * 4) + 4095) / 4096;
     let mut pages: Vec<usize> = Vec::new();
     // `fb0-buf` (page 0) then `fb0-buf.1`.. in order, up to the geometry need
@@ -740,7 +765,7 @@ fn fb_init(env: &[Vec<u8>]) {
         }
         pages.extend(v);
     }
-    unsafe { FB_DEV = Some(FbDev { w, h, pages, map: BTreeMap::new(), present: Vec::new() }); }
+    unsafe { FB_DEV = Some(FbDev { w, h, arena_slot: 0, arena_va: 0, arena_len: 0, buf: 0, pages, map: BTreeMap::new(), present: Vec::new() }); }
 }
 // ---- virtual evdev input devices (keyboard event0, mouse event1) ----
 // The launcher injects external keyboard/mouse events (input_event records)
@@ -761,6 +786,13 @@ static mut INPUT_PAGE: Option<InputPage> = None;
 const INPUT_MAGIC: u32 = 0x494E_5054;
 const INPUT_HDR: usize = 128;
 const INPUT_REC: usize = 24;
+
+// virtio-input backend: one coreland virtio-input endpoint (IF_INPUT). Events
+// arrive as one word (type<<56 | code<<32 | value low 24) and are routed to
+// the keyboard (dev 0) or mouse (dev 1) queue by event type.
+static mut INPUT_LIVE: bool = false;
+static mut IN_Q: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+static mut IN_LAST_DEV: u8 = 0;
 fn input_init() {
     if let Some(slot) = e::cap_slot_named(e::CAP_SHAREDPAGE, b"input-page") {
         if let Some(va) = map_shared_tracked(slot) {
@@ -771,10 +803,18 @@ fn input_init() {
             unsafe {
                 INPUT_PAGE = Some(InputPage { va, cap, kbd_off: INPUT_HDR, mouse_off: INPUT_HDR + cap * INPUT_REC });
             }
+            return;
         }
     }
+    if e::has_input() { unsafe { INPUT_LIVE = true; } }
 }
 fn input_head_tail(dev: u8) -> Option<(u32, u32)> {
+    unsafe {
+        if INPUT_LIVE {
+            let n = IN_Q[(dev & 1) as usize].len() as u32;
+            return Some((n, 0));
+        }
+    }
     let ip = match unsafe { INPUT_PAGE.as_ref() } { Some(x) => x, None => return None };
     let (ho, to) = if dev == 0 { (8usize, 12usize) } else { (16usize, 20usize) };
     unsafe {
@@ -783,10 +823,50 @@ fn input_head_tail(dev: u8) -> Option<(u32, u32)> {
         Some((h, t))
     }
 }
+/// Poll virtio-input and queue events for the keyboard/mouse queues.
+fn input_pump() {
+    unsafe {
+        if !INPUT_LIVE { return; }
+        for _ in 0..32 {
+            let w = match e::input_poll() { Some(w) => w, None => break };
+            let ty = ((w >> 56) & 0xff) as u16;
+            let code = ((w >> 32) & 0xffff) as u16;
+            let val = ((w as i32) << 8) >> 8;
+            let dev = match ty {
+                2 | 3 => 1u8, // EV_REL / EV_ABS -> mouse
+                0 => IN_LAST_DEV, // EV_SYN follows its device
+                _ => 0u8, // EV_KEY / EV_LED / EV_REP -> keyboard
+            };
+            IN_LAST_DEV = dev;
+            let ns = mono_ns();
+            let sec = ns / 1_000_000_000;
+            let usec = (ns % 1_000_000_000) / 1000;
+            let mut rec = [0u8; INPUT_REC];
+            rec[0..8].copy_from_slice(&sec.to_le_bytes());
+            rec[8..16].copy_from_slice(&usec.to_le_bytes());
+            rec[16..18].copy_from_slice(&ty.to_le_bytes());
+            rec[18..20].copy_from_slice(&code.to_le_bytes());
+            rec[20..24].copy_from_slice(&val.to_le_bytes());
+            let q = &mut IN_Q[dev as usize];
+            if q.len() >= 256 { q.drain(..INPUT_REC); }
+            q.extend_from_slice(&rec);
+        }
+    }
+}
 /// Read up to `max_recs` input_event records for `dev` (0 kbd, 1 mouse) from
 /// the shared ring into `out`. Returns number of records copied.
 fn input_read_recs(dev: u8, max_recs: usize) -> Vec<u8> {
     let mut out = Vec::new();
+    unsafe {
+        if INPUT_LIVE {
+            input_pump();
+            let q = &mut IN_Q[(dev & 1) as usize];
+            let n = core::cmp::min(max_recs, q.len() / INPUT_REC);
+            out.extend_from_slice(&q[..n * INPUT_REC]);
+            q.drain(..n * INPUT_REC);
+            return out;
+        }
+    }
     let ip = match unsafe { INPUT_PAGE.as_ref() } { Some(x) => x, None => return out };
     let (h, t) = match input_head_tail(dev) { Some(x) => x, None => return out };
     let avail = h.wrapping_sub(t) as usize;
@@ -839,22 +919,16 @@ fn fb_fill_fix(out: &mut [u8; 80]) {
 /// Map the fb SharedPages into the process VSpace at `va` (all pages).
 fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
     let f = match fb_dev() { Some(f) => f, None => return false };
-    let n = core::cmp::min(len / 0x1000, f.pages.len());
+    let total_pages = if f.arena_slot != 0 { f.arena_len / 0x1000 } else { f.pages.len() };
+    let n = core::cmp::min(len / 0x1000, total_pages);
     if n == 0 { return false; }
-    // TCB_MAP_INTO maps one SharedPage into the caller's child (the process's
-    // current task tid). The pages are mapped at consecutive guest VAs.
-    if p.tid == 0 { return false; }
     for i in 0..n {
-        let slot = f.pages[i];
+        let slot = if f.arena_slot != 0 { f.arena_slot } else { f.pages[i] };
         let gva = va + (i as u64) * 0x1000;
-        if e::map_into(p.tid, slot, gva).is_none() {
-            // Roll back the pages mapped so far (the VMA is not installed yet).
+        if !e::vspace_map_rights(p.vspace, slot, gva, rights) {
             let _ = e::vspace_unmap_range(p.vspace, va, i as u64);
             return false;
         }
-        // map_into maps with the SharedPage cap's rights (READ|WRITE), which is
-        // what we want for a writable fb mapping.
-        let _ = rights;
         p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true, shm: false, fcache: false });
     }
     true
@@ -1312,6 +1386,7 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
             if let Some(Some(u)) = us.get(f.file) { rev = sock_ready(u, true, want); }
         } else if f.is_dev == 9 || f.is_dev == 10 {
             let dev = if f.is_dev == 9 { 0u8 } else { 1u8 };
+            input_pump();
             if let Some((h, t)) = input_head_tail(dev) { if h != t { rev = EPOLLIN; } }
         } else if f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 {
             rev = fd_ready_extra(p, &f);
@@ -1320,6 +1395,12 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
             // ready. Python's asyncio selector watches wlroots' wl_event_loop fd
             // (an epoll fd) this way.
             if epoll_any_ready(p, f.file, 0) { rev = EPOLLIN; }
+        } else if f.is_dev == 16 {
+            if f.file != 0 {
+                let st = net_sock_state(f.file as u64);
+                if st == 1 { rev = EPOLLOUT; }
+                if st == 0 { rev |= EPOLLHUP; }
+            }
         } else if f.is_dev == 15 { rev = EPOLLOUT; }
         else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
@@ -1518,6 +1599,10 @@ fn close_fd_entry(f: &Fd) {
         shm_release(f.file);
         return;
     }
+    if f.is_dev == 16 {
+        if f.file != 0 { let _ = e::net_call(NET_OP_CLOSE, &[f.file as u64], 0); }
+        return;
+    }
     if f.is_dev == 7 {
         // A dup'd socket fd shares the socket object: only close the object
         // when no other fd in any process refers to it. (Checked by caller.)
@@ -1671,6 +1756,37 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             mark_io_dirty();
             return gwrite(p, ptr, &tmp) as i64;
         }
+        if fdinfo.is_dev == 16 {
+            let h = fdinfo.file as u64;
+            if h == 0 { return -107; } // ENOTCONN
+            let st = net_sock_state(h);
+            if st != 1 {
+                if fdinfo.flags & 0x800 != 0 { return -11; }
+                if st == 0 { return 0; } // closed / not established -> EOF
+                return i64::MIN; // connecting: park
+            }
+            let mut tmp = alloc::vec![0u8; len.min(65536)];
+            let mut n = 0usize;
+            let dl = mono_ms().saturating_add(2000);
+            loop {
+                let _ = e::net_call(8 /* OP_IDLE */, &[], 0);
+                n = net_sock_read(h, &mut tmp);
+                if n > 0 { break; }
+                if net_sock_state(h) == 0 {
+                    // peer closed: drain whatever is still buffered
+                    n = net_sock_read(h, &mut tmp);
+                    break;
+                }
+                if mono_ms() >= dl { break; }
+                e::yield_now();
+            }
+            if n == 0 {
+                if fdinfo.flags & 0x800 != 0 { return -11; }
+                mark_io_dirty();
+                return i64::MIN;
+            }
+            return gwrite(p, ptr, &tmp[..n]) as i64;
+        }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 {
             let dev = if fdinfo.is_dev == 9 { 0u8 } else { 1u8 };
             let max_recs = len / INPUT_REC;
@@ -1688,11 +1804,12 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let pos = fdinfo.pos;
             if pos >= total { return 0; }
             let want = core::cmp::min(len.min(65536), total - pos);
+            let total_pages = if f.arena_slot != 0 { f.arena_len / 0x1000 } else { f.pages.len() };
             let mut done = 0usize;
             while done < want {
                 let off = pos + done;
                 let page = off / 0x1000; let poff = off % 0x1000;
-                if page >= f.pages.len() { break; }
+                if page >= total_pages { break; }
                 let n = core::cmp::min(want - done, 0x1000 - poff);
                 if let Some(va) = fb_page_va(page) {
                     let src = unsafe { core::slice::from_raw_parts((va + poff) as *const u8, n) };
@@ -1752,6 +1869,23 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
             if r > 0 { mark_io_dirty(); }
             return r;
+        }
+        if fdinfo.is_dev == 16 {
+            let h = fdinfo.file as u64;
+            if h == 0 { return -107; }
+            let mut tmp = alloc::vec![0u8; len.min(65536)];
+            let got = gread(p, ptr, &mut tmp);
+            if got == 0 { return 0; }
+            let n = net_sock_write(h, &tmp[..got]);
+            if n == 0 {
+                let _ = e::net_call(8 /* OP_IDLE */, &[], 0);
+                if fdinfo.flags & 0x800 != 0 { return -11; }
+                mark_io_dirty();
+                return i64::MIN;
+            }
+            let _ = e::net_call(8 /* OP_IDLE */, &[], 0);
+            mark_io_dirty();
+            return n as i64;
         }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 { return -22; } // evdev is read-only here
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
@@ -1816,11 +1950,12 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let want = core::cmp::min(len.min(65536), total - pos);
             let mut tmp = alloc::vec![0u8; want];
             let got = gread(p, ptr, &mut tmp);
+            let total_pages = if f.arena_slot != 0 { f.arena_len / 0x1000 } else { f.pages.len() };
             let mut done = 0usize;
             while done < got {
                 let off = pos + done;
                 let page = off / 0x1000; let poff = off % 0x1000;
-                if page >= f.pages.len() { break; }
+                if page >= total_pages { break; }
                 let n = core::cmp::min(got - done, 0x1000 - poff);
                 if let Some(va) = fb_page_va(page) {
                     let dst = unsafe { core::slice::from_raw_parts_mut((va + poff) as *mut u8, n) };
@@ -1829,6 +1964,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
                 } else { break; }
             }
             if let Some(fd2) = p.fds.get_mut(&fd) { fd2.pos += done; }
+            let _ = e::fb_present();
             return done as i64;
         }
         if len > 65536 { return 0; }
@@ -1865,6 +2001,48 @@ fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
     };
     if slash && out != b"/" { out.push(b'/'); }
     Some(out)
+}
+
+// ---- netstack TCP sockets (AF_INET via coreland netstack, IF_NET_REQ) ----
+// is_dev = 16; Fd.file holds the netstack socket handle (0 = unconnected).
+const NET_OP_CONNECT: u64 = 1;
+const NET_OP_STATE: u64 = 3;
+const NET_OP_READ: u64 = 4;
+const NET_OP_WRITE: u64 = 5;
+const NET_OP_CLOSE: u64 = 6;
+const NET_OP_SHUTDOWN: u64 = 7;
+
+fn net_sock_connect(port: u16, ip: [u8; 4]) -> u64 {
+    // netstack OP_CONNECT: word0 = port, word1 = IPv4 little-endian bytes
+    let ipw = u32::from_le_bytes(ip) as u64;
+    let r = e::net_call(NET_OP_CONNECT, &[port as u64, ipw], 0);
+    if r & (1u64 << 63) != 0 { 0 } else { r }
+}
+fn net_sock_state(h: u64) -> u64 {
+    if h == 0 { return 0; }
+    let r = e::net_call(NET_OP_STATE, &[h], 0);
+    if r & (1u64 << 63) != 0 { 0 } else { r }
+}
+fn net_sock_read(h: u64, out: &mut [u8]) -> usize {
+    if h == 0 || out.is_empty() { return 0; }
+    let (cap, va) = match e::net_frame() { Some(x) => x, None => return 0 };
+    let len = core::cmp::min(out.len(), 4096);
+    let r = e::net_call(NET_OP_READ, &[h, len as u64], cap);
+    if r & (1u64 << 63) != 0 { return 0; }
+    let n = core::cmp::min(r as usize, len);
+    let src = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
+    out[..n].copy_from_slice(src);
+    n
+}
+fn net_sock_write(h: u64, data: &[u8]) -> usize {
+    if h == 0 || data.is_empty() { return 0; }
+    let (cap, va) = match e::net_frame() { Some(x) => x, None => return 0 };
+    let len = core::cmp::min(data.len(), 4096);
+    let dst = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, len) };
+    dst.copy_from_slice(&data[..len]);
+    let r = e::net_call(NET_OP_WRITE, &[h, len as u64], cap);
+    if r & (1u64 << 63) != 0 { return 0; }
+    core::cmp::min(r as usize, len)
 }
 
 static mut NL_NEXT: usize = 0;
@@ -3020,7 +3198,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     0x4602 => { // FBIOGET_FSCREENINFO
                         let mut v = [0u8; 80]; fb_fill_fix(&mut v); gwrite(p, a[2], &v); ret = 0;
                     }
-                    0x4601 | 0x4606 | 0x4611 => { ret = 0; } // FBIOPUT_VSCREENINFO / FBIOPAN_DISPLAY / FBIOBLANK
+                    0x4601 => { ret = 0; } // FBIOPUT_VSCREENINFO
+                    0x4606 | 0x4611 => { let _ = e::fb_present(); ret = 0; } // FBIOPAN_DISPLAY / FBIOBLANK
                     0x40044620 => { ret = 0; } // FBIO_WAITFORVSYNC
                     _ => { ret = -25; }
                 }
@@ -3658,6 +3837,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 p.fds.insert(fd, Fd { file: fds_nl, pos: 0, is_dir: false, is_dev: 15,
                     flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
                 ret = fd as i64;
+            } else if domain == 2 { // AF_INET: TCP via coreland netstack (if granted)
+                let nonblock = ty & 0x800 != 0;
+                let cloexec = ty & 0x80000 != 0;
+                let base_ty = ty & 0xf;
+                if base_ty != 1 { ret = -94; }
+                else if !e::has_net() { ret = -97; }
+                else {
+                    let mut fd = 3i32;
+                    while p.fds.contains_key(&fd) { fd += 1; }
+                    p.fds.insert(fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 16,
+                        flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
+                    ret = fd as i64;
+                }
             } else if domain != 1 { ret = -97; } // AF_UNIX only -> EAFNOSUPPORT
             else {
                 let nonblock = ty & 0x800 != 0;
@@ -3674,7 +3866,39 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         42 => { // connect(fd, addr, len)
             let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
-            if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
+            if p.fds.get(&fd).map(|f| f.is_dev == 16).unwrap_or(false) {
+                if alen < 16 { ret = -22; }
+                else {
+                    let mut sb = [0u8; 16];
+                    gread(p, addr, &mut sb);
+                    let fam = u16::from_le_bytes([sb[0], sb[1]]);
+                    if fam != 2 { ret = -97; }
+                    else {
+                        let port = u16::from_be_bytes([sb[2], sb[3]]);
+                        let ip = [sb[4], sb[5], sb[6], sb[7]];
+                        let h = net_sock_connect(port, ip);
+                        if h == 0 { ret = -111; } // ECONNREFUSED
+                        else {
+                            // Drive the netstack timers until the handshake completes
+                            // (or fails) so connect() is blocking like Linux.
+                            let mut st = 0u64;
+                            for _ in 0..200 {
+                                let _ = e::net_call(8 /* OP_IDLE */, &[], 0);
+                                st = net_sock_state(h);
+                                if st == 1 || st == 0 { break; }
+                                e::yield_now();
+                            }
+                            if st == 0 {
+                                let _ = e::net_call(NET_OP_CLOSE, &[h], 0);
+                                ret = -111;
+                            } else {
+                                if let Some(f) = p.fds.get_mut(&fd) { f.file = h as usize; }
+                                ret = 0;
+                            }
+                        }
+                    }
+                }
+            } else if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
                 ret = 0; // netlink connect: nothing to connect to (no uevents)
             }
             else if alen < 2 || alen > 110 { ret = -22; }
@@ -3851,18 +4075,25 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         48 => { // shutdown(fd, how)
             let fd = a[0] as i32;
-            if let Some((sid, _)) = unix_sock_fd(p, fd) {
+            if let Some(f) = p.fds.get(&fd).copied() {
+                if f.is_dev == 16 {
+                    if f.file != 0 { let _ = e::net_call(NET_OP_SHUTDOWN, &[f.file as u64], 0); }
+                    ret = 0;
+                } else if let Some((sid, _)) = unix_sock_fd(p, fd) {
                 let us = unix_socks();
                 let peer = match us.get(sid) { Some(Some(u)) => u.peer, _ => usize::MAX };
                 if peer != usize::MAX {
                     if let Some(Some(pu)) = us.get_mut(peer) { pu.closed_peer = true; }
                 }
                 ret = 0;
+                } else { ret = -88; }
             } else { ret = -88; }
         }
         49 => { // bind(fd, addr, len)
             let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
-            if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
+            if p.fds.get(&fd).map(|f| f.is_dev == 16).unwrap_or(false) {
+                ret = -98; // AF_INET bind/listen not wired to netstack yet
+            } else if p.fds.get(&fd).map(|f| f.is_dev == 15).unwrap_or(false) {
                 ret = 0; // netlink bind: accept (no uevents will arrive)
             }
             else if alen < 2 || alen > 110 { ret = -22; }
@@ -4459,7 +4690,7 @@ fn main() -> ! {
                 || p.itimer_next != 0
                 || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
                 || p.pending_poll.map(|(_, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
-                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
+                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
             ));
             if has_epoll {
                 let mut idle = 0u32;
@@ -5153,7 +5384,7 @@ fn main() -> ! {
         // reply_and_wait + seL4 ReplyRecv).
         let tsc0 = if stats_enabled() { mono_ns() } else { 0 };
         let has_evdev_waiter = procs.iter().any(|p| {
-            p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
+            p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
         });
         let parked_any = has_parked(&procs);
         if tsc0 != 0 { unsafe { ST_SCAN_NS += mono_ns().saturating_sub(tsc0); } }
@@ -5306,7 +5537,7 @@ fn clear_child_tid_and_wake(procs: &mut Vec<Proc>, idx: usize) {
 fn has_parked(procs: &[Proc]) -> bool {
     procs.iter().any(|p| !p.exited && (
         p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() ||
-        p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev >= 9 && f.is_dev <= 13).unwrap_or(false)).unwrap_or(false)
+        p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| (f.is_dev >= 9 && f.is_dev <= 13) || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
     ))
 }
 
@@ -5471,7 +5702,21 @@ fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
         }
         // Sockets (is_dev 7) park on the same pending_pipe slot: retry the
         // read/write (proc_read/proc_write return i64::MIN if still blocked).
-        if f.is_dev == 7 || f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 14 {
+        if f.is_dev == 16 {
+            // AF_INET TCP socket parked on read/write: retry once netstack state
+            // is established (poll timers first).
+            let _ = e::net_call(8 /* OP_IDLE */, &[], 0);
+            let res = if is_write { proc_write(&mut procs[i], fd, ptr, len) } else { proc_read(&mut procs[i], fd, ptr, len) };
+            if res == i64::MIN { continue; }
+            procs[i].pending_pipe = None;
+            let cap = procs[i].pending_pipe_reply.take();
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = res as u64;
+            tf_store(&procs[i], &w);
+            if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
+            continue;
+        }
+        if f.is_dev == 7 || f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 14 || f.is_dev == 16 {
             let res = if is_write { proc_write(&mut procs[i], fd, ptr, len) } else { proc_read(&mut procs[i], fd, ptr, len) };
             if res == i64::MIN { continue; }
             procs[i].pending_pipe = None;
