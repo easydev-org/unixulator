@@ -22,9 +22,11 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use easyrt as e;
+use crate::compat as e;
 
+mod compat;
 mod common;
+mod service;
 pub use common::*;
 
 
@@ -4224,6 +4226,7 @@ impl AsCtx for Proc {
 }
 
 fn main() -> ! {
+    e::compat_init();
     common::set_guest_fs(&LSRV_FS);
     console(b"[lsrv] linux server up\n");
     // Fault endpoint: every guest syscall/fault is delivered here as a one-shot
@@ -5180,7 +5183,7 @@ fn main() -> ! {
     if let Some(slot) = e::cap_slot_named(e::CAP_REGION, b"cube-upper").or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-upper")) {
         let pages = e::region_pages(slot);
         if let Some(va) = e::region_map(slot) {
-            let out = e::slice_at_mut(va, (pages as usize) * 4096);
+            let out = unsafe { e::slice_at_mut(va, (pages as usize) * 4096) };
             let n = vfs().dump_upper(out);
             e::console_write(b"[lsrv] upper dumped "); putn(n as u64); e::console_write(b"\n");
         }
@@ -5909,6 +5912,12 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     if child.fs_base != 0 { let _ = e::set_tls(tid, child.fs_base); }
     if !e::start_task(tid) { return None; }
     Some(child)
+}
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    e::console_write(b"[lsrv] panic\n");
+    loop { e::yield_now(); }
 }
 
 e::easy_entry!(main);

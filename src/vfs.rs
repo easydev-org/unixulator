@@ -20,85 +20,46 @@ const KIND_SYMLINK: u8 = 2;
 const OP_READDIR: u32 = 0x59;
 const OP_READLINK: u32 = 0x5A;
 
-fn vfs_err(word: u64) -> Result<u64, i64> {
-    if word & (1u64 << 63) != 0 { Err(-((word & 0xffff_ffff) as i64)) } else { Ok(word) }
-}
+/// Thin adapter over the canonical `easy_svc::fs::FsClient` (phase A): the
+/// session frame, wire layout and error envelope all live in easy-svc.
+/// The VFS lower layer is called through `&self` from the (single-threaded)
+/// server, so interior mutability is used to call `&mut self` client methods.
+struct FsClient { c: core::cell::UnsafeCell<easy_svc::fs::FsClient> }
 
-const OP_READ_AT: u32 = 0x5B;
-const FS_CHUNK: usize = 256 * 1024;
-
-/// One reusable shared buffer for all fs-server RPCs. Creating a fresh
-/// SharedRegion per call costs a region object + one page-table entry per
-/// page (a 31 MB library = 7500 pages allocated, mapped and freed for every
-/// first open); reusing a fixed 256 KiB buffer makes reads/stat/readdir
-/// essentially free of setup cost.
-static mut FS_BUF: Option<e::SharedBuffer> = None;
-
-fn fs_buf(min_bytes: usize) -> Option<&'static mut e::SharedBuffer> {
-    unsafe {
-        let need = if min_bytes > FS_CHUNK { min_bytes } else { FS_CHUNK };
-        let ok = match FS_BUF.as_ref() { Some(b) => b.len() >= need, None => false };
-        if !ok {
-            FS_BUF = Some(e::SharedBuffer::create(need)?);
-        }
-        FS_BUF.as_mut()
-    }
-}
-
-struct FsClient { sess: e::ClientSession }
+fn vfs_err(code: u32) -> i64 { -(code as i64) }
 
 impl FsClient {
     fn open(open_ep: u64, root: &[u8]) -> Option<FsClient> {
-        let rep_slot = e::create_endpoint(e::CAP_RECV | e::CAP_SEND | e::CAP_GRANT)?;
-        let rep_ep = e::cap_objid(rep_slot)?;
-        let sess = e::ClientSession::open(open_ep, rep_ep)?;
-        let c = FsClient { sess };
-        if !root.is_empty() {
-            let q = fs_buf(e::fs::SESS_HDR)?;
-            e::wr_cstr(q.as_mut_slice(), 0, root);
-            let w = c.sess.call_buffer(e::fs::SOP_SET_ROOT, &[], q);
-            if vfs_err(w).is_err() { return None; }
-        }
-        Some(c)
+        let mut c = unsafe { easy_svc::fs::FsClient::open(open_ep)? };
+        if !root.is_empty() && c.set_root(root).is_err() { return None; }
+        Some(FsClient { c: core::cell::UnsafeCell::new(c) })
     }
-    fn stat_raw(&self, path: &[u8]) -> Result<(u8, u64), i64> {
-        if path.len() + 1 > e::fs::SESS_HDR { return Err(-22); }
-        let q = fs_buf(e::fs::SESS_HDR).ok_or(-28i64)?;
-        e::wr_cstr(q.as_mut_slice(), 0, path);
-        let w = vfs_err(self.sess.call_buffer(e::fs::SOP_STAT, &[], q))?;
-        let kind = ((w >> 60) & 3) as u8;
-        let isdir = (w >> 62) & 1 != 0;
-        let k = if isdir && kind == 0 { KIND_DIR } else { kind };
-        Ok((k, w & 0x00ff_ffff_ffff_ffff))
+    #[inline]
+    fn c(&self) -> &mut easy_svc::fs::FsClient { unsafe { &mut *self.c.get() } }
+    fn stat(&self, path: &[u8]) -> Result<(u8, u64), i64> {
+        let (k, sz) = self.c().stat(path).map_err(vfs_err)?;
+        let k = if k == 1 { KIND_DIR } else { k };
+        Ok((k, sz))
     }
-    fn stat(&self, path: &[u8]) -> Result<(u8, u64), i64> { self.stat_raw(path) }
     fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
-        self.read_at(path, 0, size as usize)
+        // read_at loops over the session frame capacity (4 KiB); FsClient::read
+        // returns at most one frame, which would truncate large files (ELFs).
+        let mut out = alloc::vec![0u8; size as usize];
+        let n = self.c().read_at(path, 0, &mut out).map_err(vfs_err)?;
+        out.truncate(n);
+        Ok(out)
     }
     fn read_at(&self, path: &[u8], off: u64, len: usize) -> Result<Vec<u8>, i64> {
-        let buf = fs_buf(e::fs::SESS_HDR + FS_CHUNK).ok_or(-28i64)?;
-        let chunk = FS_CHUNK;
         let mut out = alloc::vec![0u8; len];
-        let mut done = 0usize;
-        while done < len {
-            let want = core::cmp::min(chunk, len - done);
-            e::wr_cstr(buf.as_mut_slice(), 0, path);
-            let r = vfs_err(self.sess.call_buffer(OP_READ_AT, &[0, off + done as u64], buf));
-            let n = r? as usize;
-            if n == 0 { break; }
-            let n = core::cmp::min(n, want);
-            out[done..done + n].copy_from_slice(&buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n]);
-            done += n;
-        }
-        out.truncate(done);
+        let n = self.c().read_at(path, off, &mut out).map_err(vfs_err)?;
+        out.truncate(n);
         Ok(out)
     }
     fn readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
-        let buf = fs_buf(e::fs::SESS_HDR + 8192).ok_or(-28i64)?;
-        e::wr_cstr(buf.as_mut_slice(), 0, path);
-        let n = vfs_err(self.sess.call_buffer(OP_READDIR, &[8192], buf))? as usize;
-        let n = core::cmp::min(n, 8192);
-        let b = &buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n];
+        let mut buf = alloc::vec![0u8; 8192];
+        let n = self.c().readdir(path, &mut buf).map_err(vfs_err)?;
+        let n = core::cmp::min(n, buf.len());
+        let b = &buf[..n];
         let mut out = Vec::new();
         let mut p = 0usize;
         while p + 2 <= n {
@@ -112,11 +73,10 @@ impl FsClient {
         Ok(out)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
-        let buf = fs_buf(e::fs::SESS_HDR + 1024).ok_or(-28i64)?;
-        e::wr_cstr(buf.as_mut_slice(), 0, path);
-        let n = vfs_err(self.sess.call_buffer(OP_READLINK, &[1024], buf))? as usize;
-        let n = core::cmp::min(n, 1024);
-        Ok(buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n].to_vec())
+        let mut buf = alloc::vec![0u8; 1024];
+        let n = self.c().readlink(path, &mut buf).map_err(vfs_err)?;
+        let n = core::cmp::min(n, buf.len());
+        Ok(buf[..n].to_vec())
     }
 }
 

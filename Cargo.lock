@@ -3,13 +3,30 @@
 version = 4
 
 [[package]]
+name = "easy-abi"
+version = "0.1.0"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=sel4-align#4ce9e4721677cea567d166ef12d47a31c0187e8d"
+
+[[package]]
+name = "easy-svc"
+version = "0.1.0"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?rev=46eb7ef#46eb7ef7d9e943804032783f6b404518219cdc5a"
+dependencies = [
+ "easyrt",
+]
+
+[[package]]
 name = "easyrt"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-easyrt.git?branch=main#8f402df5d1628545bf76eb81f6afb45936972b7f"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=sel4-align#4ce9e4721677cea567d166ef12d47a31c0187e8d"
+dependencies = [
+ "easy-abi",
+]
 
 [[package]]
 name = "linuxserver"
 version = "0.1.0"
 dependencies = [
+ "easy-svc",
  "easyrt",
 ]

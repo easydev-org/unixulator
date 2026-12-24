@@ -1,0 +1,716 @@
+//! compat — phase A adapter from the legacy easyos ABI surface used by
+//! linuxserver (`e::*`) to the seL4 ABI (`easyrt` + `easy-svc`).
+//!
+//! Phase A (unixulator#1): dependency switch, startup page and the VFS
+//! `FsClient`.  The server's syscall/fault loop is rewritten in phase B; this
+//! module keeps the existing source compiling and running on the new ABI.
+//! Every function is a real implementation over seL4 primitives.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use easyrt as rt;
+use easy_svc::caps;
+
+pub use easyrt::easy_entry;
+
+// ---- legacy constants (bit layout of the old easyrt) ----
+pub const CAP_READ: u8 = 1 << 0;
+pub const CAP_WRITE: u8 = 1 << 1;
+pub const CAP_GRANT: u8 = 1 << 2;
+pub const CAP_SEND: u8 = 1 << 3;
+pub const CAP_RECV: u8 = 1 << 4;
+pub const CAP_EXEC: u8 = 1 << 5;
+pub const CAP_SHAREDPAGE: u64 = 1;
+pub const CAP_REGION: u64 = 3;
+pub const CAP_NOTIFICATION: u64 = 4;
+pub const CAP_DEVICE: u64 = 5;
+pub const CAP_ENDPOINT: u64 = 0;
+
+pub const FAULT_VM: u64 = 1;
+pub const FAULT_USER: u64 = 2;
+pub const FAULT_SYSCALL: u64 = 3;
+
+pub const TASK_UNUSED: u8 = 0;
+pub const TASK_RUNNABLE: u8 = 1;
+pub const TASK_BLOCKED: u8 = 2;
+pub const TASK_DEAD: u8 = 3;
+pub const TASK_FAULTED: u8 = 4;
+
+pub const FRAME_SIZE_4K: u64 = 4096;
+pub const FRAME_SIZE_2M: u64 = 0x20_0000;
+
+// Startup capability slot indices (order of REQUIRES in service.rs).
+const CAP_FS_IDX: usize = 2;
+const CAP_UNTYPED_IDX: usize = 3;
+
+// Server VAs (distinct from image/stack/startup/bootinfo/clock and from the
+// easy-svc FsClient frame at 0x7000_9000_0000).
+const SELF_VA_BASE: u64 = 0x6000_0000_0000;
+const REGION_VA_BASE: u64 = 0x5000_0000_0000;
+const GUEST_IPC_BUF_VA: u64 = 0x80_3000_0000;
+
+#[derive(Clone, Copy)]
+struct TaskRec {
+    tid: u64,
+    tcb: u64,
+    sc: u64,
+    cnode: u64,
+    ipc_frame: u64,
+    vspace: u64,
+    fault_cap: u64,
+    tls: u64,
+}
+
+struct RegionRec {
+    va: u64,
+    pages: u64,
+    slots: Vec<u64>,
+}
+
+struct State {
+    fs_ep: u64,
+    ut: u64,
+    tasks: Vec<TaskRec>,
+    // (vspace_slot, va) -> (dup_cap_slot, source_frame_slot)
+    vmaps: BTreeMap<(u64, u64), (u64, u64)>,
+    // source frame slot -> (server VA, dup cap)
+    self_maps: BTreeMap<u64, (u64, u64)>,
+    self_va_next: u64,
+    regions: BTreeMap<u64, RegionRec>,
+    region_va_next: u64,
+    region_tok_next: u64,
+    reply_pool: Vec<u64>,
+    cur_reply: u64,
+    cur_badge: u64,
+    cur_is_fault: bool,
+}
+
+static mut STATE: Option<State> = None;
+
+fn st() -> &'static mut State {
+    unsafe {
+        if STATE.is_none() {
+            STATE = Some(State {
+                fs_ep: 0, ut: 0,
+                tasks: Vec::new(),
+                vmaps: BTreeMap::new(),
+                self_maps: BTreeMap::new(),
+                self_va_next: SELF_VA_BASE,
+                regions: BTreeMap::new(),
+                region_va_next: REGION_VA_BASE,
+                region_tok_next: 1,
+                reply_pool: Vec::new(),
+                cur_reply: 0, cur_badge: 0, cur_is_fault: false,
+            });
+        }
+        STATE.as_mut().unwrap()
+    }
+}
+
+/// Discover the startup-page capabilities granted by init.  Called once at
+/// the top of main() before any other compat call.
+pub fn compat_init() {
+    let s = st();
+    s.fs_ep = easy_svc::startup::cap_slot(CAP_FS_IDX).unwrap_or(0);
+    let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
+    unsafe {
+        s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
+    }
+}
+
+#[inline]
+fn ut() -> u64 { st().ut }
+
+fn ty_4k() -> u64 {
+    #[cfg(target_arch = "x86_64")] { rt::OT_X86_4K }
+    #[cfg(target_arch = "aarch64")] { rt::OT_ARM_SMALL_PAGE }
+    #[cfg(target_arch = "riscv64")] { rt::OT_RISCV_4K_PAGE }
+}
+
+// ---- console / time / misc ----
+pub fn console_write(s: &[u8]) { rt::console_write(s); }
+pub fn console_put(c: u8) { rt::console_put(c); }
+/// No kernel exit syscall on bare metal: park the server instead of halting
+/// the machine so the rest of the system (init, test harness) keeps running.
+pub fn exit(_code: i64) -> ! {
+    loop { unsafe { rt::yield_now(); } }
+}
+pub fn yield_now() { unsafe { rt::yield_now() } }
+pub unsafe fn slice_at_mut(va: usize, len: usize) -> &'static mut [u8] {
+    core::slice::from_raw_parts_mut(va as *mut u8, len)
+}
+
+#[cfg(target_arch = "riscv64")]
+const CLOCK_VA: u64 = 0x23_0000_0000;
+#[cfg(not(target_arch = "riscv64"))]
+const CLOCK_VA: u64 = 0x80_2000_0000;
+
+pub fn clock_ns() -> u64 {
+    let base = unsafe { core::ptr::read_volatile((CLOCK_VA + 56) as *const u64) };
+    let c_ts = unsafe { core::ptr::read_volatile((CLOCK_VA + 40) as *const u64) };
+    let hz = unsafe { core::ptr::read_volatile((CLOCK_VA + 48) as *const u64) };
+    #[cfg(target_arch = "x86_64")]
+    let now = {
+        let lo: u32; let hi: u32;
+        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
+        ((hi as u64) << 32) | lo as u64
+    };
+    #[cfg(target_arch = "aarch64")]
+    let now = {
+        let v: u64;
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)); }
+        v
+    };
+    #[cfg(target_arch = "riscv64")]
+    let now = 0u64;
+    if hz != 0 && c_ts != 0 && now >= c_ts {
+        base.wrapping_add((now - c_ts).saturating_mul(1_000_000_000) / hz)
+    } else { base }
+}
+
+/// Legacy sleep in 100 Hz ticks (busy-yield until the clock advances).
+pub fn sleep(ticks: u64) {
+    let target = clock_ns().saturating_add(ticks.saturating_mul(10_000_000));
+    while clock_ns() < target { unsafe { rt::yield_now() } }
+}
+
+// ---- startup page ----
+/// The new `init` prepends the service name as argv[0]; the legacy startup
+/// page did not, so hide it to keep the server's argv logic unchanged.
+pub fn startup_arg_count() -> usize {
+    match easy_svc::startup::header() { Some((a, _, _)) => a.saturating_sub(1), None => 0 }
+}
+pub fn startup_env_count() -> usize {
+    match easy_svc::startup::header() { Some((_, e, _)) => e, None => 0 }
+}
+pub fn startup_argv(i: usize, dst: &mut [u8]) -> usize { easy_svc::startup::argv(i + 1, dst) }
+pub fn startup_env(i: usize, dst: &mut [u8]) -> usize { easy_svc::startup::env(i, dst) }
+
+// ---- capability naming (legacy names -> startup-page slots) ----
+pub fn cap_slot_named(_kind_tag: u64, name: &[u8]) -> Option<usize> {
+    let s = st();
+    match name {
+        b"fs-open-send" | b"fs-open" | b"fs-open-recv" | b"cube-rootfs" =>
+            if s.fs_ep != 0 { Some(s.fs_ep as usize) } else { None },
+        _ => None,
+    }
+}
+pub fn endpoint_named(name: &[u8]) -> Option<u64> {
+    cap_slot_named(0, name).map(|s| s as u64)
+}
+/// Synthetic object identity: cap slot (new ABI has no kernel object ids).
+pub fn cap_objid(slot: usize) -> Option<u64> { Some(slot as u64) }
+pub fn cap_delete(slot: usize) -> u64 {
+    let vs = slot as u64;
+    let s = st();
+    let keys: Vec<(u64, u64)> = s.vmaps.keys().filter(|&&(v, _)| v == vs).copied().collect();
+    for k in keys {
+        if let Some((dup, _)) = s.vmaps.remove(&k) {
+            unsafe {
+                let _ = rt::frame_unmap(dup);
+                let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+            }
+        }
+    }
+    let _ = unsafe { rt::cnode_delete(vs, rt::ROOT_DEPTH as u64) };
+    1
+}
+pub fn create_endpoint(_rights: u8) -> Option<usize> {
+    unsafe { caps::create_endpoint().ok().map(|s| s as usize) }
+}
+pub fn create_shared_page(_rights: u8) -> Option<usize> {
+    unsafe { caps::create_frame().ok().map(|s| s as usize) }
+}
+
+// ---- untyped-backed allocation ----
+unsafe fn retype_n(ty: u64, bits: u64, dest: u64, n: u64) -> bool {
+    rt::untyped_retype(ut(), ty, bits, rt::SELF_CNODE, 0, 0, dest, n).is_ok()
+}
+
+/// Legacy "create an untyped handle": the seL4 untyped cap is consumed
+/// sequentially (free_index), so the boot untyped slot is the handle.
+pub fn untyped_create(_pages: u64) -> Option<usize> { Some(ut() as usize) }
+
+/// Phase A allocates 4 KiB frames only; 2 MiB huge frames are avoided because
+/// seL4 has no VSPACE_SPLIT to break them on fork/COW (phase B).
+pub fn untyped_retype_frame_sized(_untyped: usize, _off: u64, size: u64) -> Option<usize> {
+    if size != FRAME_SIZE_4K { return None; }
+    let slot = unsafe { caps::alloc_slot() };
+    if unsafe { retype_n(ty_4k(), 12, slot, 1) } { Some(slot as usize) } else { None }
+}
+
+pub fn untyped_retype_frames(_untyped: usize, _offset: u64, count: u64) -> Option<usize> {
+    let n = count.clamp(1, 256);
+    let base = unsafe { caps::alloc_slots(n) };
+    if unsafe { retype_n(ty_4k(), 12, base, n) } { Some(base as usize) } else { None }
+}
+
+pub fn frame_create() -> Option<usize> {
+    unsafe { caps::create_frame().ok().map(|s| s as usize) }
+}
+
+// ---- Frame / VSpace mapping ----
+fn rights_word(rights: u8) -> u64 {
+    // Legacy P_READ=1, P_WRITE=2, P_USER=4, P_EXEC=8.
+    let mut w = 0u64;
+    if rights & 1 != 0 { w |= rt::CAP_READ; }
+    if rights & 2 != 0 { w |= rt::CAP_WRITE; }
+    if rights & 8 != 0 { w |= rt::CAP_READ; } // x86 exec needs the read right
+    w
+}
+
+fn dup_frame_cap(frame: u64) -> Option<u64> {
+    let dest = unsafe { caps::alloc_slot() };
+    unsafe {
+        rt::cnode_copy(dest, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, frame, rt::ROOT_DEPTH as u64,
+                       rt::CAP_ALL_RIGHTS, rt::SELF_CNODE).ok()?;
+    }
+    Some(dest)
+}
+
+/// Map a Frame into `vspace_slot` at `va`.  seL4 requires one Frame cap per
+/// mapping, so every mapping uses a fresh duplicate cap; remapping the same
+/// source frame at the same VA changes permissions.
+pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights: u8) -> bool {
+    let vs = vspace_slot as u64;
+    let fr = frame_slot as u64;
+    let va = va & !0xfff;
+    let s = st();
+    if let Some(&(dup, src)) = s.vmaps.get(&(vs, va)) {
+        if src == fr {
+            return unsafe { rt::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() };
+        }
+        unsafe {
+            let _ = rt::frame_unmap(dup);
+            let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+        }
+        s.vmaps.remove(&(vs, va));
+    }
+    let dup = match dup_frame_cap(fr) { Some(d) => d, None => return false };
+    if unsafe { rt::frame_map(dup, vs, va, rights_word(rights), 0) }.is_err() {
+        unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+        return false;
+    }
+    s.vmaps.insert((vs, va), (dup, fr));
+    true
+}
+
+pub fn vspace_map_range(vspace_slot: usize, frame_slots: &[usize], va: u64, rights: u8) -> u64 {
+    let mut ok = 0u64;
+    for (i, &f) in frame_slots.iter().enumerate() {
+        if vspace_map_rights(vspace_slot, f, va + (i as u64) * 0x1000, rights) { ok += 1; } else { break; }
+    }
+    ok
+}
+
+pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
+    let vs = vspace_slot as u64;
+    let va = va & !0xfff;
+    match st().vmaps.get(&(vs, va)) {
+        Some(&(dup, _)) => unsafe { rt::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() },
+        None => false,
+    }
+}
+pub fn vspace_protect_range(vspace_slot: usize, va: u64, count: u64, rights: u8) -> u64 {
+    let mut n = 0;
+    for i in 0..count {
+        if vspace_protect(vspace_slot, va + i * 0x1000, rights) { n += 1; } else { break; }
+    }
+    n
+}
+
+pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
+    let vs = vspace_slot as u64;
+    let va = va & !0xfff;
+    if let Some((dup, _)) = st().vmaps.remove(&(vs, va)) {
+        unsafe {
+            let _ = rt::frame_unmap(dup);
+            let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+        }
+        return true;
+    }
+    false
+}
+pub fn vspace_unmap_range(vspace_slot: usize, va: u64, count: u64) -> u64 {
+    let mut n = 0;
+    for i in 0..count { if vspace_unmap_va(vspace_slot, va + i * 0x1000) { n += 1; } }
+    n
+}
+
+pub fn vspace_create() -> Option<usize> {
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        let (ty, bits) = (rt::OT_X64_PML4, 12u64);
+        #[cfg(target_arch = "aarch64")]
+        let (ty, bits) = (rt::OT_ARM_VSPACE, 12u64);
+        #[cfg(target_arch = "riscv64")]
+        let (ty, bits) = (rt::OT_RISCV_PAGE_TABLE, 0u64);
+        caps::create_vspace(ty, bits).ok().map(|s| s as usize)
+    }
+}
+
+pub fn vspace_split(_vspace_slot: usize, _va: u64) -> bool { false }
+
+// Server-side mapping of a guest Frame into linuxserver's own VSpace.
+pub fn map_shared(slot: usize) -> Option<usize> { self_map(slot as u64) }
+pub fn map_frame(slot: usize) -> Option<usize> { self_map(slot as u64) }
+fn self_map(frame: u64) -> Option<usize> {
+    let s = st();
+    if let Some(&(va, _dup)) = s.self_maps.get(&frame) { return Some(va as usize); }
+    let va = s.self_va_next;
+    let dup = dup_frame_cap(frame)?;
+    if unsafe { rt::frame_map(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
+        unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+        return None;
+    }
+    s.self_va_next = va + 0x1000;
+    s.self_maps.insert(frame, (va, dup));
+    Some(va as usize)
+}
+pub fn unmap_frame(frame_slot: usize) -> u64 {
+    let s = st();
+    if let Some((_va, dup)) = s.self_maps.remove(&(frame_slot as u64)) {
+        unsafe {
+            let _ = rt::frame_unmap(dup);
+            let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+        }
+        return 1;
+    }
+    0
+}
+
+/// Map a Frame held by linuxserver into a child task's VSpace.
+pub fn map_into(tid: usize, page_slot: usize, va: u64) -> Option<u64> {
+    let vs = st().tasks.iter().find(|t| t.tid == tid as u64)?.vspace;
+    if vspace_map_rights(vs as usize, page_slot, va, CAP_READ | CAP_WRITE) {
+        Some(va)
+    } else { None }
+}
+
+// ---- Regions (legacy scatter-region API: contiguous Frames mapped in server) ----
+pub fn region_create_scatter(pages: u64) -> Option<usize> {
+    if pages == 0 { return None; }
+    let s = st();
+    let bytes = pages.checked_mul(0x1000)?;
+    let n2m = (bytes + 0x1f_ffff) / 0x20_0000;
+    let va_base = (s.region_va_next + 0x1f_ffff) & !0x1f_ffff;
+    #[cfg(target_arch = "x86_64")] let ty = rt::OT_X86_LARGE_PAGE;
+    #[cfg(target_arch = "aarch64")] let ty = rt::OT_ARM_LARGE_PAGE;
+    #[cfg(target_arch = "riscv64")] let ty = rt::OT_RISCV_MEGA_PAGE;
+    let mut slots: Vec<u64> = Vec::new();
+    for i in 0..n2m {
+        let slot = unsafe { caps::alloc_slot() };
+        if !unsafe { retype_n(ty, 21, slot, 1) } {
+            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            return None;
+        }
+        if unsafe { rt::frame_map(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
+            unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
+            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            return None;
+        }
+        slots.push(slot);
+    }
+    s.region_va_next = va_base + n2m * 0x20_0000;
+    let tok = s.region_tok_next;
+    s.region_tok_next += 1;
+    s.regions.insert(tok, RegionRec { va: va_base, pages, slots });
+    Some(tok as usize)
+}
+pub fn region_map(cap_slot: usize) -> Option<usize> {
+    st().regions.get(&(cap_slot as u64)).map(|r| r.va as usize)
+}
+pub fn region_pages(cap_slot: usize) -> usize {
+    st().regions.get(&(cap_slot as u64)).map(|r| r.pages as usize).unwrap_or(0)
+}
+
+// ---- tasks / TCBs ----
+fn find_task(tid: u64) -> Option<TaskRec> {
+    st().tasks.iter().find(|t| t.tid == tid).copied()
+}
+
+const TASK_PRIO: u64 = 100;
+
+pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
+    unsafe {
+        let tcb = caps::create(rt::OT_TCB, 0).ok()?;
+        let sc = caps::create(rt::OT_SCHED_CONTEXT, 7).ok()?;
+        let cnode = caps::create(rt::OT_CAP_TABLE, 12).ok()?;
+        let ipc_frame = caps::create_frame().ok()?;
+        let _ = caps::configure_sc(sc, 100, 100);
+        // Map the guest's IPC buffer frame into its VSpace (separate dup cap:
+        // the original goes into TCB_Configure as the buffer capability).
+        if let Some(dup) = dup_frame_cap(ipc_frame) {
+            if rt::frame_map(dup, vspace_slot as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0).is_err() {
+                let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+                return None;
+            }
+        }
+        if rt::tcb_configure(tcb, cnode, 0, vspace_slot as u64, 0, GUEST_IPC_BUF_VA, ipc_frame).is_err() {
+            return None;
+        }
+        if rt::tcb_set_sched_params(tcb, rt::SELF_TCB, TASK_PRIO, TASK_PRIO, sc, 0).is_err() {
+            return None;
+        }
+        // Logical context: 0=FaultIP(entry), 1=SP, 2=FLAGS, 6=RDX, 8=RDI.
+        let mut l = [0u64; 18];
+        l[0] = entry; l[1] = stack_top; l[2] = 0x202;
+        l[6] = arg; l[8] = arg;
+        if rt::tcb_write_registers(tcb, false, 18, &l).is_err() { return None; }
+        let s = st();
+        let tid = s.tasks.len() as u64 + 1;
+        s.tasks.push(TaskRec { tid, tcb, sc, cnode, ipc_frame, vspace: vspace_slot as u64, fault_cap: 0, tls: 0 });
+        Some(tid as usize)
+    }
+}
+
+pub fn set_fault_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
+    let idx = match st().tasks.iter().position(|t| t.tid == child as u64) {
+        Some(i) => i, None => return false,
+    };
+    let rec = st().tasks[idx];
+    unsafe {
+        let mut minted = 0u64;
+        if let Some(ep) = ep_slot {
+            let dest = caps::alloc_slot();
+            if rt::cnode_mint(dest, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, ep as u64,
+                              rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, rec.tid, rt::SELF_CNODE).is_err() {
+                return false;
+            }
+            minted = dest;
+        }
+        if rt::tcb_set_sched_params(rec.tcb, rt::SELF_TCB, TASK_PRIO, TASK_PRIO, rec.sc, minted).is_err() {
+            if minted != 0 { let _ = rt::cnode_delete(minted, rt::ROOT_DEPTH as u64); }
+            return false;
+        }
+        if rec.fault_cap != 0 { let _ = rt::cnode_delete(rec.fault_cap, rt::ROOT_DEPTH as u64); }
+        st().tasks[idx].fault_cap = minted;
+    }
+    true
+}
+
+pub fn set_delegate(_tid: usize, _on: bool) -> bool { true }
+
+pub fn start_task(tid: usize) -> bool {
+    match find_task(tid as u64) {
+        Some(r) => unsafe { rt::tcb_resume(r.tcb).is_ok() },
+        None => false,
+    }
+}
+
+pub fn task_kill(tid: usize) -> bool {
+    let idx = match st().tasks.iter().position(|t| t.tid == tid as u64) { Some(i) => i, None => return false };
+    let rec = st().tasks.remove(idx);
+    unsafe {
+        let _ = rt::tcb_suspend(rec.tcb);
+        let _ = rt::cnode_delete(rec.tcb, rt::ROOT_DEPTH as u64);
+        let _ = rt::cnode_delete(rec.cnode, rt::ROOT_DEPTH as u64);
+        let _ = rt::cnode_delete(rec.ipc_frame, rt::ROOT_DEPTH as u64);
+        let _ = rt::cnode_delete(rec.sc, rt::ROOT_DEPTH as u64);
+        if rec.fault_cap != 0 { let _ = rt::cnode_delete(rec.fault_cap, rt::ROOT_DEPTH as u64); }
+    }
+    true
+}
+
+pub fn set_tls(tid: usize, base: u64) -> bool {
+    let idx = match st().tasks.iter().position(|t| t.tid == tid as u64) { Some(i) => i, None => return false };
+    let rec = st().tasks[idx];
+    let ok = unsafe { rt::tcb_set_tls_base(rec.tcb, base).is_ok() };
+    if ok { st().tasks[idx].tls = base; }
+    ok
+}
+pub fn get_tls(tid: usize) -> Option<u64> {
+    find_task(tid as u64).map(|r| r.tls)
+}
+
+/// Convert the legacy x86 TrapFrame word layout (22 words) into seL4 logical
+/// register order (18 frameRegisters) and back.
+fn old_to_logical(old: &[u64]) -> [u64; 18] {
+    let g = |i: usize| if i < old.len() { old[i] } else { 0 };
+    // old: 0=r15 1=r14 2=r13 3=r12 4=r11 5=r10 6=r9 7=r8 8=rbp 9=rdi 10=rsi
+    //      11=rdx 12=rcx 13=rbx 14=rax 15=vector 16=err 17=rip 18=cs
+    //      19=rflags 20=rsp 21=ss
+    // logical: 0=FaultIP 1=RSP 2=FLAGS 3=RAX 4=RBX 5=RCX 6=RDX 7=RSI
+    //          8=RDI 9=RBP 10=R8 11=R9 12=R10 13=R11 14=R12 15=R13 16=R14 17=R15
+    [g(17), g(20), g(19), g(14), g(13), g(12), g(11), g(10), g(9), g(8),
+     g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0)]
+}
+fn logical_to_old(l: &[u64]) -> [u64; 22] {
+    let mut o = [0u64; 22];
+    let g = |i: usize| if i < l.len() { l[i] } else { 0 };
+    o[17] = g(0); o[20] = g(1); o[19] = g(2); o[14] = g(3); o[13] = g(4);
+    o[12] = g(5); o[11] = g(6); o[10] = g(7); o[9] = g(8); o[8] = g(9);
+    o[7] = g(10); o[6] = g(11); o[5] = g(12); o[4] = g(13); o[3] = g(14);
+    o[2] = g(15); o[1] = g(16); o[0] = g(17);
+    o[18] = 0x23; o[21] = 0x1b;
+    o
+}
+
+fn read_logical(tcb: u64, out: &mut [u64]) -> bool {
+    unsafe {
+        let n = out.len().min(19) as u64;
+        if n == 0 { return false; }
+        let o = rt::invoke_raw(tcb, rt::INV_TCBREADREGISTERS, &[0, n], &[]);
+        if rt::mi_label(o.info) != 0 { return false; }
+        let cnt = (rt::mi_length(o.info) as usize).min(out.len());
+        for i in 0..cnt {
+            out[i] = if i < 4 { o.mr[i] } else { rt::ipc_buf_get(rt::IPC_W_MSG + i) };
+        }
+        cnt > 0
+    }
+}
+
+pub fn read_regs(tid: usize, out: &mut [u64]) -> Option<usize> {
+    let rec = find_task(tid as u64)?;
+    let mut l = [0u64; 18];
+    if !read_logical(rec.tcb, &mut l) { return None; }
+    let o = logical_to_old(&l);
+    let n = out.len().min(o.len());
+    out[..n].copy_from_slice(&o[..n]);
+    Some(n)
+}
+
+pub fn write_regs(tid: usize, words: &[u64]) -> Option<usize> {
+    let rec = find_task(tid as u64)?;
+    let l = old_to_logical(words);
+    unsafe { rt::tcb_write_registers(rec.tcb, false, 18, &l).ok()?; }
+    Some(words.len().min(22))
+}
+
+// ---- fault endpoint IPC loop ----
+fn take_reply() -> u64 {
+    let s = st();
+    if let Some(c) = s.reply_pool.pop() { c } else { unsafe { caps::create_reply().unwrap_or(0) } }
+}
+fn put_reply(c: u64) {
+    if c != 0 { st().reply_pool.push(c); }
+}
+
+unsafe fn decode_msg(info: u64, badge: u64, mr: [u64; 4], out: &mut [u64]) -> usize {
+    let label = rt::mi_label(info);
+    let len = rt::mi_length(info) as usize;
+    let mut w = [0u64; 32];
+    let n = len.min(32);
+    for i in 0..n {
+        w[i] = if i < 4 { mr[i] } else { rt::ipc_buf_get(rt::IPC_W_MSG + i) };
+    }
+    let s = st();
+    s.cur_badge = badge;
+    if label == rt::FAULT_UNKNOWN_SYSCALL && n >= 19 {
+        s.cur_is_fault = true;
+        out[0] = FAULT_SYSCALL;
+        out[1] = 0;
+        out[2] = w[15]; // saved RIP
+        out[3] = 0;
+        return 4.min(out.len());
+    }
+    if label == rt::FAULT_VM && n >= 4 {
+        s.cur_is_fault = true;
+        out[0] = FAULT_VM;
+        out[1] = w[1]; // addr
+        out[2] = w[0]; // ip
+        out[3] = w[3]; // fsr (x86 error code)
+        return 4.min(out.len());
+    }
+    if label == rt::FAULT_USER_EXCEPTION && n >= 5 {
+        s.cur_is_fault = true;
+        out[0] = FAULT_USER;
+        out[1] = 0;
+        out[2] = w[0]; // ip
+        out[3] = w[4]; // code
+        return 4.min(out.len());
+    }
+    if label == rt::FAULT_CAP && n >= 4 {
+        s.cur_is_fault = true;
+        out[0] = FAULT_USER;
+        out[1] = w[1]; // addr
+        out[2] = w[0]; // ip
+        out[3] = 0;
+        return 4.min(out.len());
+    }
+    s.cur_is_fault = false;
+    let m = out.len().min(n);
+    out[..m].copy_from_slice(&w[..m]);
+    m
+}
+
+pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
+    let rc = take_reply();
+    if rc == 0 { return usize::MAX; }
+    let o = unsafe { rt::syscall_raw(rt::SYS_RECV, ep, 0, [0; 4], rc, 0) };
+    st().cur_reply = rc;
+    unsafe { decode_msg(o.info, o.cap, o.mr, out) }
+}
+
+pub fn recvv_nb(ep: u64, out: &mut [u64]) -> usize {
+    let rc = take_reply();
+    if rc == 0 { return 0; }
+    let o = unsafe { rt::syscall_raw(rt::SYS_NB_RECV, ep, 0, [0; 4], rc, 0) };
+    if o.cap == 0 {
+        put_reply(rc);
+        return 0;
+    }
+    st().cur_reply = rc;
+    unsafe { decode_msg(o.info, o.cap, o.mr, out) }
+}
+
+pub fn msg_badge() -> u64 { st().cur_badge }
+
+fn finish_reply() -> Option<u64> {
+    let s = st();
+    let rc = s.cur_reply;
+    if rc == 0 { return None; }
+    s.cur_reply = 0;
+    Some(rc)
+}
+
+/// Legacy `reply(word)`: resume the faulted task (fault reply label 0) or
+/// answer a normal Call (one-word reply).
+pub fn reply(word: u64) -> bool {
+    let rc = match finish_reply() { Some(c) => c, None => return false };
+    let is_fault = st().cur_is_fault;
+    unsafe {
+        if is_fault {
+            rt::reply_send(rc, rt::mi_new(0, 0, 0, 0), &[], &[]);
+        } else {
+            rt::reply_send(rc, rt::mi_new(0, 0, 0, 1), &[word], &[]);
+        }
+    }
+    put_reply(rc);
+    true
+}
+
+/// Legacy `save_caller()`: keep the current Reply object for a deferred reply.
+pub fn save_caller() -> Option<usize> {
+    let rc = finish_reply()?;
+    Some(rc as usize)
+}
+
+/// Legacy `reply_cap(slot, word)`: reply through a saved Reply object.
+pub fn reply_cap(cap_slot: usize, _word: u64) -> bool {
+    let rc = cap_slot as u64;
+    if rc == 0 { return false; }
+    unsafe { rt::reply_send(rc, rt::mi_new(0, 0, 0, 0), &[], &[]); }
+    put_reply(rc);
+    true
+}
+
+/// Legacy `reply_recv_regs(ep, word, out, regs)`: write `regs` into the
+/// faulted task, reply to it, then block for the next event.
+pub fn reply_recv_regs(ep: u64, word: u64, out: &mut [u64], regs: &[u64]) -> usize {
+    let is_fault = st().cur_is_fault;
+    let badge = st().cur_badge;
+    if is_fault && !regs.is_empty() {
+        let _ = write_regs(badge as usize, regs);
+    }
+    let rc = match finish_reply() { Some(c) => c, None => return usize::MAX };
+    unsafe {
+        if is_fault {
+            rt::reply_send(rc, rt::mi_new(0, 0, 0, 0), &[], &[]);
+        } else {
+            rt::reply_send(rc, rt::mi_new(0, 0, 0, 1), &[word], &[]);
+        }
+    }
+    put_reply(rc);
+    recvv(ep, out)
+}

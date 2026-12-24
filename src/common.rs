@@ -21,7 +21,7 @@ use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use easyrt as e;
+use crate::compat as e;
 
 /// Reference-counted mutable state shared between the threads of a process
 /// (CLONE_VM/CLONE_FILES): every thread of a thread group points at the same
@@ -58,7 +58,7 @@ impl<T: Clone> Clone for Shared<T> {
 // spawning linuxserver fail or fragment the pool. The heap grows on demand in
 // 16 MiB arenas carved from this task's untyped memory (seL4: all memory comes
 // from untyped caps) and mapped through SharedRegion capabilities.
-pub const HEAP_SIZE: usize = 2 << 20;
+pub const HEAP_SIZE: usize = 1 << 20;
 pub const HEAP_ARENA_PAGES: u64 = 4096; // 16 MiB growth arena
 #[repr(align(16))]
 pub struct HeapMem([u8; HEAP_SIZE]);
@@ -252,7 +252,7 @@ pub fn rd64(d: &[u8], o: usize) -> u64 {
 /// the two microkernel syscalls per guest-memory page access.
 static mut F_SLOT_VA: Option<Vec<usize>> = None;        // slot -> VA (0 = none), O(1) hit
 static mut F_VA_OWNER: Option<BTreeMap<usize, usize>> = None; // VA -> owner slot (miss path only)
-pub const F_SLOT_CAP: usize = 1 << 20; // 1M slots (a server maps at most ~64k Frames)
+pub const F_SLOT_CAP: usize = 1 << 16; // 64k slots (bounded server-side frame cache)
 
 pub fn fmap_init() {
     unsafe {
