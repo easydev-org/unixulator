@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "sel4-align", default-features = false }
-easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", rev = "46eb7ef" }
+easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
 
 [profile.release]
 panic = "abort"
