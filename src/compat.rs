@@ -446,7 +446,9 @@ pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg
                 return None;
             }
         }
-        if rt::tcb_configure(tcb, cnode, 0, vspace_slot as u64, 0, GUEST_IPC_BUF_VA, ipc_frame).is_err() {
+        // cspace_data = guard_size (64 - radix 12 = 52), guard 0: 64-bit CPtrs
+        // resolve directly into the child CNode slots.
+        if rt::tcb_configure(tcb, cnode, 52, vspace_slot as u64, 0, GUEST_IPC_BUF_VA, ipc_frame).is_err() {
             return None;
         }
         if rt::tcb_set_sched_params(tcb, rt::SELF_TCB, TASK_PRIO, TASK_PRIO, sc, 0).is_err() {
@@ -682,12 +684,18 @@ pub fn reply(word: u64) -> bool {
 
 /// Legacy `save_caller()`: keep the current Reply object for a deferred reply.
 pub fn save_caller() -> Option<usize> {
+    // seL4: a Reply object is one-shot and reused only after the reply. Keep
+    // the current Reply object for the deferred reply; a fresh Reply object is
+    // taken from the pool by the next recvv().
     let rc = finish_reply()?;
     Some(rc as usize)
 }
 
 /// Legacy `reply_cap(slot, word)`: reply through a saved Reply object.
 pub fn reply_cap(cap_slot: usize, _word: u64) -> bool {
+    // Deferred replies resume a task whose registers were already written with
+    // write_regs(); a fault reply with length 0 leaves the saved context as-is
+    // (reply MR0 would be copied into RAX via SYSCALL_MSG_CTX).
     let rc = cap_slot as u64;
     if rc == 0 { return false; }
     unsafe { rt::reply_send(rc, rt::mi_new(0, 0, 0, 0), &[], &[]); }
