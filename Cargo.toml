@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false }
 easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+yaxpeax-x86 = { version = "2.2.1", default-features = false }
+yaxpeax-arch = { version = "0.3.3", default-features = false }
 
 [profile.release]
 panic = "abort"

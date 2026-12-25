@@ -468,6 +468,11 @@ pub struct Page {
     /// (FCACHE). The Frame is owned by the cache and mapped read-only into
     /// every process loading the same file page; never pooled/freed here.
     pub fcache: bool,
+    /// true when this executable page had one or more `syscall` instructions
+    /// rewritten to `ud2` (seL4 has no syscall delegation; #UD traps to the
+    /// server as a UserException fault). A #UD on a patched page is a Linux
+    /// syscall, a #UD elsewhere is a real SIGILL.
+    pub patched: bool,
 }
 
 /// A 2 MiB huge page (Frame of FRAME_SIZE_2M) mapped at a 2 MiB-aligned VA.
@@ -495,6 +500,10 @@ pub trait GuestFs {
     /// A page owned outside the Frame pool (fb / shm / fcache) was dropped by
     /// one process (munmap or exit); release any server-side reference.
     fn release_shared(&self, _pg: &Page) {}
+    /// Rewrite guest `syscall` instructions in one executable page to `ud2`
+    /// so seL4 delivers them as #UD UserException faults. Returns true when
+    /// the page contains at least one rewritten syscall.
+    fn patch_exec_page(&self, _buf: &mut [u8]) -> bool { false }
 }
 
 static mut FS_HOOK: Option<&'static dyn GuestFs> = None;
@@ -515,6 +524,9 @@ fn fs_copy_to_frame(idx: Option<usize>, fpos: usize, want: usize, slot: usize, d
 }
 fn fs_fallback_size() -> u64 {
     unsafe { match FS_HOOK { Some(f) => f.fallback_size(), None => 0 } }
+}
+pub fn fs_patch_exec_page(buf: &mut [u8]) -> bool {
+    unsafe { match FS_HOOK { Some(f) => f.patch_exec_page(buf), None => false } }
 }
 
 /// Address-space hook: exposes a process's VSpace and guest memory maps to
@@ -662,7 +674,7 @@ pub fn split_huge_page<P: AsCtx>(p: &mut P, hb: u64) -> bool {
         rf.insert(hp.objid, 512);
     }
     for k in 0..512u64 {
-        p.pages_mut().insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false, shm: false, fcache: false });
+        p.pages_mut().insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false, shm: false, fcache: false, patched: false });
     }
     true
 }
@@ -862,7 +874,8 @@ pub fn ensure_pages<P: AsCtx>(p: &mut P, va: u64, len: usize) {
         for k in 0..ok {
             let qv = vas[k];
             if cached[k] {
-                p.pages_mut().insert(qv, Page { slot: slots[k], objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                let patched = fcache_is_patched(slots[k]);
+                p.pages_mut().insert(qv, Page { slot: slots[k], objid: 0, cow: true, fb: false, shm: false, fcache: true, patched });
                 continue;
             }
             if let Backing::File { idx, vaddr, off, filesz } = vma.backing {
@@ -875,7 +888,8 @@ pub fn ensure_pages<P: AsCtx>(p: &mut P, va: u64, len: usize) {
                     fs_copy_to_frame(idx, fpos, want, slots[k], (lo - qv) as usize);
                 }
             }
-            p.pages_mut().insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false });
+            let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slots[k]) } else { false };
+            p.pages_mut().insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false, patched });
         }
         for k in ok..n { if !cached[k] { free_frame(slots[k], 0); } }
         page = q;
@@ -959,7 +973,7 @@ pub fn map_frame_slot<P: AsCtx>(p: &mut P, va: u64, rights: u8, slot: usize, obj
     }
     // objid stays 0 (unresolved) for a private page; resolve_page_objid is
     // called lazily if the page is shared by fork.
-    p.pages_mut().insert(va & !0xfff, Page { slot, objid, cow: false, fb: false, shm: false, fcache: false });
+    p.pages_mut().insert(va & !0xfff, Page { slot, objid, cow: false, fb: false, shm: false, fcache: false, patched: false });
     Some(slot)
 }
 
@@ -992,7 +1006,7 @@ pub fn fcache_for_vma(vma: &Vma, page: u64) -> Option<usize> {
         Backing::File { idx: Some(i), vaddr, off, filesz } => {
             if page >= vaddr && page + 0x1000 <= vaddr + filesz && fs_is_lazy(i) {
                 let fpos = (off + (page - vaddr)) as usize;
-                if fpos & 0xfff == 0 { return fcache_get(i, fpos); }
+                if fpos & 0xfff == 0 { return fcache_get(i, fpos, vma.rights & P_EXEC != 0); }
             }
             None
         }
@@ -1009,7 +1023,7 @@ pub fn fcache_break<P: AsCtx>(p: &mut P, page: u64, rights: u8, old: Page) -> bo
     if !e::vspace_map_rights(p.vspace(), nslot, page, rights) {
         free_frame(nslot, 0); return false;
     }
-    p.pages_mut().insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false });
+    p.pages_mut().insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false, patched: old.patched });
     true
 }
 
@@ -1038,7 +1052,8 @@ pub fn populate_page<P: AsCtx>(p: &mut P, page: u64) -> Option<usize> {
     if full_page {
         if let Some(cslot) = fcache_for_vma(&vma, page) {
             if e::vspace_map_rights(p.vspace(), cslot, page, vma.rights & !P_WRITE) {
-                p.pages_mut().insert(page, Page { slot: cslot, objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                let patched = fcache_is_patched(cslot);
+                p.pages_mut().insert(page, Page { slot: cslot, objid: 0, cow: true, fb: false, shm: false, fcache: true, patched });
                 return Some(cslot);
             }
         }
@@ -1058,7 +1073,28 @@ pub fn populate_page<P: AsCtx>(p: &mut P, page: u64) -> Option<usize> {
             }
         }
     }
+    let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slot) } else { false };
+    if let Some(pg) = p.pages_mut().get_mut(&page) { pg.patched = patched; }
     Some(slot)
+}
+
+/// Rewrite `syscall` -> `ud2` in a private executable Frame (mapped into the
+/// server through the frame cache). Returns true when the page was patched.
+pub fn patch_private_exec_page(slot: usize) -> bool {
+    let mut buf = [0u8; 4096];
+    frame_read(slot, 0, &mut buf);
+    if fs_patch_exec_page(&mut buf) {
+        frame_write(slot, 0, &buf);
+        true
+    } else { false }
+}
+
+/// True if the FCACHE Frame `slot` was patched (contains rewritten syscalls).
+pub fn fcache_is_patched(slot: usize) -> bool {
+    for &(s, p) in fcache_map().values() {
+        if s == slot { return p; }
+    }
+    false
 }
 
 /// Load an ELF image into a new VSpace. Handles ET_EXEC and ET_DYN (PIE).
@@ -1315,20 +1351,33 @@ pub fn map_stack<P: AsCtx>(p: &mut P, top: u64, pages: u64) -> Option<u64> {
 /// loads the page, so the 7 Xfce processes sharing libgtk/libc/libx11 pay one
 /// decode+copy instead of seven. Only complete, page-aligned file pages from
 /// read-only VMAs are cached (writable private data segments are not).
-static mut FCACHE: Option<BTreeMap<(usize, u64), usize>> = None;
-pub fn fcache_map() -> &'static mut BTreeMap<(usize, u64), usize> {
+static mut FCACHE: Option<BTreeMap<(usize, u64), (usize, bool)>> = None;
+pub fn fcache_map() -> &'static mut BTreeMap<(usize, u64), (usize, bool)> {
     unsafe { if FCACHE.is_none() { FCACHE = Some(BTreeMap::new()); } FCACHE.as_mut().unwrap() }
 }
-pub const FCACHE_MAX_PAGES: usize = 48 * 1024; // ~192 MiB of unique file pages
-pub fn fcache_get(idx: usize, fpos: usize) -> Option<usize> {
+pub const FCACHE_MAX_PAGES: usize = 24 * 1024; // ~96 MiB of unique file pages
+/// Get (or materialise) a shared read-only file page. `exec` selects whether
+/// the page is mapped into an executable VMA: only executable pages have
+/// `syscall` instructions rewritten to `ud2`, and the cached Frame is shared
+/// by every process so the rewrite happens once when the page enters the cache.
+pub fn fcache_get(idx: usize, fpos: usize, exec: bool) -> Option<usize> {
     if fpos & 0xfff != 0 { return None; }
     let key = (idx, fpos as u64);
-    if let Some(&slot) = fcache_map().get(&key) { return Some(slot); }
+    if let Some(&(slot, _patched)) = fcache_map().get(&key) { return Some(slot); }
     if fcache_map().len() >= FCACHE_MAX_PAGES { return None; }
     if (fpos as u64) + 4096 > fs_size_of(idx) { return None; }
     let (slot, _) = alloc_frame_uninit()?;
     fs_copy_to_frame(Some(idx), fpos, 4096, slot, 0);
-    fcache_map().insert(key, slot);
+    let mut patched = false;
+    if exec {
+        let mut buf = [0u8; 4096];
+        frame_read(slot, 0, &mut buf);
+        if fs_patch_exec_page(&mut buf) {
+            frame_write(slot, 0, &buf);
+            patched = true;
+        }
+    }
+    fcache_map().insert(key, (slot, patched));
     Some(slot)
 }
 

@@ -3,9 +3,21 @@
 version = 4
 
 [[package]]
+name = "autocfg"
+version = "1.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
+
+[[package]]
+name = "cfg-if"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+
+[[package]]
 name = "easy-abi"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#fe3fa3789a0e6ce9808d610fa020c65dd0e08535"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#827b88da4f2cfd54a19f4edea76ab35428630a0d"
 
 [[package]]
 name = "easy-svc"
@@ -18,7 +30,7 @@ dependencies = [
 [[package]]
 name = "easyrt"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#fe3fa3789a0e6ce9808d610fa020c65dd0e08535"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#827b88da4f2cfd54a19f4edea76ab35428630a0d"
 dependencies = [
  "easy-abi",
 ]
@@ -29,4 +41,35 @@ version = "0.1.0"
 dependencies = [
  "easy-svc",
  "easyrt",
+ "yaxpeax-arch",
+ "yaxpeax-x86",
+]
+
+[[package]]
+name = "num-traits"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
+name = "yaxpeax-arch"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb869f86d5a365bf741d9df773f7a5347757b1c466b7383b74989324785ef36b"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "yaxpeax-x86"
+version = "2.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9d20d93c5efc168a0f0576ad0a5e8fc7826aa5f41c37ede54527d655e0625d"
+dependencies = [
+ "cfg-if",
+ "num-traits",
+ "yaxpeax-arch",
 ]

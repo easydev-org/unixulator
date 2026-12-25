@@ -27,6 +27,7 @@ use crate::compat as e;
 mod compat;
 mod common;
 mod service;
+mod x86patch;
 pub use common::*;
 
 
@@ -460,7 +461,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
         for i in 0..VDSO_PAGES as usize { let _ = e::vspace_map_rights(p.vspace, slots[i], VDSO_BASE + i as u64 * 0x1000, rwx); }
     }
     for i in 0..VDSO_PAGES as usize {
-        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false, shm: false, fcache: false });
+        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false, shm: false, fcache: false , patched: false });
     }
     // Register a VMA so fork()/mprotect()/munmap() know the vDSO's rights
     // (without it fork would derive read-only rights from a missing VMA and
@@ -953,7 +954,7 @@ fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
             let _ = e::vspace_unmap_range(p.vspace, va, i as u64);
             return false;
         }
-        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true, shm: false, fcache: false });
+        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true, shm: false, fcache: false , patched: false });
     }
     true
 }
@@ -2333,6 +2334,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let anon = (flags & 0x20 != 0) || fd < 0 || (fd as u32) == 0xffff_ffff;
             // Does [s, e) overlap any existing VMA or materialised page?
             let overlaps = |p: &Proc, s: u64, e: u64| -> bool {
+                if e <= s { return false; }
                 if p.vmas.iter().any(|v| v.start < e && v.end > s) { return true; }
                 p.pages.range(s..e).next().is_some() ||
                     p.huge.iter().any(|(&hb, _)| hb < e && hb + 0x20_0000 > s)
@@ -2384,7 +2386,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let pg = base_off + k as u64;
                         let slot = match shm_page_slot(id, pg) { Some(s) => s, None => break };
                         if !e::vspace_map_rights(p.vspace, slot, va, rights) { break; }
-                        p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false, shm: true, fcache: false });
+                        p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false, shm: true, fcache: false , patched: false });
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
                         va += 4096; k += 1;
                     }
@@ -4480,6 +4482,7 @@ impl GuestFs for LsrvFs {
         copy_node_chunk_to_frame(idx, fpos, want, slot, dst_off);
     }
     fn fallback_size(&self) -> u64 { INIT_GUEST_ELF.len() as u64 }
+    fn patch_exec_page(&self, buf: &mut [u8]) -> bool { x86patch::patch_syscalls_in_page(buf) }
     fn release_shared(&self, pg: &Page) {
         if pg.shm {
             // shm pages are keyed by Frame slot in SHM_FILES; the object id is
@@ -4809,7 +4812,55 @@ fn main() -> ! {
         // Reply to the current event and receive the next one in one syscall
         // (reply_recv_regs with no register write-back) when other guests are
         // still alive; otherwise a plain reply.
-        if kind == e::FAULT_VM || kind == e::FAULT_USER {
+        // seL4 has no Linux syscall-delegation mechanism.  Guest `syscall`
+        // instructions were rewritten to `int 0x80` (see x86patch.rs); the
+        // kernel's syscall dispatcher delivers an UnknownSyscall fault when
+        // RDX is not a valid seL4 syscall number (or a CapFault when RDX
+        // collides with a seL4 syscall and the capability lookup fails).
+        // A real user exception (#UD/#DE/...) kills the process with SIGILL.
+        if kind == e::FAULT_USER {
+            let vector = w[1];
+            let fip = w[2];
+            let mut rw = tf_load(&procs[pi]);
+            let fpc = rw[R_RIP];
+            let frsp = rw[R_RSP];
+            console(b"[lsrv] user-exception pid="); putn(procs[pi].pid);
+            console(b" prog="); console(&procs[pi].argv0);
+            console(b" vec="); putn(vector); console(b" rip="); hex(fpc);
+            console(b" rsp="); hex(frsp); console(b"\n");
+            if procs[pi].is_thread {
+                let gpid = procs[pi].group_id;
+                let tids: Vec<usize> = procs.iter().filter(|p| p.pid == gpid || (p.is_thread && p.group_id == gpid)).map(|p| p.tid).collect();
+                for t in tids {
+                    if let Some(i) = procs.iter().position(|p| p.tid == t) {
+                        clear_child_tid_and_wake(&mut procs, i);
+                        procs[i].exited = true; procs[i].exit_code = -4;
+                        let _ = e::task_kill(t);
+                    }
+                }
+                if let Some(li) = procs.iter().position(|p| p.pid == gpid) {
+                    destroy_proc_space(&mut procs[li]);
+                    close_all_fds(&mut procs[li]);
+                }
+            } else {
+                let _ = e::task_kill(procs[pi].tid);
+                procs[pi].exited = true;
+                procs[pi].exit_code = -4; // SIGILL-like
+                let tids: Vec<usize> = procs[pi].threads.clone();
+                for t in tids {
+                    if let Some(i) = procs.iter().position(|p| p.tid == t && !p.exited) {
+                        procs[i].exited = true; procs[i].exit_code = -4;
+                        let _ = e::task_kill(t);
+                    }
+                }
+                destroy_proc_space(&mut procs[pi]);
+                close_all_fds(&mut procs[pi]);
+            }
+            wake_pipe_waiters(&mut procs);
+            reap_waiters(&mut procs);
+            continue;
+        }
+        if kind == e::FAULT_VM {
             let faddr = w[1];
             let ferr = w[3];
             let page = faddr & !0xfff;
@@ -4927,8 +4978,8 @@ fn main() -> ! {
         let ttf0 = if stats_enabled() { mono_ns() } else { 0 };
         let mut wregs = tf_load(&procs[pi]);
         if ttf0 != 0 { unsafe { ST_TF_NS += mono_ns().saturating_sub(ttf0); } }
-        let nr = wregs[R_RAX];
-        let a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
+        let mut nr = wregs[R_RAX];
+        let mut a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
         if stats_enabled() {
             stats_trace(procs[pi].pid, nr, a);
             g_ring_push(mono_ms(), procs[pi].pid, nr, a[0], a[1], a[2]);
@@ -5869,7 +5920,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             }
             // release this Proc's reference to the shared old Frame
             release_page(&pg);
-            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false });
+            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false , patched: false });
             return true;
         }
         // Already mapped and writable (or a read fault): re-execute.
@@ -5887,7 +5938,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
                 let idx = ((page - vma.start) / 0x1000) as usize;
                 if idx < f.pages.len() && p.tid != 0 {
                     if e::map_into(p.tid, f.pages[idx], page).is_some() {
-                        p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false, fcache: false });
+                        p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false, fcache: false , patched: false });
                         return true;
                     }
                 }
@@ -5904,9 +5955,14 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // writable file segments are private copies, and eagerly copying 512 pages
     // (2 MiB) on the first data-segment fault wastes a lot of CPU on mostly
     // untouched .data/.bss pages, so keep it small.
+    // Keep the forward-fault window small: each page in the window costs a
+    // VSpace_Map invoke (and, for file pages, a 4 KiB Frame from the limited
+    // untyped budget). A 512-page prefetch made every file fault take ~16 ms
+    // and pinned far more file pages in FCACHE than the session actually
+    // touches.
     let win_pages: u64 = match vma.backing {
-        Backing::File { .. } => if vma.rights & P_WRITE != 0 { 8 } else { 512 },
-        Backing::Anon | Backing::Fb | Backing::Shm { .. } => 64,
+        Backing::File { .. } => if vma.rights & P_WRITE != 0 { 4 } else { 32 },
+        Backing::Anon | Backing::Fb | Backing::Shm { .. } => 16,
     };
     populate_window(p, page, win_pages, &vma)
 }
@@ -6006,7 +6062,8 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
         for k in 0..ok {
             let va = va_list[k];
             if cached[k] {
-                p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                let patched = fcache_is_patched(slots[k]);
+                p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: true, fb: false, shm: false, fcache: true, patched });
                 continue;
             }
             if let Backing::File { idx, vaddr, off, filesz } = vma.backing {
@@ -6019,7 +6076,8 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                     copy_node_chunk_to_frame(idx, fpos, want, slots[k], (lo - va) as usize);
                 }
             }
-            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false });
+            let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slots[k]) } else { false };
+            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false, patched });
         }
         // Release any frames that failed to map (or were never mapped).
         for k in ok..n { if !cached[k] { free_frame(slots[k], objs[k]); } }
@@ -6148,7 +6206,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
                 o
             } else { 0 };
             frame_ref_inc(oid);
-            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false, shm: false, fcache: false });
+            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false, shm: false, fcache: false, patched: pg.patched });
         }
         if np0 {
             let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
@@ -6189,7 +6247,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     for (&va, pg) in parent.pages.iter() {
         if pg.fb {
             if e::map_into(tid, pg.slot, va).is_some() {
-                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true, shm: false, fcache: false });
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true, shm: false, fcache: false , patched: false });
             }
             continue;
         }
@@ -6204,7 +6262,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
                     }
                 }
-                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: false, shm: true, fcache: false });
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: false, shm: true, fcache: false , patched: false });
             }
             continue;
         }
@@ -6213,7 +6271,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
             // in the child (writes on either side break COW privately).
             let r = vma_for(parent, va).map(|v| v.rights & !P_WRITE).unwrap_or(P_READ | P_USER);
             if e::vspace_map_rights(child.vspace, pg.slot, va, r) {
-                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: true, fb: false, shm: false, fcache: true });
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: true, fb: false, shm: false, fcache: true, patched: pg.patched });
             }
         }
     }

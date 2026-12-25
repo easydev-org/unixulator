@@ -7,10 +7,13 @@ pub const REQUIRES: &[CapDecl] = &[
     CapDecl::OwnEndpoint,
     CapDecl::OwnReply,
     CapDecl::Interface(IF_FS_OPEN),
-    CapDecl::Untyped(24),
+    CapDecl::Untyped(28),
     CapDecl::Interface(IF_DISPLAY_MGR),
     CapDecl::Interface(IF_INPUT),
     CapDecl::Interface(IF_NET_REQ),
+    // Second 512 MiB untyped: a full Xfce session's file-page cache + guest
+    // mappings outgrow a single 512 MiB (max boot untyped on this kernel).
+    CapDecl::Untyped(28),
 ];
 pub const SERVICE: ServiceDecl = ServiceDecl::new(b"linuxserver", PROVIDES, REQUIRES);
 

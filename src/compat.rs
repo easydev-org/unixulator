@@ -45,6 +45,7 @@ const CAP_UNTYPED_IDX: usize = 3;
 const CAP_DISPLAY_IDX: usize = 4;
 const CAP_INPUT_IDX: usize = 5;
 const CAP_NET_IDX: usize = 6;
+const CAP_UNTYPED2_IDX: usize = 7;
 
 // Fixed VAs in the server's own VSpace for coreland service frames.
 const ARENA_VA: u64 = 0x7000_4000_0000;
@@ -80,6 +81,7 @@ struct State {
     input_ep: u64,
     net_ep: u64,
     ut: u64,
+    ut2: u64,
     // displayd arena
     fb_ready: bool,
     fb_w: u32,
@@ -113,7 +115,7 @@ fn st() -> &'static mut State {
     unsafe {
         if STATE.is_none() {
             STATE = Some(State {
-                fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0,
+                fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0, ut2: 0,
                 fb_ready: false, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
                 fb_arena_slots: Vec::new(), fb_arena_base: 0, fb_arena_len: 0,
                 net_frame: 0, net_frame_va: 0,
@@ -141,19 +143,86 @@ pub fn compat_init() {
     s.input_ep = easy_svc::startup::cap_slot(CAP_INPUT_IDX).unwrap_or(0);
     s.net_ep = easy_svc::startup::cap_slot(CAP_NET_IDX).unwrap_or(0);
     let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
+    let ut2_slot = easy_svc::startup::cap_slot(CAP_UNTYPED2_IDX).unwrap_or(0);
     unsafe {
         s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
+        // Optional second RAM untyped; 0 when the manifest grants only one.
+        s.ut2 = ut2_slot;
+    }
+    // init creates every child's root CNode with radix 12 (4096 slots). The
+    // guest pager needs one live Frame cap per mapped guest page, and a full
+    // desktop (Xorg + libraries + Xfce clients) maps far more than 4096 pages.
+    // Replace our root CNode with a larger one we retype from our own RAM
+    // untyped, moving every existing capability across and reconfiguring our
+    // TCB's CSpace root (seL4 TCB_Configure). All CPtrs keep their slot indices.
+    upgrade_root_cnode();
+}
+
+/// Build a larger root CNode (radix 14..16 = 16k..64k slots), copy every live
+/// capability from the init-granted 4096-slot CNode into it, and install it as
+/// this thread's CSpace root. Untyped caps that already have children cannot
+/// be derived (CNode_Copy returns RevokeFirst), so they are moved after the
+/// switch via a saved capability to the old root CNode.
+fn upgrade_root_cnode() {
+    let ut = ut();
+    let big_slot = unsafe { caps::alloc_slot() }; // big CNode object cap
+    let g_slot = unsafe { caps::alloc_slot() };   // guarded view of big (in old root)
+    let h_slot = unsafe { caps::alloc_slot() };   // saved old root cap (in big)
+    let mut rbits = 0u64;
+    // The guest pager keeps one dup Frame cap per mapped guest page (and
+    // fcache pages are mapped into every process that loads the library), so
+    // a full Xfce session needs ~250k+ live slots. Radix 20 (1M slots, 32 MiB
+    // of CNode untyped memory, cte_t == 32 bytes) is the kernel maximum
+    // (CapTable::init_in_place accepts bits <= 20).
+    'outer: for &rb in &[20u64, 19, 18, 17, 16, 15, 14] {
+        for u in [ut, st().ut2] {
+            if u == 0 { continue; }
+            if unsafe { rt::untyped_retype(u, rt::OT_CAP_TABLE, rb, rt::SELF_CNODE, 0, 0, big_slot, 1) }.is_ok() {
+                rbits = rb;
+                break 'outer;
+            }
+        }
+    }
+    if rbits == 0 { return; }
+    let guard_size = 64 - rbits;
+    if unsafe {
+        rt::cnode_mint(g_slot, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, big_slot,
+                       rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, guard_size, rt::SELF_CNODE)
+    }.is_err() { return; }
+    let mut failed: Vec<u64> = Vec::new();
+    // Scan the old root's 4096 slots (init grants radix 12). The old root cap
+    // itself (slot 2) is installed below as a guarded view of the new CNode.
+    for i in 0..4096u64 {
+        if i == 2 { continue; }
+        if unsafe { rt::debug_cap_identify(i) } == 0 { continue; }
+        let r = unsafe {
+            rt::cnode_copy(i, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, i,
+                           rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, g_slot)
+        };
+        if r.is_err() { failed.push(i); }
+    }
+    if unsafe {
+        rt::cnode_copy(h_slot, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, 2,
+                       rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, g_slot)
+    }.is_err() { return; }
+    if unsafe {
+        rt::cnode_mint(2, rt::ROOT_DEPTH as u64, g_slot, big_slot,
+                       rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, guard_size, g_slot)
+    }.is_err() { return; }
+    let ipc_va = unsafe { rt::bootinfo_ipc_buffer() };
+    if unsafe {
+        rt::tcb_configure(rt::SELF_TCB, g_slot, guard_size, 3, 0, ipc_va, 10)
+    }.is_err() { return; }
+    for i in failed {
+        let _ = unsafe {
+            rt::cnode_move(i, rt::ROOT_DEPTH as u64, h_slot, i,
+                           rt::ROOT_DEPTH as u64, rt::SELF_CNODE)
+        };
     }
 }
 
 #[inline]
 fn ut() -> u64 { st().ut }
-
-fn ty_4k() -> u64 {
-    #[cfg(target_arch = "x86_64")] { rt::OT_X86_4K }
-    #[cfg(target_arch = "aarch64")] { rt::OT_ARM_SMALL_PAGE }
-    #[cfg(target_arch = "riscv64")] { rt::OT_RISCV_4K_PAGE }
-}
 
 // ---- console / time / misc ----
 pub fn console_write(s: &[u8]) { rt::console_write(s); }
@@ -244,10 +313,10 @@ pub fn cap_delete(slot: usize) -> u64 {
     1
 }
 pub fn create_endpoint(_rights: u8) -> Option<usize> {
-    unsafe { caps::create_endpoint().ok().map(|s| s as usize) }
+    unsafe { create_any(rt::OT_ENDPOINT, 4).ok().map(|s| s as usize) }
 }
 pub fn create_shared_page(_rights: u8) -> Option<usize> {
-    unsafe { caps::create_frame().ok().map(|s| s as usize) }
+    unsafe { create_frame_any().ok().map(|s| s as usize) }
 }
 
 // ---- coreland service clients (displayd / virtio-input / netstack) ----
@@ -298,7 +367,7 @@ pub fn display_init() -> bool {
         if fr & (1u64 << 63) != 0 || cap == 0 { return false; }
         let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
         let va = ARENA_VA + (i as u64) * FRAME_SIZE_2M;
-        if unsafe { caps::frame_map(arena, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
+        if unsafe { frame_map_any(arena, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
             unsafe { let _ = rt::cnode_delete(arena, rt::ROOT_DEPTH as u64); }
             return false;
         }
@@ -357,8 +426,8 @@ pub fn net_call(op: u64, words: &[u64], frame_cap: u64) -> u64 {
 pub fn net_frame() -> Option<(u64, u64)> {
     let s = st();
     if s.net_frame != 0 { return Some((s.net_frame, s.net_frame_va)); }
-    let slot = unsafe { caps::create_frame().ok()? };
-    if unsafe { caps::frame_map(slot, rt::SELF_VSPACE, NET_FRAME_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
+    let slot = unsafe { create_frame_any().ok()? };
+    if unsafe { frame_map_any(slot, rt::SELF_VSPACE, NET_FRAME_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
         unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
         return None;
     }
@@ -367,9 +436,106 @@ pub fn net_frame() -> Option<(u64, u64)> {
     Some((slot, NET_FRAME_VA))
 }
 
+
+
 // ---- untyped-backed allocation ----
+/// All RAM untypeds granted to this server (1 or 2).
+fn uts() -> [u64; 2] { let s = st(); [s.ut, s.ut2] }
+
+/// Retype `n` objects from whichever granted untyped has room.
 unsafe fn retype_n(ty: u64, bits: u64, dest: u64, n: u64) -> bool {
-    rt::untyped_retype(ut(), ty, bits, rt::SELF_CNODE, 0, 0, dest, n).is_ok()
+    for u in uts() {
+        if u == 0 { continue; }
+        if rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, dest, n).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Retype one object from a fresh slot, trying every granted untyped.
+unsafe fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
+    let slot = caps::alloc_slot();
+    let mut last = rt::Error::NotEnoughMemory;
+    for u in uts() {
+        if u == 0 { continue; }
+        match rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, slot, 1) {
+            Ok(()) => {
+                return Ok(slot);
+            }
+            Err(er) => last = er,
+        }
+    }
+    let _ = caps::delete(slot);
+    Err(last)
+}
+
+fn ty_4k() -> u64 {
+    #[cfg(target_arch = "x86_64")] { rt::OT_X86_4K }
+    #[cfg(target_arch = "aarch64")] { rt::OT_ARM_SMALL_PAGE }
+    #[cfg(target_arch = "riscv64")] { rt::OT_RISCV_4K_PAGE }
+}
+
+unsafe fn create_frame_any() -> Result<u64, rt::Error> { create_any(ty_4k(), 12) }
+unsafe fn create_pagetable_any(level: u8) -> Result<u64, rt::Error> {
+    #[cfg(target_arch = "x86_64")]
+    let ty = match level { 1 => rt::OT_X86_PDPT, 2 => rt::OT_X86_PAGE_DIRECTORY, _ => rt::OT_X86_PAGE_TABLE };
+    #[cfg(target_arch = "aarch64")]
+    let ty = rt::OT_ARM_PAGE_TABLE;
+    #[cfg(target_arch = "riscv64")]
+    let ty = rt::OT_RISCV_PAGE_TABLE;
+    create_any(ty, 12)
+}
+
+/// `Page_Map` with explicit intermediate PageTable creation (seL4 model: the
+/// kernel never allocates page tables implicitly), creating tables from any
+/// granted untyped.
+unsafe fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs: u64) -> Result<(), rt::Error> {
+    let mut last = Ok(());
+    for attempt in 0..4u8 {
+        match rt::frame_map(frame, vspace, vaddr, rights, attrs) {
+            Ok(()) => return Ok(()),
+            Err(rt::Error::FailedLookup) => {
+                last = Err(rt::Error::FailedLookup);
+                #[cfg(target_arch = "x86_64")]
+                let level = (attempt + 1).min(3);
+                #[cfg(not(target_arch = "x86_64"))]
+                let level = 3u8;
+                match create_pagetable_any(level) {
+                    Ok(pt) => {
+                        #[cfg(target_arch = "x86_64")]
+                        let label = match level {
+                            1 => rt::arch_labels::INV_X86PDPTMAP,
+                            2 => rt::arch_labels::INV_X86PAGEDIRECTORYMAP,
+                            _ => rt::arch_labels::INV_X86PAGETABLEMAP,
+                        };
+                        #[cfg(target_arch = "aarch64")]
+                        let label = rt::arch_labels::INV_ARMPAGETABLEMAP;
+                        #[cfg(target_arch = "riscv64")]
+                        let label = rt::arch_labels::INV_RISCV_PAGETABLEMAP;
+                        if rt::invoke(pt, label, &[vaddr, 0], &[vspace]).is_err() {
+                            let _ = rt::cnode_delete(pt, rt::ROOT_DEPTH as u64);
+                        }
+                    }
+                    Err(_) => return last,
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    last
+}
+
+unsafe fn create_vspace_any() -> Option<u64> {
+    #[cfg(target_arch = "x86_64")] let (ty, bits) = (rt::OT_X64_PML4, 12u64);
+    #[cfg(target_arch = "aarch64")] let (ty, bits) = (rt::OT_ARM_VSPACE, 12u64);
+    #[cfg(target_arch = "riscv64")] let (ty, bits) = (rt::OT_RISCV_PAGE_TABLE, 0u64);
+    let v = create_any(ty, bits).ok()?;
+    if caps::assign_asid(v).is_err() {
+        let _ = rt::cnode_delete(v, rt::ROOT_DEPTH as u64);
+        return None;
+    }
+    Some(v)
 }
 
 /// Legacy "create an untyped handle": the seL4 untyped cap is consumed
@@ -391,7 +557,7 @@ pub fn untyped_retype_frames(_untyped: usize, _offset: u64, count: u64) -> Optio
 }
 
 pub fn frame_create() -> Option<usize> {
-    unsafe { caps::create_frame().ok().map(|s| s as usize) }
+    unsafe { create_frame_any().ok().map(|s| s as usize) }
 }
 
 // ---- Frame / VSpace mapping ----
@@ -423,7 +589,7 @@ pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights:
     let s = st();
     if let Some(&(dup, src)) = s.vmaps.get(&(vs, va)) {
         if src == fr {
-            return unsafe { caps::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() };
+            return unsafe { frame_map_any(dup, vs, va, rights_word(rights), 0).is_ok() };
         }
         unsafe {
             let _ = rt::frame_unmap(dup);
@@ -432,7 +598,7 @@ pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights:
         s.vmaps.remove(&(vs, va));
     }
     let dup = match dup_frame_cap(fr) { Some(d) => d, None => return false };
-    if unsafe { caps::frame_map(dup, vs, va, rights_word(rights), 0) }.is_err() {
+    if unsafe { frame_map_any(dup, vs, va, rights_word(rights), 0) }.is_err() {
         unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
         return false;
     }
@@ -452,14 +618,14 @@ pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
     let vs = vspace_slot as u64;
     let va = va & !0xfff;
     if let Some(&(dup, _)) = st().vmaps.get(&(vs, va)) {
-        return unsafe { caps::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() };
+        return unsafe { frame_map_any(dup, vs, va, rights_word(rights), 0).is_ok() };
     }
     // A 2 MiB huge mapping (e.g. the fb arena frame): the map key is the
     // mapping base (2 MiB aligned), and Page_Map needs the whole frame VA.
     let base = va & !0x1f_ffff;
     if base != va {
         if let Some(&(dup, _)) = st().vmaps.get(&(vs, base)) {
-            return unsafe { caps::frame_map(dup, vs, base, rights_word(rights), 0).is_ok() };
+            return unsafe { frame_map_any(dup, vs, base, rights_word(rights), 0).is_ok() };
         }
     }
     false
@@ -495,15 +661,7 @@ pub fn vspace_unmap_range(vspace_slot: usize, va: u64, count: u64) -> u64 {
 }
 
 pub fn vspace_create() -> Option<usize> {
-    unsafe {
-        #[cfg(target_arch = "x86_64")]
-        let (ty, bits) = (rt::OT_X64_PML4, 12u64);
-        #[cfg(target_arch = "aarch64")]
-        let (ty, bits) = (rt::OT_ARM_VSPACE, 12u64);
-        #[cfg(target_arch = "riscv64")]
-        let (ty, bits) = (rt::OT_RISCV_PAGE_TABLE, 0u64);
-        caps::create_vspace(ty, bits).ok().map(|s| s as usize)
-    }
+    unsafe { create_vspace_any().map(|s| s as usize) }
 }
 
 pub fn vspace_split(_vspace_slot: usize, _va: u64) -> bool { false }
@@ -516,7 +674,7 @@ fn self_map(frame: u64) -> Option<usize> {
     if let Some(&(va, _dup)) = s.self_maps.get(&frame) { return Some(va as usize); }
     let va = s.self_va_next;
     let dup = dup_frame_cap(frame)?;
-    if unsafe { caps::frame_map(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
+    if unsafe { frame_map_any(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
         unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
         return None;
     }
@@ -564,7 +722,7 @@ pub fn region_create_scatter(pages: u64) -> Option<usize> {
             for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
             return None;
         }
-        if unsafe { caps::frame_map(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
+        if unsafe { frame_map_any(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
             unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
             for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
             return None;
@@ -593,22 +751,29 @@ const TASK_PRIO: u64 = 100;
 
 pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg: u64) -> Option<usize> {
     unsafe {
-        let tcb = caps::create(rt::OT_TCB, 0).ok()?;
-        let sc = caps::create(rt::OT_SCHED_CONTEXT, 7).ok()?;
-        let cnode = caps::create(rt::OT_CAP_TABLE, 12).ok()?;
-        let ipc_frame = caps::create_frame().ok()?;
+        let tcb = create_any(rt::OT_TCB, 0).ok()?;
+        let sc = create_any(rt::OT_SCHED_CONTEXT, 7).ok()?;
+        let cnode = create_any(rt::OT_CAP_TABLE, 12).ok()?;
+        let ipc_frame = create_frame_any().ok()?;
         let _ = caps::configure_sc(sc, 100, 100);
         // Map the guest's IPC buffer frame into its VSpace (separate dup cap:
         // the original goes into TCB_Configure as the buffer capability).
         if let Some(dup) = dup_frame_cap(ipc_frame) {
-            if caps::frame_map(dup, vspace_slot as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0).is_err() {
+            if frame_map_any(dup, vspace_slot as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0).is_err() {
                 let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
                 return None;
             }
         }
-        // cspace_data = guard_size (64 - radix 12 = 52), guard 0: 64-bit CPtrs
-        // resolve directly into the child CNode slots.
-        if rt::tcb_configure(tcb, cnode, 52, vspace_slot as u64, 0, GUEST_IPC_BUF_VA, ipc_frame).is_err() {
+        // Guest root CNode: radix 12 with a guard of all-ones in the top 52
+        // bits (guard_size = 52).  The guest never looks up its own seL4 caps
+        // (its Linux syscalls are intercepted as int 0x80 and handled by the
+        // server); the guard ensures that a guest RDX value colliding with a
+        // seL4 syscall number turns the kernel's capability lookup into a
+        // FailedLookup CapFault (delivered to linuxserver) instead of a silent
+        // InvalidCapability error reply.  Linux arguments (fds, pointers,
+        // flags) never have their top 52 bits all set.
+        let cspace_data = (0x000f_ffff_ffff_ffffu64 << 6) | 52;
+        if rt::tcb_configure(tcb, cnode, cspace_data, vspace_slot as u64, 0, GUEST_IPC_BUF_VA, ipc_frame).is_err() {
             return None;
         }
         if rt::tcb_set_sched_params(tcb, rt::SELF_TCB, TASK_PRIO, TASK_PRIO, sc, 0).is_err() {
@@ -620,7 +785,13 @@ pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg
         l[6] = arg; l[8] = arg;
         if rt::tcb_write_registers(tcb, false, 18, &l).is_err() { return None; }
         let s = st();
-        let tid = s.tasks.len() as u64 + 1;
+        // Task ids are the fault-endpoint badges of each TCB. They MUST be
+        // unique and never reused: task_kill removes records from `tasks`, so
+        // deriving the id from `tasks.len()` let a new task reuse the tid of a
+        // still-live task, misattributing its faults/register context.
+        static mut NEXT_TID: u64 = 0;
+        NEXT_TID += 1;
+        let tid = NEXT_TID;
         s.tasks.push(TaskRec { tid, tcb, sc, cnode, ipc_frame, vspace: vspace_slot as u64, fault_cap: 0, tls: 0 });
         Some(tid as usize)
     }
@@ -742,7 +913,7 @@ pub fn write_regs(tid: usize, words: &[u64]) -> Option<usize> {
 // ---- fault endpoint IPC loop ----
 fn take_reply() -> u64 {
     let s = st();
-    if let Some(c) = s.reply_pool.pop() { c } else { unsafe { caps::create_reply().unwrap_or(0) } }
+    if let Some(c) = s.reply_pool.pop() { c } else { unsafe { create_any(rt::OT_REPLY, 5).unwrap_or(0) } }
 }
 fn put_reply(c: u64) {
     if c != 0 { st().reply_pool.push(c); }
@@ -777,15 +948,19 @@ unsafe fn decode_msg(info: u64, badge: u64, mr: [u64; 4], out: &mut [u64]) -> us
     if label == rt::FAULT_USER_EXCEPTION && n >= 5 {
         s.cur_is_fault = true;
         out[0] = FAULT_USER;
-        out[1] = 0;
+        out[1] = w[3]; // exception vector (number)
         out[2] = w[0]; // ip
         out[3] = w[4]; // code
         return 4.min(out.len());
     }
     if label == rt::FAULT_CAP && n >= 4 {
+        // A CapFault during a guest syscall happens when the guest's RDX
+        // (a Linux argument) collides with a valid seL4 syscall number and
+        // the kernel's capability lookup for RDI fails.  Treat it as the
+        // Linux syscall that the `int 0x80` was meant to make.
         s.cur_is_fault = true;
-        out[0] = FAULT_USER;
-        out[1] = w[1]; // addr
+        out[0] = FAULT_SYSCALL;
+        out[1] = 0;
         out[2] = w[0]; // ip
         out[3] = 0;
         return 4.min(out.len());
