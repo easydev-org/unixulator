@@ -86,9 +86,9 @@ struct State {
     fb_h: u32,
     fb_bpp: u32,
     fb_buf: u8,
-    fb_arena_slot: u64,
-    fb_arena_va: u64,
-    fb_arena_size: u64,
+    fb_arena_slots: Vec<u64>,
+    fb_arena_base: u64,
+    fb_arena_len: u64,
     // netstack scratch frame
     net_frame: u64,
     net_frame_va: u64,
@@ -115,7 +115,7 @@ fn st() -> &'static mut State {
             STATE = Some(State {
                 fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0,
                 fb_ready: false, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
-                fb_arena_slot: 0, fb_arena_va: 0, fb_arena_size: 0,
+                fb_arena_slots: Vec::new(), fb_arena_base: 0, fb_arena_len: 0,
                 net_frame: 0, net_frame_va: 0,
                 tasks: Vec::new(),
                 vmaps: BTreeMap::new(),
@@ -274,8 +274,8 @@ pub fn adopt_recv_cap() -> Option<u64> {
 }
 
 /// Query displayd: geometry, acquire a scanout buffer and obtain the arena
-/// Frame cap (mapped into our VSpace at ARENA_VA). Returns false when no
-/// displayd endpoint was granted.
+/// Frame caps (one or more 2 MiB Frames, mapped contiguously at ARENA_VA +
+/// i*2MiB in our VSpace). Returns false when no displayd endpoint was granted.
 pub fn display_init() -> bool {
     let s = st();
     if s.display_ep == 0 { return false; }
@@ -286,21 +286,26 @@ pub fn display_init() -> bool {
     s.fb_bpp = ((info >> 32) & 0xff) as u32;
     if s.fb_w == 0 || s.fb_h == 0 { s.fb_w = 64; s.fb_h = 48; }
     if s.fb_bpp == 0 { s.fb_bpp = 32; }
+    // OP_FRAME_COUNT reports the number of 2 MiB arena Frames. Older displayd
+    // replies with an error (bit63) -> single legacy arena Frame.
+    let (fc, _) = svc_call(s.display_ep, 11 /* OP_FRAME_COUNT */, &[], &[]);
+    let nframes = if fc & (1u64 << 63) == 0 && fc >= 1 && fc <= 32 { fc as usize } else { 1 };
     let (acq, _) = svc_call(s.display_ep, 2 /* OP_ACQUIRE */, &[0], &[]);
     s.fb_buf = if acq & (1u64 << 63) != 0 { 0 } else { (acq & 0xff) as u8 };
-    let (fr, cap) = svc_call(s.display_ep, 10 /* OP_GET_FRAME */, &[0], &[]);
-    if fr & (1u64 << 63) != 0 || cap == 0 { return false; }
-    let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
-    if unsafe { rt::frame_map(arena, rt::SELF_VSPACE, ARENA_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
-        unsafe { let _ = rt::cnode_delete(arena, rt::ROOT_DEPTH as u64); }
-        return false;
+    s.fb_arena_slots.clear();
+    for i in 0..nframes {
+        let (fr, cap) = svc_call(s.display_ep, 10 /* OP_GET_FRAME */, &[i as u64], &[]);
+        if fr & (1u64 << 63) != 0 || cap == 0 { return false; }
+        let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
+        let va = ARENA_VA + (i as u64) * FRAME_SIZE_2M;
+        if unsafe { caps::frame_map(arena, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
+            unsafe { let _ = rt::cnode_delete(arena, rt::ROOT_DEPTH as u64); }
+            return false;
+        }
+        s.fb_arena_slots.push(arena);
     }
-    s.fb_arena_slot = arena;
-    s.fb_arena_va = ARENA_VA;
-    let buf_bytes = (s.fb_w as u64) * (s.fb_h as u64) * ((s.fb_bpp as u64) / 8);
-    let need = buf_bytes * 3;
-    // init allocates the arena as a 4 KiB or 2 MiB Frame (manifest override).
-    s.fb_arena_size = if need > 4096 { 0x20_0000 } else { 4096 };
+    s.fb_arena_base = ARENA_VA;
+    s.fb_arena_len = (nframes as u64) * FRAME_SIZE_2M;
     s.fb_ready = true;
     true
 }
@@ -309,10 +314,11 @@ pub fn fb_geometry() -> Option<(u32, u32)> {
     let s = st();
     if s.fb_ready { Some((s.fb_w, s.fb_h)) } else { None }
 }
-pub fn fb_arena() -> Option<(u64, u64, u64, u8)> {
+/// Arena frames: (cap slots, server base VA, mapped length, acquired buffer id).
+pub fn fb_arena() -> Option<(Vec<u64>, u64, u64, u8)> {
     let s = st();
     if !s.fb_ready { return None; }
-    Some((s.fb_arena_slot, s.fb_arena_va, s.fb_arena_size, s.fb_buf))
+    Some((s.fb_arena_slots.clone(), s.fb_arena_base, s.fb_arena_len, s.fb_buf))
 }
 /// Present the acquired scanout buffer (flush through virtio-gpu).
 pub fn fb_present() -> bool {
@@ -352,7 +358,7 @@ pub fn net_frame() -> Option<(u64, u64)> {
     let s = st();
     if s.net_frame != 0 { return Some((s.net_frame, s.net_frame_va)); }
     let slot = unsafe { caps::create_frame().ok()? };
-    if unsafe { rt::frame_map(slot, rt::SELF_VSPACE, NET_FRAME_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
+    if unsafe { caps::frame_map(slot, rt::SELF_VSPACE, NET_FRAME_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
         unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
         return None;
     }
@@ -417,7 +423,7 @@ pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights:
     let s = st();
     if let Some(&(dup, src)) = s.vmaps.get(&(vs, va)) {
         if src == fr {
-            return unsafe { rt::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() };
+            return unsafe { caps::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() };
         }
         unsafe {
             let _ = rt::frame_unmap(dup);
@@ -426,7 +432,7 @@ pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights:
         s.vmaps.remove(&(vs, va));
     }
     let dup = match dup_frame_cap(fr) { Some(d) => d, None => return false };
-    if unsafe { rt::frame_map(dup, vs, va, rights_word(rights), 0) }.is_err() {
+    if unsafe { caps::frame_map(dup, vs, va, rights_word(rights), 0) }.is_err() {
         unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
         return false;
     }
@@ -445,10 +451,18 @@ pub fn vspace_map_range(vspace_slot: usize, frame_slots: &[usize], va: u64, righ
 pub fn vspace_protect(vspace_slot: usize, va: u64, rights: u8) -> bool {
     let vs = vspace_slot as u64;
     let va = va & !0xfff;
-    match st().vmaps.get(&(vs, va)) {
-        Some(&(dup, _)) => unsafe { rt::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() },
-        None => false,
+    if let Some(&(dup, _)) = st().vmaps.get(&(vs, va)) {
+        return unsafe { caps::frame_map(dup, vs, va, rights_word(rights), 0).is_ok() };
     }
+    // A 2 MiB huge mapping (e.g. the fb arena frame): the map key is the
+    // mapping base (2 MiB aligned), and Page_Map needs the whole frame VA.
+    let base = va & !0x1f_ffff;
+    if base != va {
+        if let Some(&(dup, _)) = st().vmaps.get(&(vs, base)) {
+            return unsafe { caps::frame_map(dup, vs, base, rights_word(rights), 0).is_ok() };
+        }
+    }
+    false
 }
 pub fn vspace_protect_range(vspace_slot: usize, va: u64, count: u64, rights: u8) -> u64 {
     let mut n = 0;
@@ -460,7 +474,11 @@ pub fn vspace_protect_range(vspace_slot: usize, va: u64, count: u64, rights: u8)
 
 pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
     let vs = vspace_slot as u64;
-    let va = va & !0xfff;
+    let mut va = va & !0xfff;
+    if !st().vmaps.contains_key(&(vs, va)) {
+        let base = va & !0x1f_ffff;
+        if base != va && st().vmaps.contains_key(&(vs, base)) { va = base; }
+    }
     if let Some((dup, _)) = st().vmaps.remove(&(vs, va)) {
         unsafe {
             let _ = rt::frame_unmap(dup);
@@ -498,7 +516,7 @@ fn self_map(frame: u64) -> Option<usize> {
     if let Some(&(va, _dup)) = s.self_maps.get(&frame) { return Some(va as usize); }
     let va = s.self_va_next;
     let dup = dup_frame_cap(frame)?;
-    if unsafe { rt::frame_map(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
+    if unsafe { caps::frame_map(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
         unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
         return None;
     }
@@ -546,7 +564,7 @@ pub fn region_create_scatter(pages: u64) -> Option<usize> {
             for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
             return None;
         }
-        if unsafe { rt::frame_map(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
+        if unsafe { caps::frame_map(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
             unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
             for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
             return None;
@@ -583,7 +601,7 @@ pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg
         // Map the guest's IPC buffer frame into its VSpace (separate dup cap:
         // the original goes into TCB_Configure as the buffer capability).
         if let Some(dup) = dup_frame_cap(ipc_frame) {
-            if rt::frame_map(dup, vspace_slot as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0).is_err() {
+            if caps::frame_map(dup, vspace_slot as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0).is_err() {
                 let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
                 return None;
             }

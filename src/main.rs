@@ -622,8 +622,9 @@ impl Proc {
 struct FbDev {
     w: u32,
     h: u32,
-    /// displayd arena Frame (0 = legacy per-page SharedPages path)
-    arena_slot: usize,
+    /// displayd arena: N x 2 MiB Frames mapped contiguously at arena_va
+    /// (empty = legacy per-page SharedPages path)
+    arena_slots: Vec<usize>,
     arena_va: usize,
     arena_len: usize,
     buf: u8,
@@ -638,7 +639,7 @@ fn fb_dev() -> Option<&'static mut FbDev> { unsafe { FB_DEV.as_mut() } }
 /// FRAME_MAP/PAGE_MAP VA-window collision on each access.
 fn fb_page_va(page: usize) -> Option<usize> {
     let f = fb_dev()?;
-    if f.arena_slot != 0 {
+    if !f.arena_slots.is_empty() {
         if page * 0x1000 >= f.arena_len { return None; }
         return Some(f.arena_va + page * 0x1000);
     }
@@ -729,12 +730,13 @@ fn fb_init(env: &[Vec<u8>]) {
     // scanout buffer and map the arena Frame into our VSpace (zero copy).
     if e::display_init() {
         if let Some((dw, dh)) = e::fb_geometry() {
-            if let Some((slot, va, len, buf)) = e::fb_arena() {
+            if let Some((slots, va, len, buf)) = e::fb_arena() {
                 unsafe {
                     FB_DEV = Some(FbDev {
-                        w: dw, h: dh, arena_slot: slot as usize, arena_va: va as usize,
-                        arena_len: len as usize, buf, pages: Vec::new(), map: BTreeMap::new(),
-                        present: Vec::new(),
+                        w: dw, h: dh,
+                        arena_slots: slots.iter().map(|&s| s as usize).collect(),
+                        arena_va: va as usize, arena_len: len as usize, buf,
+                        pages: Vec::new(), map: BTreeMap::new(), present: Vec::new(),
                     });
                 }
                 return;
@@ -765,7 +767,7 @@ fn fb_init(env: &[Vec<u8>]) {
         }
         pages.extend(v);
     }
-    unsafe { FB_DEV = Some(FbDev { w, h, arena_slot: 0, arena_va: 0, arena_len: 0, buf: 0, pages, map: BTreeMap::new(), present: Vec::new() }); }
+    unsafe { FB_DEV = Some(FbDev { w, h, arena_slots: Vec::new(), arena_va: 0, arena_len: 0, buf: 0, pages, map: BTreeMap::new(), present: Vec::new() }); }
 }
 // ---- virtual evdev input devices (keyboard event0, mouse event1) ----
 // The launcher injects external keyboard/mouse events (input_event records)
@@ -916,14 +918,36 @@ fn fb_fill_fix(out: &mut [u8; 80]) {
     out[36..40].copy_from_slice(&2u32.to_le_bytes()); // FB_VISUAL_TRUECOLOR
     out[48..52].copy_from_slice(&(w * 4).to_le_bytes()); // line_length
 }
-/// Map the fb SharedPages into the process VSpace at `va` (all pages).
+/// Map the fb SharedPages into the process VSpace at `va`.
+/// displayd arena frames are 2 MiB Frames: they can only be mapped whole, so
+/// the guest mapping is 2 MiB aligned and rounded up to whole frames (zero
+/// copy, shared with the displayed arena). The legacy SharedPage path maps
+/// 4 KiB pages.
 fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
     let f = match fb_dev() { Some(f) => f, None => return false };
-    let total_pages = if f.arena_slot != 0 { f.arena_len / 0x1000 } else { f.pages.len() };
+    if !f.arena_slots.is_empty() {
+        if va & 0x1f_ffff != 0 { return false; }
+        let nframes = core::cmp::min((len + 0x1f_ffff) / 0x20_0000, f.arena_slots.len());
+        if nframes == 0 { return false; }
+        for i in 0..nframes {
+            let slot = f.arena_slots[i];
+            let gva = va + (i as u64) * 0x20_0000;
+            if !e::vspace_map_rights(p.vspace, slot, gva, rights) {
+                for k in 0..i as u64 {
+                    let _ = e::vspace_unmap_va(p.vspace, va + k * 0x20_0000);
+                    p.huge.remove(&(va + k * 0x20_0000));
+                }
+                return false;
+            }
+            p.huge.insert(gva, HugePage { slot, objid: 0, rights, shared: true });
+        }
+        return true;
+    }
+    let total_pages = f.pages.len();
     let n = core::cmp::min(len / 0x1000, total_pages);
     if n == 0 { return false; }
     for i in 0..n {
-        let slot = if f.arena_slot != 0 { f.arena_slot } else { f.pages[i] };
+        let slot = f.pages[i];
         let gva = va + (i as u64) * 0x1000;
         if !e::vspace_map_rights(p.vspace, slot, gva, rights) {
             let _ = e::vspace_unmap_range(p.vspace, va, i as u64);
@@ -1804,7 +1828,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let pos = fdinfo.pos;
             if pos >= total { return 0; }
             let want = core::cmp::min(len.min(65536), total - pos);
-            let total_pages = if f.arena_slot != 0 { f.arena_len / 0x1000 } else { f.pages.len() };
+            let total_pages = if !f.arena_slots.is_empty() { f.arena_len / 0x1000 } else { f.pages.len() };
             let mut done = 0usize;
             while done < want {
                 let off = pos + done;
@@ -1950,7 +1974,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let want = core::cmp::min(len.min(65536), total - pos);
             let mut tmp = alloc::vec![0u8; want];
             let got = gread(p, ptr, &mut tmp);
-            let total_pages = if f.arena_slot != 0 { f.arena_len / 0x1000 } else { f.pages.len() };
+            let total_pages = if !f.arena_slots.is_empty() { f.arena_len / 0x1000 } else { f.pages.len() };
             let mut done = 0usize;
             while done < got {
                 let off = pos + done;
@@ -2384,11 +2408,35 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon });
                 ret = base as i64;
             } else if fb_fd {
-                // /dev/fb0: map the zone framebuffer SharedPages into the guest
-                // (zero-copy: guest writes the zone's framebuffer pages directly).
-                let fb_len = match fb_dev() { Some(f) => f.w as usize * f.h as usize * 4, None => 0 };
+                // /dev/fb0: map the displayd arena Frames into the guest
+                // (zero-copy: guest writes the displayed framebuffer pages
+                // directly). Arena frames are 2 MiB, so the mapping base is
+                // 2 MiB aligned and the length rounded up to whole frames.
+                let (fb_len, huge_arena) = match fb_dev() {
+                    Some(f) => (f.w as usize * f.h as usize * 4, !f.arena_slots.is_empty()),
+                    None => (0, false),
+                };
                 if fb_len == 0 || len == 0 { ret = -22; }
-                else {
+                else if huge_arena {
+                    let map_len = core::cmp::min(len as usize, (fb_len + 0xfff) & !0xfff);
+                    let nbytes = (map_len + 0x1f_ffff) & !0x1f_ffff;
+                    let mut gbase = if (fixed || fixed_noreplace) && addr != 0 { base } else {
+                        let mut b = (base + 0x1f_ffff) & !0x1f_ffff;
+                        while overlaps(p, b, b + nbytes as u64) { b += 0x20_0000; }
+                        b
+                    };
+                    if gbase & 0x1f_ffff != 0 { ret = -22; }
+                    else {
+                        let end2 = gbase + nbytes as u64 + 0x1000;
+                        if end2 > p.mmap_next { p.mmap_next = end2; }
+                        let _ = &mut gbase;
+                        if !fb_map_proc(p, gbase, nbytes, rights) { ret = -12; }
+                        else {
+                            push_vma(p, Vma { start: gbase, end: gbase + nbytes as u64, rights, backing: Backing::Fb });
+                            ret = gbase as i64;
+                        }
+                    }
+                } else {
                     let map_len = core::cmp::min(len as usize, (fb_len + 0xfff) & !0xfff);
                     if !fb_map_proc(p, base, map_len, rights) { ret = -12; }
                     else {
@@ -2448,14 +2496,17 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let hbases: Vec<u64> = p.huge.keys().copied()
                 .filter(|&hb| hb < addr + len && hb + 0x20_0000 > addr).collect();
             for hb in hbases {
-                if hb >= addr && hb + 0x20_0000 <= addr + len {
-                    // whole huge page removed: unmap it directly
+                let shared = p.huge.get(&hb).map(|h| h.shared).unwrap_or(false);
+                if shared || (hb >= addr && hb + 0x20_0000 <= addr + len) {
+                    // shared huge frame (fb arena): 2 MiB granular unmapping
                     if let Some(hp) = p.huge.remove(&hb) {
                         let _ = e::vspace_unmap_va(p.vspace, hb);
-                        let rf = frame_refs();
-                        let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
-                        if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
-                        else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+                        if !hp.shared {
+                            let rf = frame_refs();
+                            let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+                            if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+                            else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+                        }
                     }
                 } else {
                     let _ = split_huge_page(p, hb);
@@ -5769,13 +5820,16 @@ fn unmap_range_pages(p: &mut Proc, addr: u64, len: u64) {
     let hbases: Vec<u64> = p.huge.keys().copied()
         .filter(|&hb| hb < addr + len && hb + 0x20_0000 > addr).collect();
     for hb in hbases {
-        if hb >= addr && hb + 0x20_0000 <= addr + len {
+        let shared = p.huge.get(&hb).map(|h| h.shared).unwrap_or(false);
+        if shared || (hb >= addr && hb + 0x20_0000 <= addr + len) {
             if let Some(hp) = p.huge.remove(&hb) {
                 let _ = e::vspace_unmap_va(p.vspace, hb);
-                let rf = frame_refs();
-                let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
-                if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
-                else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+                if !hp.shared {
+                    let rf = frame_refs();
+                    let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+                    if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+                    else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+                }
             }
         } else {
             let _ = split_huge_page(p, hb);
@@ -5825,13 +5879,17 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // (one fault for 512 pages). Otherwise fall through to the 4 KiB path.
     if try_map_huge(p, page, &vma) { return true; }
     // /dev/fb0 VMA: map the zone framebuffer SharedPage at this VA (zero-copy).
+    // displayd arena frames are pre-mapped as shared 2 MiB huge pages at
+    // mmap time; only the legacy SharedPage path faults pages in lazily.
     if matches!(vma.backing, Backing::Fb) {
         if let Some(f) = fb_dev() {
-            let idx = ((page - vma.start) / 0x1000) as usize;
-            if idx < f.pages.len() && p.tid != 0 {
-                if e::map_into(p.tid, f.pages[idx], page).is_some() {
-                    p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false, fcache: false });
-                    return true;
+            if f.arena_slots.is_empty() {
+                let idx = ((page - vma.start) / 0x1000) as usize;
+                if idx < f.pages.len() && p.tid != 0 {
+                    if e::map_into(p.tid, f.pages[idx], page).is_some() {
+                        p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false, fcache: false });
+                        return true;
+                    }
                 }
             }
         }
@@ -6039,6 +6097,10 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     // shared-IST stack bug that corrupted the child's trap frame (#18), and
     // #16 (cf76bcc) made VSPACE_PROTECT invalidate the parent's writable TLB.
     split_all_huge(parent);
+    // Shared 2 MiB huge frames (e.g. the displayd framebuffer arena) are
+    // mapped into the child at the same 2 MiB VAs, never COW-split.
+    let shared_huge: Vec<(u64, HugePage)> = parent.huge.iter()
+        .filter(|(_, hp)| hp.shared).map(|(&hb, &hp)| (hb, hp)).collect();
     // Collect the parent's pages in VA order so contiguous runs can be mapped
     // into the child and protected in the parent with batched invokes
     // (VSPACE_MAP_RANGE / VSPACE_PROTECT_RANGE: one TLB shootdown per run).
@@ -6117,6 +6179,11 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     // create the child TCB in the new VSpace, seed its register context, bind
     // the fault endpoint and start it.
     let tid = e::create_task_in_vspace(child.vspace, parent_w[R_RIP], child_rsp, 0)?;
+    for &(hb, hp) in shared_huge.iter() {
+        if e::vspace_map_rights(child.vspace, hp.slot, hb, hp.rights) {
+            child.huge.insert(hb, hp);
+        }
+    }
     // Map the zone framebuffer SharedPages into the child VSpace (zero-copy
     // shared with the parent; /dev/fb0 is shared memory, not COW).
     for (&va, pg) in parent.pages.iter() {

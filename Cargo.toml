@@ -12,7 +12,7 @@ name = "linuxserver"
 path = "src/main.rs"
 
 [dependencies]
-easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "sel4-align", default-features = false }
+easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false }
 easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
 
 [profile.release]

@@ -476,6 +476,9 @@ pub struct HugePage {
     pub slot: usize,
     pub objid: u64,
     pub rights: u8,
+    /// Shared / device-backed (fb, shm, ...) huge mappings are never split,
+    /// COW-shared or freed into the pool (same ownership rule as Page::fb).
+    pub shared: bool,
 }
 
 /// File-backed VMA hook: how the ABI server's VFS provides file pages.
@@ -650,6 +653,7 @@ pub fn try_map_huge<P: AsCtx>(p: &mut P, page: u64, vma: &Vma) -> bool {
 /// frame's mapping refs to 512). Returns false if the split failed.
 pub fn split_huge_page<P: AsCtx>(p: &mut P, hb: u64) -> bool {
     let hp = match p.huge().get(&hb).copied() { Some(h) => h, None => return false };
+    if hp.shared { return false; }
     if !e::vspace_split(p.vspace(), hb) { return false; }
     p.huge_mut().remove(&hb);
     // server-side refcount: one mapping ref per 4 KiB leaf now.
@@ -758,7 +762,16 @@ pub fn gread<P: AsCtx>(p: &mut P, va: u64, out: &mut [u8]) -> usize {
         let cur = va + done as u64;
         let page = cur & !0xfff;
         let hb = page & !(0x20_0000u64 - 1);
-        if p.huge().contains_key(&hb) { let _ = split_huge_page(p, hb); }
+        if let Some(hp) = p.huge().get(&hb).copied() {
+            // 2 MiB mapping (e.g. the displayd framebuffer arena): read through
+            // the server's own mapping of the frame at the in-page offset.
+            let slot = hp.slot;
+            let off = (cur & 0x1f_ffff) as usize;
+            let chunk = core::cmp::min(0x20_0000 - off, out.len() - done);
+            frame_read(slot, off, &mut out[done..done + chunk]);
+            done += chunk;
+            continue;
+        }
         if !p.pages().contains_key(&page) { let _ = populate_page(p, page); }
         let slot = match p.pages().get(&page) { Some(pg) => pg.slot, None => break };
         let off = (cur & 0xfff) as usize;
@@ -875,7 +888,14 @@ pub fn gwrite<P: AsCtx>(p: &mut P, va: u64, data: &[u8]) -> usize {
         let cur = va + done as u64;
         let page = cur & !0xfff;
         let hb = page & !(0x20_0000u64 - 1);
-        if p.huge().contains_key(&hb) { let _ = split_huge_page(p, hb); }
+        if let Some(hp) = p.huge().get(&hb).copied() {
+            let slot = hp.slot;
+            let off = (cur & 0x1f_ffff) as usize;
+            let chunk = core::cmp::min(0x20_0000 - off, data.len() - done);
+            frame_write(slot, off, &data[done..done + chunk]);
+            done += chunk;
+            continue;
+        }
         if !p.pages().contains_key(&page) {
             // Materialise from VMA if present, else create a plain RW page
             // (guest writes to brk/mmap/stack regions always have a VMA;
@@ -1230,6 +1250,7 @@ pub fn clear_proc_mem_opt<P: AsCtx>(p: &mut P, skip_unmap: bool) {
     for hb in hbases {
         if let Some(hp) = p.huge_mut().remove(&hb) {
             if !skip_unmap { let _ = e::vspace_unmap_va(p.vspace(), hb); }
+            if hp.shared { continue; }
             let rf = frame_refs();
             let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
             if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
