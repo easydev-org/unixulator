@@ -87,3 +87,34 @@ pub fn patch_syscalls_in_page(page: &mut [u8]) -> bool {
     }
     patched
 }
+
+/// True when `target_off` (relative to the start of `span`, which must begin at
+/// an instruction boundary) is the start of an instruction in a linear decode
+/// of `span`.
+pub fn is_insn_boundary(span: &[u8], target_off: usize) -> bool {
+    let decoder = InstDecoder::default();
+    let mut i = 0usize;
+    while i < target_off {
+        if i >= span.len() { return false; }
+        let avail = core::cmp::min(15, span.len() - i);
+        match decoder.decode_slice(&span[i..i + avail]) {
+            Ok(inst) => {
+                let ilen = inst.len().to_const() as usize;
+                if ilen == 0 { return false; }
+                i += ilen;
+                if i > target_off { return false; }
+            }
+            Err(_) => return false,
+        }
+    }
+    i == target_off
+}
+
+/// True when a `syscall` instruction (0f 05) starts at `target_off` in a
+/// linear decode of `span` from offset 0.
+pub fn syscall_prefix_at(span: &[u8], target_off: usize) -> bool {
+    target_off + 2 <= span.len()
+        && span[target_off] == 0x0f
+        && span[target_off + 1] == 0x05
+        && is_insn_boundary(span, target_off)
+}

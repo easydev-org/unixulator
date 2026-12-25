@@ -745,6 +745,7 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     if !is_pid {
         return match rest {
             b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
+            b"cmdline" => Some(b"BOOT_IMAGE=/vmlinuz root=/dev/vda rw quiet\n".to_vec()),
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
             b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
             b"version" => Some(b"Linux version 6.1.0 (easyos) #1 SMP\n".to_vec()),

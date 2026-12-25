@@ -500,10 +500,13 @@ pub trait GuestFs {
     /// A page owned outside the Frame pool (fb / shm / fcache) was dropped by
     /// one process (munmap or exit); release any server-side reference.
     fn release_shared(&self, _pg: &Page) {}
-    /// Rewrite guest `syscall` instructions in one executable page to `ud2`
-    /// so seL4 delivers them as #UD UserException faults. Returns true when
-    /// the page contains at least one rewritten syscall.
-    fn patch_exec_page(&self, _buf: &mut [u8]) -> bool { false }
+    /// Rewrite guest `syscall` instructions in one executable page to
+    /// `int 0x80`. `idx`/`fpos` identify the backing file page so the
+    /// implementation can use the ELF's own metadata (`.eh_frame_hdr`) to
+    /// tell a real `syscall` from a `0f 05` byte pair inside another
+    /// instruction. `fpos` is the file offset of `buf[0]` (may be negative
+    /// for a partial leading page). Returns true when the page was patched.
+    fn patch_exec_page(&self, _buf: &mut [u8], _idx: Option<usize>, _fpos: i64) -> bool { false }
 }
 
 static mut FS_HOOK: Option<&'static dyn GuestFs> = None;
@@ -525,8 +528,8 @@ fn fs_copy_to_frame(idx: Option<usize>, fpos: usize, want: usize, slot: usize, d
 fn fs_fallback_size() -> u64 {
     unsafe { match FS_HOOK { Some(f) => f.fallback_size(), None => 0 } }
 }
-pub fn fs_patch_exec_page(buf: &mut [u8]) -> bool {
-    unsafe { match FS_HOOK { Some(f) => f.patch_exec_page(buf), None => false } }
+pub fn fs_patch_exec_page(buf: &mut [u8], idx: Option<usize>, fpos: i64) -> bool {
+    unsafe { match FS_HOOK { Some(f) => f.patch_exec_page(buf, idx, fpos), None => false } }
 }
 
 /// Address-space hook: exposes a process's VSpace and guest memory maps to
@@ -888,7 +891,11 @@ pub fn ensure_pages<P: AsCtx>(p: &mut P, va: u64, len: usize) {
                     fs_copy_to_frame(idx, fpos, want, slots[k], (lo - qv) as usize);
                 }
             }
-            let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slots[k]) } else { false };
+            let (pidx, pfpos) = match vma.backing {
+                Backing::File { idx, vaddr, off, .. } => (idx, off as i64 + qv as i64 - vaddr as i64),
+                _ => (None, 0i64),
+            };
+            let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slots[k], pidx, pfpos) } else { false };
             p.pages_mut().insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false, patched });
         }
         for k in ok..n { if !cached[k] { free_frame(slots[k], 0); } }
@@ -1073,17 +1080,21 @@ pub fn populate_page<P: AsCtx>(p: &mut P, page: u64) -> Option<usize> {
             }
         }
     }
-    let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slot) } else { false };
+    let (pidx, pfpos) = match vma.backing {
+        Backing::File { idx, vaddr, off, .. } => (idx, off as i64 + page as i64 - vaddr as i64),
+        _ => (None, 0i64),
+    };
+    let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slot, pidx, pfpos) } else { false };
     if let Some(pg) = p.pages_mut().get_mut(&page) { pg.patched = patched; }
     Some(slot)
 }
 
 /// Rewrite `syscall` -> `ud2` in a private executable Frame (mapped into the
 /// server through the frame cache). Returns true when the page was patched.
-pub fn patch_private_exec_page(slot: usize) -> bool {
+pub fn patch_private_exec_page(slot: usize, idx: Option<usize>, fpos: i64) -> bool {
     let mut buf = [0u8; 4096];
     frame_read(slot, 0, &mut buf);
-    if fs_patch_exec_page(&mut buf) {
+    if fs_patch_exec_page(&mut buf, idx, fpos) {
         frame_write(slot, 0, &buf);
         true
     } else { false }
@@ -1372,7 +1383,7 @@ pub fn fcache_get(idx: usize, fpos: usize, exec: bool) -> Option<usize> {
     if exec {
         let mut buf = [0u8; 4096];
         frame_read(slot, 0, &mut buf);
-        if fs_patch_exec_page(&mut buf) {
+        if fs_patch_exec_page(&mut buf, Some(idx), fpos as i64) {
             frame_write(slot, 0, &buf);
             patched = true;
         }

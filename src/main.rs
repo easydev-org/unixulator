@@ -4475,6 +4475,182 @@ fn wregs_get_rax(p: &Proc) -> u64 { tf_load(p)[R_RAX] }
 
 /// `common` hook: file pages come from the VFS (or the embedded fallback ELF).
 struct LsrvFs;
+
+// ---- executable-page syscall-site resolution via ELF unwind metadata ----
+//
+// Guest `syscall` instructions occupy two bytes (0f 05), which also occur as
+// immediate/displacement bytes inside unrelated instructions (e.g. a CALL
+// rel32 crossing a page boundary). The per-page linear-sweep heuristic cannot
+// tell them apart when an instruction straddles pages. Binaries built by
+// gcc/clang/rustc carry .eh_frame_hdr, a sorted table of function start
+// addresses; decoding from the function start to the candidate offset gives
+// the exact instruction boundary. We build this index once per VFS node.
+
+struct EhInfo {
+    /// All PT_LOAD segments (file offset, vaddr, filesz) for VA->file mapping.
+    loads: Vec<(u64, u64, u64)>,
+    /// Executable PT_LOAD segments (file offset, vaddr, filesz).
+    execs: Vec<(u64, u64, u64)>,
+    /// Sorted (function start vaddr, FDE start file offset).
+    table: Vec<(u64, i64)>,
+}
+
+static mut EH_CACHE: Option<BTreeMap<usize, Option<EhInfo>>> = None;
+
+fn eh_cache() -> &'static mut BTreeMap<usize, Option<EhInfo>> {
+    unsafe { if EH_CACHE.is_none() { EH_CACHE = Some(BTreeMap::new()); } EH_CACHE.as_mut().unwrap() }
+}
+
+fn vfs_read_node(idx: usize, off: u64, len: usize) -> Option<Vec<u8>> {
+    if len == 0 { return Some(Vec::new()); }
+    let v = vfs();
+    let sz = v.size_of(idx);
+    if off >= sz { return Some(Vec::new()); }
+    let want = core::cmp::min(len as u64, sz - off) as usize;
+    let mut out = alloc::vec![0u8; want];
+    let mut done = 0usize;
+    while done < want {
+        match v.read_at(idx, (off as usize) + done, want - done) {
+            Ok(chunk) if !chunk.is_empty() => {
+                let n = core::cmp::min(chunk.len(), want - done);
+                out[done..done + n].copy_from_slice(&chunk[..n]);
+                done += n;
+            }
+            _ => return None,
+        }
+    }
+    out.truncate(done);
+    Some(out)
+}
+
+fn enc_field_size(enc: u8) -> usize {
+    // DW_EH_PE lower nibble: 0x00=absptr(8), 0x01=uleb, 0x09=sleb, 0x02|0x0a=2,
+    // 0x03|0x0b=4, 0x04|0x0c=8.
+    match enc & 0x0f { 0x00 => 8, 0x02 | 0x0a => 2, 0x03 | 0x0b => 4, 0x04 | 0x0c => 8, _ => 0 }
+}
+fn enc_is_signed(enc: u8) -> bool { matches!(enc & 0x0f, 0x09 | 0x0a | 0x0b | 0x0c) }
+
+fn parse_eh_info(idx: usize) -> Option<EhInfo> {
+    let eh = vfs_read_node(idx, 0, 64)?;
+    if eh.len() < 64 || &eh[0..4] != b"\x7fELF" || eh[4] != 2 { return None; }
+    let phoff = rd64(&eh, 32) as usize;
+    let phent = rd16(&eh, 54) as usize;
+    let phnum = rd16(&eh, 56) as usize;
+    if phent < 56 || phnum == 0 || phnum > 4096 { return None; }
+    let ph = vfs_read_node(idx, phoff as u64, phent * phnum)?;
+    if ph.len() < phent * phnum { return None; }
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+    let mut execs: Vec<(u64, u64, u64)> = Vec::new();
+    let mut eh_off = 0u64;
+    let mut eh_vaddr = 0u64;
+    let mut have_eh = false;
+    for i in 0..phnum {
+        let o = i * phent;
+        let ty = rd32(&ph, o);
+        if ty == 1 { // PT_LOAD
+            let flags = rd32(&ph, o + 4);
+            let off = rd64(&ph, o + 8);
+            let vaddr = rd64(&ph, o + 16);
+            let filesz = rd64(&ph, o + 32);
+            loads.push((off, vaddr, filesz));
+            if flags & 1 != 0 { execs.push((off, vaddr, filesz)); }
+        } else if ty == 0x6474e550 { // PT_GNU_EH_FRAME
+            eh_off = rd64(&ph, o + 8);
+            eh_vaddr = rd64(&ph, o + 16);
+            have_eh = true;
+        }
+    }
+    if !have_eh || execs.is_empty() { return None; }
+    let hdr = vfs_read_node(idx, eh_off, 64)?;
+    if hdr.len() < 8 || hdr[0] != 1 { return None; }
+    let ehp_enc = hdr[1];
+    let cnt_enc = hdr[2];
+    let tab_enc = hdr[3];
+    let mut p = 4usize;
+    // Skip eh_frame_ptr using its encoding size (uleb/sleb unsupported -> bail).
+    let s0 = enc_field_size(ehp_enc);
+    if s0 == 0 { return None; }
+    p += s0;
+    // FDE count.
+    let cnt: usize = match cnt_enc & 0x0f {
+        0x03 | 0x0b => { if p + 4 > hdr.len() { return None; } let v = rd32(&hdr, p); p += 4; if enc_is_signed(cnt_enc) { (v as u32 as i32) as usize } else { v as usize } }
+        0x04 | 0x0c => { if p + 8 > hdr.len() { return None; } let v = rd64(&hdr, p); p += 8; v as usize }
+        0x02 | 0x0a => { if p + 2 > hdr.len() { return None; } let v = rd16(&hdr, p) as usize; p += 2; v }
+        _ => return None,
+    };
+    if cnt > 2_000_000 { return None; }
+    let tsize = enc_field_size(tab_enc);
+    if tsize == 0 || tsize > 8 { return None; }
+    let entry = tsize * 2;
+    // Read the table in chunks (hdr buffer holds the first 64 bytes only).
+    let tab_bytes = vfs_read_node(idx, eh_off + p as u64, cnt * entry)?;
+    if tab_bytes.len() < cnt * entry { return None; }
+    let datarel = (tab_enc & 0x70) == 0x30;
+    let signed = enc_is_signed(tab_enc);
+    let rd_enc = |b: &[u8], o: usize| -> i64 {
+        match tsize {
+            2 => { let v = rd16(b, o); if signed { (v as u16 as i16) as i64 } else { v as i64 } }
+            4 => { let v = rd32(b, o); if signed { (v as u32 as i32) as i64 } else { v as i64 } }
+            8 => { let v = rd64(b, o); v as i64 }
+            _ => 0,
+        }
+    };
+    let vaddr_to_foff = |va: u64| -> Option<i64> {
+        for &(off, segva, filesz) in &loads {
+            if va >= segva && va < segva + filesz { return Some((off + (va - segva)) as i64); }
+        }
+        None
+    };
+    let mut table = Vec::with_capacity(cnt);
+    for i in 0..cnt {
+        let o = i * entry;
+        let a = rd_enc(&tab_bytes, o);
+        let b = rd_enc(&tab_bytes, o + tsize);
+        let (loc, fde_va) = if datarel { (eh_vaddr as i64 + a, eh_vaddr as i64 + b) } else { (a, b) };
+        if loc < 0 || fde_va < 0 { continue; }
+        if let Some(foff) = vaddr_to_foff(fde_va as u64) {
+            table.push((loc as u64, foff));
+        }
+    }
+    if table.is_empty() { return None; }
+    table.sort_unstable_by_key(|&(l, _)| l);
+    Some(EhInfo { loads, execs, table })
+}
+
+fn eh_info(idx: usize) -> Option<&'static EhInfo> {
+    unsafe {
+        if EH_CACHE.is_none() { EH_CACHE = Some(BTreeMap::new()); }
+        let c: &'static mut BTreeMap<usize, Option<EhInfo>> = EH_CACHE.as_mut().unwrap();
+        if !c.contains_key(&idx) {
+            let parsed = parse_eh_info(idx);
+            c.insert(idx, parsed);
+        }
+        c.get(&idx).and_then(|x| x.as_ref())
+    }
+}
+
+fn eh_is_syscall(info: &EhInfo, idx: usize, foff: u64) -> Option<bool> {
+    // Map the file offset to a virtual address inside an executable segment.
+    let mut vaddr: Option<u64> = None;
+    for &(off, va, filesz) in &info.execs {
+        if foff >= off && foff < off + filesz { vaddr = Some(va + (foff - off)); break; }
+    }
+    let vaddr = vaddr?;
+    // Greatest function start <= vaddr.
+    let pos = match info.table.binary_search_by_key(&vaddr, |&(l, _)| l) {
+        Ok(i) => i,
+        Err(0) => return None,
+        Err(i) => i - 1,
+    };
+    let fde_foff = info.table[pos].1;
+    if fde_foff < 0 || (fde_foff as u64) > foff { return None; }
+    let rel = (foff - fde_foff as u64) as usize;
+    let need = rel + 2;
+    let span = vfs_read_node(idx, fde_foff as u64, need)?;
+    if span.len() < need { return None; }
+    Some(x86patch::syscall_prefix_at(&span, rel))
+}
+
 impl GuestFs for LsrvFs {
     fn size_of(&self, idx: usize) -> u64 { vfs().size_of(idx) }
     fn is_lazy(&self, idx: usize) -> bool { vfs().is_lazy(idx) }
@@ -4482,7 +4658,31 @@ impl GuestFs for LsrvFs {
         copy_node_chunk_to_frame(idx, fpos, want, slot, dst_off);
     }
     fn fallback_size(&self) -> u64 { INIT_GUEST_ELF.len() as u64 }
-    fn patch_exec_page(&self, buf: &mut [u8]) -> bool { x86patch::patch_syscalls_in_page(buf) }
+    fn patch_exec_page(&self, buf: &mut [u8], idx: Option<usize>, fpos: i64) -> bool {
+        let has_cand = buf.windows(2).any(|w| w[0] == 0x0f && w[1] == 0x05);
+        if !has_cand { return false; }
+        if let Some(i) = idx {
+            if let Some(info) = eh_info(i) {
+                // The ELF carries unwind metadata: only rewrite candidates that
+                // are proven instruction starts of a real syscall. An
+                // unclassifiable candidate is left alone (better a missed
+                // rewrite than corrupting an instruction to jump to garbage).
+                let mut patched = false;
+                for q in 0..buf.len().saturating_sub(1) {
+                    if buf[q] != 0x0f || buf[q + 1] != 0x05 { continue; }
+                    let fo = fpos + q as i64;
+                    if fo < 0 { continue; }
+                    if eh_is_syscall(info, i, fo as u64) == Some(true) {
+                        buf[q] = 0xcd; buf[q + 1] = 0x80; patched = true;
+                    }
+                }
+                return patched;
+            }
+        }
+        // No ELF unwind metadata (e.g. hand-written fastlib, static images):
+        // fall back to the page-local linear-sweep heuristic.
+        x86patch::patch_syscalls_in_page(buf)
+    }
     fn release_shared(&self, pg: &Page) {
         if pg.shm {
             // shm pages are keyed by Frame slot in SHM_FILES; the object id is
@@ -6076,7 +6276,11 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                     copy_node_chunk_to_frame(idx, fpos, want, slots[k], (lo - va) as usize);
                 }
             }
-            let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slots[k]) } else { false };
+            let (pidx, pfpos) = match vma.backing {
+                Backing::File { idx, vaddr, off, .. } => (idx, off as i64 + va as i64 - vaddr as i64),
+                _ => (None, 0i64),
+            };
+            let patched = if vma.rights & P_EXEC != 0 { patch_private_exec_page(slots[k], pidx, pfpos) } else { false };
             p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false, patched });
         }
         // Release any frames that failed to map (or were never mapped).
