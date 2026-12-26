@@ -1394,14 +1394,14 @@ fn sysv_shm_get(key: i64, size: usize, flags: u64) -> i64 {
     if key != 0 {
         if let Some(&(_, id)) = sysv_shm_keys().iter().find(|&&(k, _)| k == key) {
             if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 { return -17; } // EEXIST
-            return id as i64;
+            return (id + 1) as i64;
         }
     }
     if flags & IPC_CREAT == 0 && key != 0 { return -2; }
     let want = if size == 0 { 4096 } else { (size + 0xfff) & !0xfff };
     let id = match shm_create(want, None) { Some(i) => i, None => return -12 };
     if key != 0 { sysv_shm_keys().push((key, id)); }
-    id as i64
+    (id + 1) as i64
 }
 /// Kernel-internal shmid encoding: SHM_FILES id + 1 (never 0).
 static mut SHM_OPEN_LAST: usize = usize::MAX;
