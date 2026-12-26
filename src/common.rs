@@ -102,7 +102,7 @@ unsafe fn heap_add_arena(block: *mut u8, size: usize) {
 /// pool cannot supply it (or we are not running on easyos).
 unsafe fn heap_grow(need: usize) -> bool {
     if HEAP_ARENAS.is_none() { HEAP_ARENAS = Some(Vec::new()); }
-    if HEAP_ARENAS.as_ref().unwrap().len() >= 64 { return false; }
+    if HEAP_ARENAS.as_ref().unwrap().len() >= 256 { return false; }
     // A single allocation can be larger than the default 16 MiB arena (e.g.
     // reading a large ELF like Hyprland's 17 MB binary). Size the arena so the
     // request fits, with 16 MiB of slack for smaller allocations.

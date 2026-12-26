@@ -6283,6 +6283,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
 /// of one VSPACE_MAP per page. The faulting page is mandatory; the rest of the
 /// window is best-effort (stops at the first page that cannot be materialised).
 
+static mut FRAME_ALLOC_FAILS: u64 = 0;
 fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
     // If the page is covered by a 2 MiB huge page, split it so a 4 KiB Frame
     // slot exists (handle_fault returns early for huge pages).
@@ -6325,7 +6326,19 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
             };
             let (slot, objid) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
                 Some(x) => x,
-                None => break,
+                None => {
+                    // Out of untyped memory for guest frames: diagnose once in a while
+                    // so a later SIGSEGV on a missing page can be attributed.
+                    unsafe {
+                        if FRAME_ALLOC_FAILS % 4096 == 0 {
+                            console(b"[lsrv] frame alloc fail n="); putn(FRAME_ALLOC_FAILS);
+                            console(b" pid="); putn(p.pid); console(b" va="); hex(page);
+                            console(b" fc="); putn(fcache_map().len() as u64); console(b"\n");
+                        }
+                        FRAME_ALLOC_FAILS += 1;
+                    }
+                    break;
+                }
             };
             va_list[n] = q; slots[n] = slot; objs[n] = objid; cached[n] = false;
             n += 1;
