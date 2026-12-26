@@ -2913,6 +2913,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if v.lstat(&path).is_ok() { ret = -17; }
             else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
         }
+        74 | 75 | 162 | 306 => { // fsync / fdatasync / sync / syncfs: in-memory VFS, accept
+            ret = 0;
+        }
         76 => { // truncate(path, len)
             let raw = gread_cstr(p, a[0], 256);
             let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
