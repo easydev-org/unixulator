@@ -782,6 +782,13 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             Some(s)
         }
         b"comm" => { s.extend_from_slice(&argv0); s.push(b'\n'); Some(s) }
+        b"cgroup" => {
+            // Place every guest process in a synthetic systemd user session
+            // scope so sd_pid_get_session()/logind callers (muffin, kwin,
+            // gnome) see a valid session instead of EISDIR on a missing file.
+            s.extend_from_slice(b"0::/user.slice/user-0.slice/session-1.scope\n");
+            Some(s)
+        }
         b"cwd" => { let mut v = cwd; v.push(0); Some(v) }
         b"exe" | b"root" => { let mut v = argv0; v.push(0); Some(v) }
         b"maps" => Some(Vec::new()),

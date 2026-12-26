@@ -1382,6 +1382,28 @@ fn shm_page_slot(id: usize, idx: u64) -> Option<usize> {
     Some(slot)
 }
 
+/// SysV shared-memory key -> SHM_FILES id (shmget(2) objects).
+static mut SYSV_SHM: Option<Vec<(i64, usize)>> = None;
+fn sysv_shm_keys() -> &'static mut Vec<(i64, usize)> {
+    unsafe { if SYSV_SHM.is_none() { SYSV_SHM = Some(Vec::new()); } SYSV_SHM.as_mut().unwrap() }
+}
+/// Create (or find) a SysV shm segment. `key == 0` (IPC_PRIVATE) always creates.
+fn sysv_shm_get(key: i64, size: usize, flags: u64) -> i64 {
+    const IPC_CREAT: u64 = 0o1000;
+    const IPC_EXCL: u64 = 0o2000;
+    if key != 0 {
+        if let Some(&(_, id)) = sysv_shm_keys().iter().find(|&&(k, _)| k == key) {
+            if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 { return -17; } // EEXIST
+            return id as i64;
+        }
+    }
+    if flags & IPC_CREAT == 0 && key != 0 { return -2; }
+    let want = if size == 0 { 4096 } else { (size + 0xfff) & !0xfff };
+    let id = match shm_create(want, None) { Some(i) => i, None => return -12 };
+    if key != 0 { sysv_shm_keys().push((key, id)); }
+    id as i64
+}
+/// Kernel-internal shmid encoding: SHM_FILES id + 1 (never 0).
 static mut SHM_OPEN_LAST: usize = usize::MAX;
 struct Epoll { fds: Vec<(i32, u32, u64)> } // (fd, events, data)
 static mut EPOLLS: Option<Vec<Option<Epoll>>> = None;
@@ -3070,6 +3092,95 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             for i in 0..len { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = x as u8; }
             if len > 0 { gwrite(p, ptr, &b[..len]); }
             ret = len as i64;
+        }
+        29 => { // shmget(key, size, shmflg)
+            let size = a[1] as usize;
+            ret = sysv_shm_get(a[0] as i64, size, a[2]);
+        }
+        30 => { // shmat(shmid, shmaddr, shmflg)
+            let id = (a[0] as i64) - 1;
+            let want_addr = a[1];
+            let shmflg = a[2];
+            if id < 0 || shm_files().get(id as usize).and_then(|x| x.as_ref()).is_none() { ret = -22; return Some(ret); }
+            let size = match shm_files().get(id as usize).and_then(|x| x.as_ref()) { Some(f) => f.size, None => { ret = -22; return Some(ret); } };
+            let npages = (size + 0xfff) / 0x1000;
+            if npages == 0 { ret = -22; return Some(ret); }
+            let len = (npages as u64) * 0x1000;
+            let overlaps = |p: &Proc, s: u64, e: u64| -> bool {
+                if e <= s { return false; }
+                if p.vmas.iter().any(|v| v.start < e && v.end > s) { return true; }
+                p.pages.range(s..e).next().is_some() ||
+                    p.huge.iter().any(|(&hb, _)| hb < e && hb + 0x20_0000 > s)
+            };
+            let base = if want_addr != 0 {
+                let mut b = want_addr & !0xfff;
+                if shmflg & 0x2000 != 0 { /* SHM_RND: round down to SHMLBA (page) */ }
+                b
+            } else {
+                let mut b = p.mmap_next;
+                while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
+                b
+            };
+            if base >= 0x0000_8000_0000_0000 { ret = -22; return Some(ret); }
+            let rights = P_READ | P_WRITE | P_USER;
+            let mut k = 0usize;
+            while k < npages as usize {
+                let slot = match shm_page_slot(id as usize, k as u64) { Some(s) => s, None => break };
+                if !e::vspace_map_rights(p.vspace, slot, base + (k as u64) * 0x1000, rights) { break; }
+                p.pages.insert(base + (k as u64) * 0x1000, Page { slot, objid: 0, cow: false, fb: false, shm: true, fcache: false, patched: false });
+                if let Some(sf) = shm_files().get_mut(id as usize).and_then(|x| x.as_mut()) { sf.refs += 1; }
+                k += 1;
+            }
+            let end = base + (k as u64) * 0x1000;
+            if end > p.mmap_next && want_addr == 0 { p.mmap_next = end + 0x1000; }
+            if k < npages as usize { ret = -12; } else {
+                push_vma(p, Vma { start: base, end, rights, backing: Backing::Shm { id: id as usize } });
+                ret = base as i64;
+            }
+        }
+        67 => { // shmdt(shmaddr)
+            let addr = a[0] & !0xfff;
+            let vma = p.vmas.iter().find(|v| v.start == addr).cloned();
+            match vma {
+                Some(v) if matches!(v.backing, Backing::Shm { .. }) => {
+                    remove_vmas(p, v.start, v.end);
+                    let victims: Vec<u64> = p.pages.keys().copied().filter(|&va| va >= v.start && va < v.end).collect();
+                    for va in victims {
+                        let _ = e::vspace_unmap_va(p.vspace, va);
+                        if let Some(pg) = p.pages.remove(&va) { release_page(&pg); }
+                    }
+                    ret = 0;
+                }
+                _ => { ret = -22; }
+            }
+        }
+        31 => { // shmctl(shmid, cmd, buf)
+            let id = (a[0] as i64) - 1;
+            let cmd = a[1];
+            let buf = a[2];
+            if id < 0 || shm_files().get(id as usize).and_then(|x| x.as_ref()).is_none() { ret = -22; }
+            else if cmd == 0 { // IPC_RMID
+                // Remove the key; drop the object when nothing references it.
+                sysv_shm_keys().retain(|&(_, i)| i != id as usize);
+                let refs = shm_files().get(id as usize).and_then(|x| x.as_ref()).map(|f| f.refs).unwrap_or(0);
+                if refs == 0 {
+                    if let Some(f) = shm_files().get_mut(id as usize).and_then(|x| x.take()) {
+                        for (_pg, slot) in f.pages.into_iter() { free_frame(slot, 0); }
+                    }
+                }
+                ret = 0;
+            } else if cmd == 2 { // IPC_STAT
+                if buf != 0 {
+                    let size = shm_files().get(id as usize).and_then(|x| x.as_ref()).map(|f| f.size).unwrap_or(0);
+                    let refs = shm_files().get(id as usize).and_then(|x| x.as_ref()).map(|f| f.refs).unwrap_or(0);
+                    let mut b = [0u8; 112]; // sizeof(struct shmid_ds) on x86_64
+                    // struct shmid64_ds (x86_64): shm_segsz at 48, shm_nattch at 88.
+                    b[48..56].copy_from_slice(&(size as u64).to_le_bytes());
+                    b[88..96].copy_from_slice(&(refs as u64).to_le_bytes());
+                    gwrite(p, buf, &b);
+                }
+                ret = 0;
+            } else { ret = 0; } // IPC_SET and others: accept
         }
         319 => { // memfd_create(name, flags): anonymous shm object fd
             let id = match shm_create(0, None) { Some(i) => i, None => { ret = -12; return Some(ret); } };
