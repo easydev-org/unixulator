@@ -1448,7 +1448,8 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
                 if st == 1 { rev = EPOLLOUT; }
                 if st == 0 { rev |= EPOLLHUP; }
             }
-        } else if f.is_dev == 15 { rev = EPOLLOUT; }
+        } else if f.is_dev == 17 { rev = 0; } // inotify: no events
+        else if f.is_dev == 15 { rev = EPOLLOUT; }
         else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
@@ -1713,6 +1714,9 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 17 { // inotify read: no events
+            return -11;
+        }
         if fdinfo.is_dev == 15 { // netlink socket: no kernel uevents
             let fl = p.fds.get(&fd).map(|f| f.flags).unwrap_or(0);
             return if fl & 0x800 != 0 { -11 } else { -11 };
@@ -1946,7 +1950,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             mark_io_dirty();
             return 8;
         }
-        if fdinfo.is_dev == 12 || fdinfo.is_dev == 13 { return -22; } // timerfd/signalfd are read-only
+        if fdinfo.is_dev == 12 || fdinfo.is_dev == 13 || fdinfo.is_dev == 17 { return -22; } // timerfd/signalfd/inotify are read-only
         if fdinfo.is_dev == 14 { // shm write at fd offset
             let id = fdinfo.file;
             let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(f) => f.size, None => return -9 };
@@ -3193,6 +3197,23 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
             p.fds.insert(fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 14, flags });
             ret = fd as i64;
+        }
+        294 => { // inotify_init1(flags)
+            let mut fd = 3i32;
+            while p.fds.contains_key(&fd) { fd += 1; }
+            let mut fl = 0u32;
+            if a[0] & 0x800 != 0 { fl |= 0x800; }
+            if a[0] & 0x80000 != 0 { fl |= 0x80000; }
+            p.fds.insert(fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 17, flags: fl });
+            ret = fd as i64;
+        }
+        254 => { // inotify_add_watch(fd, path, mask) -> wd
+            let fd = a[0] as i32;
+            if p.fds.get(&fd).map(|f| f.is_dev == 17).unwrap_or(false) { ret = 1; } else { ret = -9; }
+        }
+        255 => { // inotify_rm_watch(fd, wd)
+            let fd = a[0] as i32;
+            if p.fds.get(&fd).map(|f| f.is_dev == 17).unwrap_or(false) { ret = 0; } else { ret = -9; }
         }
         290 => { // eventfd2(initval, flags)
             let id = eventfds().len();
