@@ -1,19 +1,20 @@
-//! x86_64 guest syscall interception via `int 0x80`.
+//! x86_64 guest syscall interception via `ud2` (#UD user exception).
 //!
 //! seL4 has no Linux syscall-delegation mechanism.  Guest `syscall`
 //! instructions (`0f 05`) in executable pages are rewritten to the equally
-//! sized `int 0x80` (`cd 80`), which enters the kernel's syscall dispatcher
-//! with all Linux registers intact.  The kernel reads the seL4 syscall
-//! number from RDX (the Linux third argument).  When RDX is not a valid seL4
-//! syscall number the kernel delivers an UnknownSyscall fault to
-//! linuxserver's fault endpoint.  When RDX collides with a seL4 syscall
-//! number the kernel looks the capability up in the guest's root CNode; the
-//! guest CNode carries a guard that no Linux argument can match, so the
-//! lookup fails and the kernel delivers a CapFault to the same fault
-//! endpoint.  linuxserver handles both as the Linux syscall and replies with
-//! the edited register context (the syscall entry path applies it).
+//! sized `ud2` (`0f 0b`).  The CPU raises #UD, the kernel delivers it as a
+//! UserException fault to linuxserver's fault endpoint with all Linux
+//! registers intact; linuxserver treats a #UD on a patched page as a Linux
+//! syscall, advances RIP past the 2-byte instruction, executes the Linux
+//! syscall and replies with the edited register context.
 //!
-//! `int 0x80` is exactly as long as `syscall` (2 bytes), so code layout and
+//! (Earlier this used `int 0x80`, entering the seL4 syscall dispatcher with
+//! RDX as the seL4 syscall number.  That broke whenever a Linux syscall left
+//! an unused RDX equal to a seL4 debug syscall, e.g. -14 = SYS_DEBUG_HALT,
+//! which halted the machine.  `ud2` avoids consulting the seL4 dispatcher
+//! entirely.)
+//!
+//! `ud2` is exactly as long as `syscall` (2 bytes), so code layout and
 //! branch targets are unchanged.
 
 use yaxpeax_arch::LengthedInstruction;
@@ -73,10 +74,10 @@ pub fn patch_syscalls_in_page(page: &mut [u8]) -> bool {
                 if inst.opcode() == Opcode::SYSCALL && ilen >= 2 && i + ilen <= len {
                     let end = i + ilen;
                     // `syscall` is 0f 05 at the end of the instruction (prefixes,
-                    // if any, precede it).  Rewrite to int 0x80 (cd 80).
+                    // if any, precede it).  Rewrite to ud2 (0f 0b).
                     if page[end - 2] == 0x0f && page[end - 1] == 0x05 {
-                        page[end - 2] = 0xcd;
-                        page[end - 1] = 0x80;
+                        page[end - 2] = 0x0f;
+                        page[end - 1] = 0x0b;
                         patched = true;
                     }
                 }

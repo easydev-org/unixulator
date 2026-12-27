@@ -25,6 +25,8 @@ use alloc::vec::Vec;
 use crate::compat as e;
 
 mod compat;
+mod drm_virt;
+pub use drm_virt::{DRM_DEV_CARD, DRM_DEV_RENDER, drm_ioctl};
 mod common;
 mod service;
 mod x86patch;
@@ -1303,6 +1305,19 @@ static mut EVENTFDS: Option<Vec<Option<EventFd>>> = None;
 fn eventfds() -> &'static mut Vec<Option<EventFd>> {
     unsafe { if EVENTFDS.is_none() { EVENTFDS = Some(Vec::new()); } EVENTFDS.as_mut().unwrap() }
 }
+/// Allocate a dummy counted eventfd object for DRM syncobj/prime placeholder fds.
+pub fn drm_new_eventfd() -> usize {
+    let v = eventfds();
+    v.push(Some(EventFd { count: 0, semaphore: false }));
+    v.len() - 1
+}
+/// Fill an x86_64 `struct stat` for a DRM char device fd (st_mode = S_IFCHR,
+/// st_rdev = makedev(226, minor)); libdrm checks S_ISCHR + major/minor.
+fn drm_fstat(st: &mut [u8; 144], is_render: bool) {
+    stat_mode(st, 0o020666, 0, 800);
+    let rdev: u64 = if is_render { (226u64 << 8) | 128 } else { 226u64 << 8 };
+    st[40..48].copy_from_slice(&rdev.to_le_bytes());
+}
 struct TimerFd { next_ns: u64, interval_ns: u64, armed: bool }
 static mut TIMERFDS: Option<Vec<Option<TimerFd>>> = None;
 fn timerfds() -> &'static mut Vec<Option<TimerFd>> {
@@ -2036,6 +2051,20 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
 
 /// Resolve a path argument relative to `dirfd` (AT_FDCWD = -100) and the
 /// process cwd. Returns the absolute normalized path (symlinks resolved later).
+
+/// Parse "/proc/self/fd/<n>" or "/proc/<pid>/fd/<n>" -> fd number.
+pub fn proc_fd_path(path: &[u8]) -> Option<i32> {
+    let rest = path.strip_prefix(b"/proc/")?;
+    let slash = rest.iter().position(|&c| c == b'/')?;
+    let who = &rest[..slash];
+    if who != b"self" && !(who.iter().all(|c| c.is_ascii_digit()) && !who.is_empty()) { return None; }
+    let tail = rest[slash + 1..].strip_prefix(b"fd/")?;
+    if tail.is_empty() || !tail.iter().all(|c| c.is_ascii_digit()) { return None; }
+    let mut n: i32 = 0;
+    for &c in tail { n = n.checked_mul(10)?.checked_add((c - b'0') as i32)?; }
+    Some(n)
+}
+
 fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
     if raw.is_empty() { return None; }
     // Preserve a trailing slash: POSIX requires the final component to be a
@@ -2117,14 +2146,36 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         2 | 257 | 437 => { // open / openat / openat2
             let (dirfd, ptr, flags) = if nr == 2 { (0xffff_ffffi64, a[0], a[1] as i32) }
                 else if nr == 257 { (a[0] as i32 as i64, a[1], a[2] as i32) }
-                else { (a[0] as i32 as i64, a[1], a[2] as i32) };
+                else {
+                    // openat2(dirfd, path, how, size): open_how { u64 flags; u64 mode; u64 resolve; }
+                    let mut how = [0u8; 24];
+                    gread(p, a[2], &mut how);
+                    let f = u64::from_le_bytes([how[0],how[1],how[2],how[3],how[4],how[5],how[6],how[7]]);
+                    (a[0] as i32 as i64, a[1], f as i32)
+                };
             let raw = gread_cstr(p, ptr, 256);
             let path = resolve_at(p, dirfd, &raw);
             let path = match path { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            if let Some(oldfd) = proc_fd_path(&path) {
+                // /proc/<pid>/fd/<n>: reopen the underlying open file description.
+                let src = match p.fds.get(&oldfd).copied() { Some(f) => f, None => { ret = -9; return Some(ret); } };
+                let mut fd = 3i32;
+                while p.fds.contains_key(&fd) { fd += 1; }
+                let mut nf = src;
+                nf.pos = 0;
+                nf.flags = (flags as u32) & 0x80800;
+                if nf.is_dev == 14 {
+                    if let Some(sf) = shm_files().get_mut(nf.file).and_then(|x| x.as_mut()) { sf.refs += 1; }
+                }
+                if fd_pipe_end(&src).is_some() { inc_pipe_end(&src); }
+                p.fds.insert(fd, nf);
+                ret = fd as i64;
+                return Some(ret);
+            }
             match fs_open(&path, flags) {
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
-                    let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else { 0 };
+                    let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else if path == b"/dev/dri/card0" { DRM_DEV_CARD } else if path == b"/dev/dri/renderD128" { DRM_DEV_RENDER } else { 0 };
                     let mut shm_id = 0usize;
                     if path.starts_with(b"/dev/shm/") {
                         let rp = norm_path(b"/", &path);
@@ -2241,6 +2292,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some((id, _)) = fd_pipe_end(&f) {
                         let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
                         stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else if f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER {
+                        drm_fstat(&mut st, f.is_dev == DRM_DEV_RENDER); Ok(())
                     } else if f.is_dev == 7 || f.is_dev == 8 || (f.is_dev >= 11 && f.is_dev <= 14) {
                         stat_mode(&mut st, 0o140777, 0, 700 + fd as u64); Ok(())
                     } else { fs_fstat(f.file, &mut st) }
@@ -2256,6 +2309,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some((id, _)) = fd_pipe_end(&f) {
                         let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
                         stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else if f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER {
+                        drm_fstat(&mut st, f.is_dev == DRM_DEV_RENDER); Ok(())
                     } else { fs_fstat(f.file, &mut st) }
                 } else { Err(-9) };
                     if r.is_ok() { gwrite(p, a[2], &st); }
@@ -2300,6 +2355,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let ino = u64::from_le_bytes([st[8],st[9],st[10],st[11],st[12],st[13],st[14],st[15]]);
                     let sz = u64::from_le_bytes([st[48],st[49],st[50],st[51],st[52],st[53],st[54],st[55]]);
                     b[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // STATX_BASIC_STATS
+                    b[0..4].copy_from_slice(&0x17ffu32.to_le_bytes()); // + STATX_MNT_ID
+                    // stx_mnt_id at 0x90, stx_dev_major/minor at 0x88/0x8c
+                    b[0x88..0x8c].copy_from_slice(&0u32.to_le_bytes());
+                    b[0x8c..0x90].copy_from_slice(&0u32.to_le_bytes());
+                    b[0x90..0x98].copy_from_slice(&1u64.to_le_bytes());
                     b[4..8].copy_from_slice(&4096u32.to_le_bytes());
                     b[16..20].copy_from_slice(&1u32.to_le_bytes()); // nlink
                     b[28..32].copy_from_slice(&mode.to_le_bytes());
@@ -2336,13 +2396,27 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 return Some(ret);
             }
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            if let Some(ofd) = proc_fd_path(&path) {
+                if let Some(f) = p.fds.get(&ofd).copied() {
+                    let v = vfs();
+                    let target: Vec<u8> = if f.is_dev == 0 && f.file < v.nodes.len() { v.nodes[f.file].path.clone() }
+                        else { let mut t = b"/dev/fd/".to_vec(); let mut n = ofd.max(0) as u32; let mut d = [0u8; 12]; let mut k = 0; if n == 0 { d[0] = b'0'; k = 1; } while n > 0 { d[k] = b'0' + (n % 10) as u8; k += 1; n /= 10; } for i in (0..k).rev() { t.push(d[i]); } t };
+                    let n = core::cmp::min(target.len(), len);
+                    if n > 0 { gwrite(p, outptr, &target[..n]); }
+                    ret = n as i64;
+                } else { ret = -9; }
+                return Some(ret);
+            }
             if path == b"/proc/self/exe" {
                 let val = p.argv0.clone();
                 let n = core::cmp::min(val.len(), len);
                 if n > 0 { gwrite(p, outptr, &val[..n]); }
                 ret = n as i64;
             } else {
-                match vfs().readlink_raw(&path) {
+                // Follow symlinks in intermediate components only (the final
+                // component itself is the link being read).
+                let link_path = match vfs().resolve(&path, false) { Ok((rp, _, _, _)) => rp, Err(_) => path.clone() };
+                match vfs().readlink_raw(&link_path) {
                     Ok(val) => {
                         let n = core::cmp::min(val.len(), len);
                         if n > 0 { gwrite(p, outptr, &val[..n]); }
@@ -2395,6 +2469,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if prot & 2 != 0 { rights |= P_WRITE; }
             if prot & 4 != 0 { rights |= P_EXEC; }
             let fb_fd = !anon && p.fds.get(&fd).map(|f| f.is_dev == 6).unwrap_or(false);
+            let drm_fd = !anon && p.fds.get(&fd).map(|f| f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER).unwrap_or(false);
             let shm_id = if anon { None } else { p.fds.get(&fd).filter(|f| f.is_dev == 14).map(|f| f.file) };
             if let Some(id) = shm_id {
                 // Shared memory object (memfd / /dev/shm): map the object's own
@@ -2431,6 +2506,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         ret = base as i64;
                     }
                 }
+            } else if drm_fd {
+                // DRM dumb buffer mmap: `off` is the token from MODE_MAP_DUMB
+                // (handle << 32). Pages are materialised from the dumb
+                // buffer's backing frames (Backing::Drm).
+                let handle = (off >> 32) as u32;
+                if drm_virt::dumb_meta(handle).is_none() { ret = -22; return Some(ret); }
+                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Drm { handle } });
+                ret = base as i64;
             } else if anon {
                 // Lazy: register the VMA; pages are materialised on first touch.
                 push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon });
@@ -3376,6 +3459,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 }
                 if a[2] != 0 { gwrite(p, a[2], &avail.to_le_bytes()); }
                 ret = 0;
+            } else if dev_fd == DRM_DEV_CARD || dev_fd == DRM_DEV_RENDER {
+                ret = drm_ioctl(p, dev_fd == DRM_DEV_RENDER, req, a[2]);
             } else if dev_fd == 9 || dev_fd == 10 {
                 ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
             } else if is_fb_fd {
@@ -3902,6 +3987,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 }
                 if a[2] != 0 { gwrite(p, a[2], &avail.to_le_bytes()); }
                 ret = 0;
+            } else if dev_fd == DRM_DEV_CARD || dev_fd == DRM_DEV_RENDER {
+                ret = drm_ioctl(p, dev_fd == DRM_DEV_RENDER, req, a[2]);
             } else if dev_fd == 9 || dev_fd == 10 {
                 ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
             } else if is_fb_fd {
@@ -4452,9 +4539,28 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         137 | 138 => { // statfs / fstatfs
             let ptr = a[1];
+            // Report the real filesystem magic for /sys (SYSFS_MAGIC) and /proc
+            // (PROC_SUPER_MAGIC): systemd's libudev verifies that sysfs device
+            // paths are actually backed by sysfs via fstatfs().
+            let mut magic: u64 = 0x0102_1994;
+            if nr == 137 {
+                let path = gread_cstr(p, a[0], 256);
+                let rp = vfs().resolve(&path, true).map(|(rp,_,_,_)| rp).unwrap_or(path);
+                if rp.starts_with(b"/sys") { magic = 0x6265_6572; }
+                else if rp.starts_with(b"/proc") { magic = 0x0000_9fa0; }
+            } else {
+                if let Some(f) = p.fds.get(&(a[0] as i32)).copied() {
+                    let v = vfs();
+                    if f.file < v.nodes.len() {
+                        let rp = &v.nodes[f.file].path;
+                        if rp.starts_with(b"/sys") { magic = 0x6265_6572; }
+                        else if rp.starts_with(b"/proc") { magic = 0x0000_9fa0; }
+                    }
+                }
+            }
             if ptr != 0 {
                 let mut b = [0u8; 120];
-                b[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes());
+                b[0..8].copy_from_slice(&magic.to_le_bytes());
                 b[8..16].copy_from_slice(&4096u64.to_le_bytes());
                 b[16..24].copy_from_slice(&(1u64 << 16).to_le_bytes());
                 b[24..32].copy_from_slice(&(1u64 << 16).to_le_bytes());
@@ -4743,7 +4849,10 @@ fn parse_eh_info(idx: usize) -> Option<EhInfo> {
         let b = rd_enc(&tab_bytes, o + tsize);
         let (loc, fde_va) = if datarel { (eh_vaddr as i64 + a, eh_vaddr as i64 + b) } else { (a, b) };
         if loc < 0 || fde_va < 0 { continue; }
-        if let Some(foff) = vaddr_to_foff(fde_va as u64) {
+        // `loc` is the function start address (FDE initial_location); `fde_va`
+        // is the FDE record inside .eh_frame. We need the file offset of the
+        // function start for the instruction-boundary decode span.
+        if let Some(foff) = vaddr_to_foff(loc as u64) {
             table.push((loc as u64, foff));
         }
     }
@@ -4777,11 +4886,11 @@ fn eh_is_syscall(info: &EhInfo, idx: usize, foff: u64) -> Option<bool> {
         Err(0) => return None,
         Err(i) => i - 1,
     };
-    let fde_foff = info.table[pos].1;
-    if fde_foff < 0 || (fde_foff as u64) > foff { return None; }
-    let rel = (foff - fde_foff as u64) as usize;
+    let fstart_foff = info.table[pos].1;
+    if fstart_foff < 0 || (fstart_foff as u64) > foff { return None; }
+    let rel = (foff - fstart_foff as u64) as usize;
     let need = rel + 2;
-    let span = vfs_read_node(idx, fde_foff as u64, need)?;
+    let span = vfs_read_node(idx, fstart_foff as u64, need)?;
     if span.len() < need { return None; }
     Some(x86patch::syscall_prefix_at(&span, rel))
 }
@@ -4808,7 +4917,7 @@ impl GuestFs for LsrvFs {
                     let fo = fpos + q as i64;
                     if fo < 0 { continue; }
                     if eh_is_syscall(info, i, fo as u64) == Some(true) {
-                        buf[q] = 0xcd; buf[q + 1] = 0x80; patched = true;
+                        buf[q] = 0x0f; buf[q + 1] = 0x0b; patched = true;
                     }
                 }
                 return patched;
@@ -5148,12 +5257,20 @@ fn main() -> ! {
         // (reply_recv_regs with no register write-back) when other guests are
         // still alive; otherwise a plain reply.
         // seL4 has no Linux syscall-delegation mechanism.  Guest `syscall`
-        // instructions were rewritten to `int 0x80` (see x86patch.rs); the
-        // kernel's syscall dispatcher delivers an UnknownSyscall fault when
-        // RDX is not a valid seL4 syscall number (or a CapFault when RDX
-        // collides with a seL4 syscall and the capability lookup fails).
-        // A real user exception (#UD/#DE/...) kills the process with SIGILL.
-        if kind == e::FAULT_USER {
+        // instructions were rewritten to `ud2` (see x86patch.rs); the #UD
+        // arrives here as a UserException. A #UD at a ud2 on a patched page
+        // is handled below as a Linux syscall; any other user exception
+        // kills the process with SIGILL.
+        let is_ud2_syscall = kind == e::FAULT_USER && w[1] == 6 && {
+            let fpc = tf_load(&procs[pi])[R_RIP];
+            let pg = fpc & !0xfff;
+            let pat = procs[pi].pages.get(&pg).map(|p| p.patched).unwrap_or(false);
+            if pat {
+                let mut b = [0u8; 2];
+                gread(&mut procs[pi], fpc, &mut b) == 2 && b[0] == 0x0f && b[1] == 0x0b
+            } else { false }
+        };
+        if kind == e::FAULT_USER && !is_ud2_syscall {
             let vector = w[1];
             let fip = w[2];
             let mut rw = tf_load(&procs[pi]);
@@ -5162,7 +5279,16 @@ fn main() -> ! {
             console(b"[lsrv] user-exception pid="); putn(procs[pi].pid);
             console(b" prog="); console(&procs[pi].argv0);
             console(b" vec="); putn(vector); console(b" rip="); hex(fpc);
-            console(b" rsp="); hex(frsp); console(b"\n");
+            console(b" rsp="); hex(frsp);
+            if let Some(vma) = vma_for(&procs[pi], fpc & !0xfff) {
+                if let Backing::File { idx, vaddr, off, .. } = vma.backing {
+                    if let Some(i) = idx {
+                        let v = vfs();
+                        if i < v.nodes.len() { console(b" f="); console(&v.nodes[i].path); console(b" off="); hex(fpc - vaddr + off); }
+                    }
+                }
+            }
+            console(b"\n");
             if procs[pi].is_thread {
                 let gpid = procs[pi].group_id;
                 let tids: Vec<usize> = procs.iter().filter(|p| p.pid == gpid || (p.is_thread && p.group_id == gpid)).map(|p| p.tid).collect();
@@ -5302,7 +5428,7 @@ fn main() -> ! {
             } else { let _ = e::reply(0); }
             continue;
         }
-        if kind != e::FAULT_SYSCALL {
+        if kind != e::FAULT_SYSCALL && !is_ud2_syscall {
             if procs.iter().any(|p| !p.exited) {
                 if has_parked(&procs) { let _ = e::reply(0); continue; }
                 let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
@@ -5312,6 +5438,12 @@ fn main() -> ! {
         }
         let ttf0 = if stats_enabled() { mono_ns() } else { 0 };
         let mut wregs = tf_load(&procs[pi]);
+        if is_ud2_syscall {
+            // #UD traps with RIP at the `ud2`; skip the 2-byte instruction so
+            // the guest resumes after the original `syscall`.
+            wregs[R_RIP] = wregs[R_RIP].wrapping_add(2);
+            tf_store(&procs[pi], &wregs);
+        }
         if ttf0 != 0 { unsafe { ST_TF_NS += mono_ns().saturating_sub(ttf0); } }
         let mut nr = wregs[R_RAX];
         let mut a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
@@ -6297,8 +6429,13 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // touches.
     let win_pages: u64 = match vma.backing {
         Backing::File { .. } => if vma.rights & P_WRITE != 0 { 4 } else { 32 },
-        Backing::Anon | Backing::Fb | Backing::Shm { .. } => 16,
+        Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => 16,
     };
+    if matches!(vma.backing, Backing::Drm { .. }) {
+        // DRM dumb buffer: materialise only the faulting page (its frame is
+        // owned by DrmState; see common::populate_page).
+        return populate_window(p, page, 1, &vma);
+    }
     populate_window(p, page, win_pages, &vma)
 }
 
@@ -6346,7 +6483,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                         }
                     } else { false }
                 }
-                Backing::Anon | Backing::Fb | Backing::Shm { .. } => false,
+                Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => false,
             };
             let (slot, objid) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
                 Some(x) => x,
@@ -6604,9 +6741,8 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
             continue;
         }
         if pg.shm {
-            // Shared-memory object mapping: both processes share the same
-            // Frame writable (no COW break), exactly like two mmaps of the
-            // same memfd.
+            // Shared-memory object mapping (or DRM dumb buffer): both
+            // processes share the same Frame writable (no COW break).
             let r = vma_for(parent, va).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
             if e::vspace_map_rights(child.vspace, pg.slot, va, r) {
                 if let Some(vm) = vma_for(parent, va) {
@@ -6637,8 +6773,16 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
 }
 
 #[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    e::console_write(b"[lsrv] panic\n");
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    e::console_write(b"[lsrv] panic: ");
+    if let Some(l) = info.location() {
+        e::console_write(l.file().as_bytes()); e::console_write(b":");
+        let mut n = l.line(); let mut b = [0u8; 12]; let mut k = 0;
+        if n == 0 { b[0] = b'0'; k = 1; }
+        while n > 0 { b[k] = b'0' + (n % 10) as u8; k += 1; n /= 10; }
+        let mut i = k; while i > 0 { i -= 1; e::console_write(&b[i..i+1]); }
+    }
+    e::console_write(b"\n");
     loop { e::yield_now(); }
 }
 

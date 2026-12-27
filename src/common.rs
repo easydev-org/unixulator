@@ -416,6 +416,9 @@ pub enum Backing {
     /// shared memory object (memfd / /dev/shm): pages live in SHM_FILES and are
     /// mapped into every process that maps the same object (MAP_SHARED).
     Shm { id: usize },
+    /// phantom DRM dumb buffer mmap (drm_virt.rs): pages are the dumb
+    /// buffer's own Frames owned by DrmState (not the process, not pooled).
+    Drm { handle: u32 },
     /// bytes from VFS node `idx` at file offset `off + (va - vaddr)`,
     /// for the first `filesz` bytes of the region [vaddr, vaddr+filesz);
     /// `None` = INIT_GUEST_ELF (the compile-time single-guest fast path)
@@ -501,7 +504,7 @@ pub trait GuestFs {
     /// one process (munmap or exit); release any server-side reference.
     fn release_shared(&self, _pg: &Page) {}
     /// Rewrite guest `syscall` instructions in one executable page to
-    /// `int 0x80`. `idx`/`fpos` identify the backing file page so the
+    /// `ud2`. `idx`/`fpos` identify the backing file page so the
     /// implementation can use the ELF's own metadata (`.eh_frame_hdr`) to
     /// tell a real `syscall` from a `0f 05` byte pair inside another
     /// instruction. `fpos` is the file offset of `buf[0]` (may be negative
@@ -810,6 +813,7 @@ pub fn ensure_pages<P: AsCtx>(p: &mut P, va: u64, len: usize) {
             continue;
         }
         let vma = match vma_for(p, page) { Some(v) => v, None => { page += 0x1000; continue; } };
+        if matches!(vma.backing, Backing::Drm { .. }) { page += 0x1000; continue; }
         let end = core::cmp::min(last + 0x1000, vma.end);
         // Build one batch of up to 64 contiguous missing pages.
         let mut vas = [0u64; 64];
@@ -833,7 +837,7 @@ pub fn ensure_pages<P: AsCtx>(p: &mut P, va: u64, len: usize) {
                         }
                     } else { false }
                 }
-                Backing::Anon | Backing::Fb | Backing::Shm { .. } => false,
+                Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => false,
             };
             let (slot, _) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
                 Some(x) => x,
@@ -1054,7 +1058,7 @@ pub fn populate_page<P: AsCtx>(p: &mut P, page: u64) -> Option<usize> {
                 }
             } else { false }
         }
-        Backing::Anon | Backing::Fb | Backing::Shm { .. } => false,
+        Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => false,
     };
     if full_page {
         if let Some(cslot) = fcache_for_vma(&vma, page) {
@@ -1065,10 +1069,23 @@ pub fn populate_page<P: AsCtx>(p: &mut P, page: u64) -> Option<usize> {
             }
         }
     }
+    if let Backing::Drm { handle } = vma.backing {
+        // DRM dumb-buffer page: map the dumb buffer's own Frame (owned by
+        // DrmState, shared by every mapping of the same buffer).
+        let pg = (page - vma.start) / 0x1000;
+        if let Some(slot) = crate::drm_virt::dumb_page_slot(handle, pg) {
+            if e::vspace_map_rights(p.vspace(), slot, page, vma.rights) {
+                // shm=true: release_page must NOT pool/free a shared Frame.
+                p.pages_mut().insert(page, Page { slot, objid: 0, cow: false, fb: false, shm: true, fcache: false, patched: false });
+                return Some(slot);
+            }
+        }
+        return None;
+    }
     let slot = if full_page { map_fresh_page_uninit(p, page, vma.rights)? }
                else { map_fresh_page(p, page, vma.rights)? };
     match vma.backing {
-        Backing::Anon | Backing::Fb | Backing::Shm { .. } => {}
+        Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => {}
         Backing::File { idx, vaddr, off, filesz } => {
             let poff = page + 0x1000;
             let lo = core::cmp::max(page, vaddr);

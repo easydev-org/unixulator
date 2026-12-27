@@ -652,7 +652,8 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let excl = flags & 0x80 != 0;
     let v = vfs();
     if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0"
-        || path == b"/dev/input/event0" || path == b"/dev/input/event1" {
+        || path == b"/dev/input/event0" || path == b"/dev/input/event1"
+        || path == b"/dev/dri/card0" || path == b"/dev/dri/renderD128" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
@@ -854,6 +855,76 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     fbnum(v, b"rotate", b"0\n");
     fbnum(v, b"uevent", b"");
     mklink(v, b"/sys/class/graphics/fb0/device", b"../../../bus/pci/devices/0000:00:02.0");
+    // Virtual DRM/KMS device tree for Wayland compositors that require a DRM
+    // fd (Hyprland/Aquamarine, mangowm/scenefx). libudev enumerates
+    // /sys/class/drm + /sys/bus/pci/devices/*/drm; libdrm resolves
+    // /sys/dev/char/226:* and reads PCI attrs from /sys/devices/.../drm.
+    for d in [b"/sys/dev".as_slice(), b"/sys/dev/char", b"/sys/class/drm",
+              b"/sys/devices", b"/sys/devices/pci0000:00",
+              b"/sys/devices/pci0000:00/0000:00:02.0",
+              b"/sys/devices/pci0000:00/0000:00:02.0/drm",
+              b"/sys/devices/pci0000:00/0000:00:02.0/drm/card0",
+              b"/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128"] {
+        v.create_upper(d, KIND_DIR, Vec::new(), 0o040755);
+    }
+    let drm_dev = b"/sys/devices/pci0000:00/0000:00:02.0";
+    let dfile = |v: &mut Vfs, p: &[u8], d: &[u8]| { v.create_upper(p, KIND_FILE, d.to_vec(), 0o100444); };
+    v.create_upper(b"/sys/devices/pci0000:00/0000:00:02.0/subsystem", KIND_SYMLINK, b"../../../bus/pci".to_vec(), 0o120777);
+    let mut p;
+    // PCI attributes (Mesa loader + libdrm bus info + udev boot_vga)
+    for (name, val) in [
+        (b"vendor".as_slice(), b"0x1a03\n".as_slice()),
+        (b"device".as_slice(), b"0x2000\n".as_slice()),
+        (b"class".as_slice(), b"0x030000\n".as_slice()),
+        (b"revision".as_slice(), b"0x00\n".as_slice()),
+        (b"subsystem_vendor".as_slice(), b"0x1a03\n".as_slice()),
+        (b"subsystem_device".as_slice(), b"0x2000\n".as_slice()),
+        (b"boot_vga".as_slice(), b"1\n".as_slice()),
+        (b"uevent".as_slice(), b"DRIVER=virtio-pci\nPCI_CLASS=30000\nPCI_ID=1A03:2000\nPCI_SLOT_NAME=0000:00:02.0\n".as_slice()),
+    ] {
+        p = drm_dev.to_vec(); p.push(b'/'); p.extend_from_slice(name); dfile(v, &p, val);
+    }
+    // DRM card0 + renderD128 dirs: uevent, dev, subsystem link
+    for (node, minor, uname) in [
+        (b"/sys/devices/pci0000:00/0000:00:02.0/drm/card0".as_slice(), 0u32, b"card0".as_slice()),
+        (b"/sys/devices/pci0000:00/0000:00:02.0/drm/renderD128".as_slice(), 128u32, b"renderD128".as_slice()),
+    ] {
+        p = node.to_vec(); p.extend_from_slice(b"/uevent");
+        dfile(v, &p, &crate::drm_virt::node_uevent(core::str::from_utf8(uname).unwrap_or("card0"), minor));
+        p = node.to_vec(); p.extend_from_slice(b"/dev");
+        let mut db = Vec::new(); let mm = if minor == 0 { b"226:0\n".as_slice() } else { b"226:128\n".as_slice() };
+        db.extend_from_slice(mm); dfile(v, &p, &db);
+        p = node.to_vec(); p.extend_from_slice(b"/subsystem");
+        v.create_upper(&p, KIND_SYMLINK, b"../../../../../class/drm".to_vec(), 0o120777);
+        p = node.to_vec(); p.extend_from_slice(b"/device");
+        v.create_upper(&p, KIND_SYMLINK, b"../../".to_vec(), 0o120777);
+    }
+    // /sys/class/drm/card0 and renderD128 + /sys/bus/pci/devices/*/drm
+    // as symlinks to the canonical device paths (libudev chases them).
+    for (lnk, tgt) in [
+        (b"/sys/class/drm/card0".as_slice(), b"../../devices/pci0000:00/0000:00:02.0/drm/card0".as_slice()),
+        (b"/sys/class/drm/renderD128".as_slice(), b"../../devices/pci0000:00/0000:00:02.0/drm/renderD128".as_slice()),
+        (b"/sys/dev/char/226:0".as_slice(), b"../../devices/pci0000:00/0000:00:02.0/drm/card0".as_slice()),
+        (b"/sys/dev/char/226:128".as_slice(), b"../../devices/pci0000:00/0000:00:02.0/drm/renderD128".as_slice()),
+    ] {
+        v.create_upper(lnk, KIND_SYMLINK, tgt.to_vec(), 0o120777);
+    }
+    // /sys/bus/pci/devices/drm
+    dfile(v, b"/sys/bus/pci/devices/0000:00:02.0/uevent", b"DRIVER=virtio-pci\nPCI_CLASS=30000\nPCI_ID=1A03:2000\nPCI_SLOT_NAME=0000:00:02.0\n");
+    for d in [b"/sys/bus/pci/devices/0000:00:02.0/drm".as_slice(),
+              b"/sys/bus/pci/devices/0000:00:02.0/drm/card0".as_slice(),
+              b"/sys/bus/pci/devices/0000:00:02.0/drm/renderD128".as_slice()] {
+        v.create_upper(d, KIND_DIR, Vec::new(), 0o040755);
+    }
+    // udev database entries marking the DRM nodes as initialized (sd-device
+    // MATCH_INITIALIZED_COMPAT rejects char devices without a db entry).
+    for d in [b"/run".as_slice(), b"/run/udev", b"/run/udev/data"] { mkdir(v, d); }
+    dfile(v, b"/run/udev/data/c226:0", b"I:1\nE:ID_PATH=platform-vdrm\n");
+    dfile(v, b"/run/udev/data/c226:128", b"I:1\nE:ID_PATH=platform-vdrm\n");
+    // /dev/dri nodes
+    for d in [b"/dev".as_slice(), b"/dev/dri"] { mkdir(v, d); }
+    mkfile(v, b"/dev/dri/card0", b"");
+    mkfile(v, b"/dev/dri/renderD128", b"");
     // Virtual evdev input devices consumed by the guest's Xorg evdev driver.
     for d in [b"/dev".as_slice(), b"/dev/input"] { mkdir(v, d); }
     mkfile(v, b"/dev/input/event0", b"");
@@ -903,6 +974,13 @@ pub fn path_ino(path: &[u8]) -> u64 {
 fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i64> {
     let v = vfs();
     let (rp, kind, sz, mut mode) = v.resolve(path, follow)?;
+    // Virtual DRM char devices: S_IFCHR + st_rdev so libdrm finds them.
+    if rp == b"/dev/dri/card0" || rp == b"/dev/dri/renderD128" {
+        fill_stat_from(out, KIND_FILE, 0, path_ino(&rp), Some(0o020666));
+        let rdev: u64 = if rp == b"/dev/dri/card0" { 226u64 << 8 } else { (226u64 << 8) | 128 };
+        out[40..48].copy_from_slice(&rdev.to_le_bytes());
+        return Ok(());
+    }
     // Preserve the file-type bits (an upper node created by mkdir stores the
     // caller's permission bits with S_IFDIR already set; normalise if not).
     let ifmt = match kind { KIND_DIR => 0o040000, KIND_SYMLINK => 0o120000, _ => 0o100000 };
