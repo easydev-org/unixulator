@@ -709,6 +709,8 @@ pub fn region_create_scatter(pages: u64) -> Option<usize> {
     // Each region is a contiguous server VA range backed by 2 MiB Frames: one
     // Frame cap can be mapped at one VA only, so a region of N pages uses
     // ceil(N*4KiB / 2MiB) large Frames (1-4 caps per 16 MiB heap arena).
+    // If a 2 MiB retype fails (untyped fragmented by many small frames), fall
+    // back to 4 KiB Frames mapped consecutively across the same VA range.
     let bytes = pages.checked_mul(0x1000)?;
     let n2m = (bytes + 0x1f_ffff) / 0x20_0000;
     let va_base = (s.region_va_next + 0x1f_ffff) & !0x1f_ffff;
@@ -719,17 +721,41 @@ pub fn region_create_scatter(pages: u64) -> Option<usize> {
     for i in 0..n2m {
         let slot = unsafe { caps::alloc_slot() };
         if !unsafe { retype_n(ty, 21, slot, 1) } {
+            unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
+            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            return region_create_4k(pages, va_base);
+        }
+        if unsafe { frame_map_any(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
+            unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
+            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            return region_create_4k(pages, va_base);
+        }
+        slots.push(slot);
+    }
+    s.region_va_next = va_base + n2m * 0x20_0000;
+    let tok = s.region_tok_next;
+    s.region_tok_next += 1;
+    s.regions.insert(tok, RegionRec { va: va_base, pages, slots });
+    Some(tok as usize)
+}
+
+fn region_create_4k(pages: u64, va_base: u64) -> Option<usize> {
+    let s = st();
+    let mut slots: Vec<u64> = Vec::new();
+    for i in 0..pages {
+        let slot = unsafe { caps::alloc_slot() };
+        if !unsafe { retype_n(ty_4k(), 12, slot, 1) } {
             for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
             return None;
         }
-        if unsafe { frame_map_any(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
+        if unsafe { frame_map_any(slot, rt::SELF_VSPACE, va_base + i * 0x1000, rt::CAP_READ_WRITE, 0) }.is_err() {
             unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
             for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
             return None;
         }
         slots.push(slot);
     }
-    s.region_va_next = va_base + n2m * 0x20_0000;
+    s.region_va_next = va_base + pages * 0x1000;
     let tok = s.region_tok_next;
     s.region_tok_next += 1;
     s.regions.insert(tok, RegionRec { va: va_base, pages, slots });
