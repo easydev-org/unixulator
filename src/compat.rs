@@ -148,9 +148,16 @@ pub fn compat_init() {
     s.net_ep = easy_svc::startup::cap_slot(CAP_NET_IDX).unwrap_or(0);
     let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
     let ut2_slot = easy_svc::startup::cap_slot(CAP_UNTYPED2_IDX).unwrap_or(0);
-    // Every startup-page entry granted to this service; IF_MEMMGR is declared
-    // last in the linuxserver manifest requires list (index 9).
-    let mem_slot = easy_svc::startup::cap_slot(9).unwrap_or(0);
+    // init installs each granted requirement at CNode slot 16 + requires
+    // index (the startup page only lists the granted subset, so a failed
+    // untyped grant shifts the indices).  linuxserver's requires:
+    //   3 = server RAM untyped (slot 19)
+    //   7 = page-table untyped   (slot 23, optional)
+    //   8 = IF_MEMMGR endpoint   (slot 24)
+    // Identify each slot by its cap kind rather than relying on the index.
+    let ut_slot = if unsafe { rt::debug_cap_identify(19) } == 2 { 19 } else { ut_slot };
+    let ut2_slot = if unsafe { rt::debug_cap_identify(23) } == 2 { 23 } else { ut2_slot };
+    let mem_slot = if unsafe { rt::debug_cap_identify(24) } == 4 { 24 } else { 0 };
     unsafe {
         s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
         s.mem_ep = mem_slot;
