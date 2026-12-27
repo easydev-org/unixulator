@@ -146,18 +146,26 @@ pub fn compat_init() {
     s.display_ep = easy_svc::startup::cap_slot(CAP_DISPLAY_IDX).unwrap_or(0);
     s.input_ep = easy_svc::startup::cap_slot(CAP_INPUT_IDX).unwrap_or(0);
     s.net_ep = easy_svc::startup::cap_slot(CAP_NET_IDX).unwrap_or(0);
+    // init installs each granted requirement at CNode slot 16 + requires
+    // index (the startup page lists only the granted subset, so a skipped
+    // grant shifts nothing but indices are fixed by the requires list).
+    // Discover every RAM untyped (cap kind 2) and the memmgr endpoint (a
+    // kind-4 endpoint other than own_ep and the known service endpoints) by
+    // scanning the startup slots, so manifest ordering changes cannot break
+    // the mapping.  Slots 16..=79 cover MAX_CAPS=64 requirements.
+    let mut ut_slots: Vec<u64> = Vec::new();
+    let mut mem_slot = 0u64;
+    for sl in 16u64..80 {
+        let kind = unsafe { rt::debug_cap_identify(sl) };
+        if kind == 2 {
+            if !ut_slots.contains(&sl) { ut_slots.push(sl); }
+        } else if kind == 4 && sl != 16 && sl != s.fs_ep && sl != s.display_ep
+            && sl != s.input_ep && sl != s.net_ep {
+            if mem_slot == 0 { mem_slot = sl; }
+        }
+    }
     let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
     let ut2_slot = easy_svc::startup::cap_slot(CAP_UNTYPED2_IDX).unwrap_or(0);
-    // init installs each granted requirement at CNode slot 16 + requires
-    // index (the startup page only lists the granted subset, so a failed
-    // untyped grant shifts the indices).  linuxserver's requires:
-    //   3 = server RAM untyped (slot 19)
-    //   7 = page-table untyped   (slot 23, optional)
-    //   8 = IF_MEMMGR endpoint   (slot 24)
-    // Identify each slot by its cap kind rather than relying on the index.
-    let ut_slot = if unsafe { rt::debug_cap_identify(19) } == 2 { 19 } else { ut_slot };
-    let ut2_slot = if unsafe { rt::debug_cap_identify(23) } == 2 { 23 } else { ut2_slot };
-    let mem_slot = if unsafe { rt::debug_cap_identify(24) } == 4 { 24 } else { 0 };
     unsafe {
         s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
         s.mem_ep = mem_slot;
@@ -168,6 +176,7 @@ pub fn compat_init() {
         let mut push = |u: u64| { if u != 0 && !list.contains(&u) { list.push(u); } };
         push(s.ut);
         push(ut2_slot);
+        for &u in ut_slots.iter() { push(u); }
         if let Some((_, _, ncaps)) = easy_svc::startup::header() {
             for i in 0..ncaps.min(easy_svc::startup::MAX_CAPS) {
                 if let Some(sl) = easy_svc::startup::cap_slot(i) {
