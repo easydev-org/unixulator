@@ -59,7 +59,11 @@ impl<T: Clone> Clone for Shared<T> {
 // 16 MiB arenas carved from this task's untyped memory (seL4: all memory comes
 // from untyped caps) and mapped through SharedRegion capabilities.
 pub const HEAP_SIZE: usize = 1 << 20;
-pub const HEAP_ARENA_PAGES: u64 = 1024; // 4 MiB growth arena
+pub const HEAP_ARENA_PAGES: u64 = 4096; // 16 MiB growth arena
+/// Upper bound on server heap growth (regions are 2 MiB chunks; 2048 regions
+/// = 4 GiB, well above any desktop session's needs).  The previous cap of
+/// 256 regions silently limited the heap to 512 MiB and caused OOM panics
+/// under 4 GiB guests.
 #[repr(align(16))]
 pub struct HeapMem([u8; HEAP_SIZE]);
 static mut HEAP: HeapMem = HeapMem([0; HEAP_SIZE]);
@@ -102,7 +106,7 @@ unsafe fn heap_add_arena(block: *mut u8, size: usize) {
 /// pool cannot supply it (or we are not running on easyos).
 unsafe fn heap_grow(need: usize) -> bool {
     if HEAP_ARENAS.is_none() { HEAP_ARENAS = Some(Vec::new()); }
-    if HEAP_ARENAS.as_ref().unwrap().len() >= 256 { return false; }
+    if HEAP_ARENAS.as_ref().unwrap().len() >= 2048 { return false; }
     // A single allocation can be larger than the default 16 MiB arena (e.g.
     // reading a large ELF like Hyprland's 17 MB binary). Size the arena so the
     // request fits, with 16 MiB of slack for smaller allocations.
@@ -110,7 +114,6 @@ unsafe fn heap_grow(need: usize) -> bool {
     let want = ((need as u64 + 0x1000 - 1) / 0x1000) + HEAP_ARENA_PAGES;
     if want > pages { pages = want; }
     if pages > 4096 { pages = 4096; } // 16 MiB cap per arena (24-bit untyped)
-    if pages > 32768 { pages = 32768; }
     // Grow in 2 MiB (512-page) chunks: each chunk is one 2 MiB Frame from the
     // service RAM untyped; a large arena request simply adds several chunks.
     let mut left = pages;
