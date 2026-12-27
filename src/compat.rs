@@ -81,7 +81,11 @@ struct State {
     input_ep: u64,
     net_ep: u64,
     ut: u64,
-    ut2: u64,
+    /// All RAM untyped cap slots currently available to this server (the
+    /// startup-granted ones plus child untypeds acquired from `memmgr`).
+    ut_list: Vec<u64>,
+    /// IF_MEMMGR endpoint cap slot (0 when no memmgr was granted).
+    mem_ep: u64,
     // displayd arena
     fb_ready: bool,
     fb_w: u32,
@@ -115,7 +119,7 @@ fn st() -> &'static mut State {
     unsafe {
         if STATE.is_none() {
             STATE = Some(State {
-                fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0, ut2: 0,
+                fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0, ut_list: Vec::new(), mem_ep: 0,
                 fb_ready: false, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
                 fb_arena_slots: Vec::new(), fb_arena_base: 0, fb_arena_len: 0,
                 net_frame: 0, net_frame_va: 0,
@@ -144,10 +148,29 @@ pub fn compat_init() {
     s.net_ep = easy_svc::startup::cap_slot(CAP_NET_IDX).unwrap_or(0);
     let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
     let ut2_slot = easy_svc::startup::cap_slot(CAP_UNTYPED2_IDX).unwrap_or(0);
+    // Every startup-page entry granted to this service; IF_MEMMGR is declared
+    // last in the linuxserver manifest requires list (index 9).
+    let mem_slot = easy_svc::startup::cap_slot(9).unwrap_or(0);
     unsafe {
         s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
-        // Optional second RAM untyped; 0 when the manifest grants only one.
-        s.ut2 = ut2_slot;
+        s.mem_ep = mem_slot;
+        // Collect all RAM untyped caps: the startup page lists every granted
+        // cap (easy-svc MAX_CAPS=64) and the BootInfo untyped range may name
+        // the primary one too. Dedupe while preserving order (primary first).
+        let mut list: Vec<u64> = Vec::new();
+        let mut push = |u: u64| { if u != 0 && !list.contains(&u) { list.push(u); } };
+        push(s.ut);
+        push(ut2_slot);
+        if let Some((_, _, ncaps)) = easy_svc::startup::header() {
+            for i in 0..ncaps.min(easy_svc::startup::MAX_CAPS) {
+                if let Some(sl) = easy_svc::startup::cap_slot(i) {
+                    if sl != 0 && rt::debug_cap_identify(sl) == 2 { push(sl); }
+                }
+            }
+        }
+        let (bl, bn) = caps::untyped_list();
+        for i in 0..bn { push(bl[i].0); }
+        s.ut_list = list;
     }
     // init creates every child's root CNode with radix 12 (4096 slots). The
     // guest pager needs one live Frame cap per mapped guest page, and a full
@@ -175,7 +198,7 @@ fn upgrade_root_cnode() {
     // of CNode untyped memory, cte_t == 32 bytes) is the kernel maximum
     // (CapTable::init_in_place accepts bits <= 20).
     'outer: for &rb in &[20u64, 19, 18, 17, 16, 15, 14] {
-        for u in [ut, st().ut2] {
+        for &u in st().ut_list.iter() {
             if u == 0 { continue; }
             if unsafe { rt::untyped_retype(u, rt::OT_CAP_TABLE, rb, rt::SELF_CNODE, 0, 0, big_slot, 1) }.is_ok() {
                 rbits = rb;
@@ -439,31 +462,58 @@ pub fn net_frame() -> Option<(u64, u64)> {
 
 
 // ---- untyped-backed allocation ----
-/// All RAM untypeds granted to this server (1 or 2).
-fn uts() -> [u64; 2] { let s = st(); [s.ut, s.ut2] }
+/// Snapshot of the RAM untyped cap slots currently available.
+fn uts() -> Vec<u64> { st().ut_list.clone() }
 
-/// Retype `n` objects from whichever granted untyped has room.
+/// Ask the coreland `memmgr` service for a child RAM untyped covering
+/// `pages` 4 KiB pages (rounded up to a power of two by the manager) and
+/// register it in `ut_list`. Returns the local cap slot on success.
+fn memmgr_get_untyped(pages: u64) -> Option<u64> {
+    let ep = st().mem_ep;
+    if ep == 0 { return None; }
+    let (reply, _) = svc_call(ep, 1 /* OP_ALLOC */, &[pages], &[]);
+    if reply & (1u64 << 63) != 0 || reply == 0 { return None; }
+    let slot = adopt_recv_cap()?;
+    if !st().ut_list.contains(&slot) { st().ut_list.push(slot); }
+    Some(slot)
+}
+
+/// Retype `n` objects from whichever granted untyped has room; when all are
+/// exhausted, request a fresh child untyped from `memmgr` and retry.
 unsafe fn retype_n(ty: u64, bits: u64, dest: u64, n: u64) -> bool {
-    for u in uts() {
-        if u == 0 { continue; }
-        if rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, dest, n).is_ok() {
-            return true;
+    for attempt in 0..2 {
+        for u in uts() {
+            if u == 0 { continue; }
+            if rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, dest, n).is_ok() {
+                return true;
+            }
+        }
+        if attempt == 0 {
+            // Ask for 16 MiB (4096 pages) chunks; enough for many 2 MiB heap
+            // arenas or thousands of 4 KiB guest frames.
+            if memmgr_get_untyped(4096).is_none() { break; }
         }
     }
     false
 }
 
-/// Retype one object from a fresh slot, trying every granted untyped.
+/// Retype one object from a fresh slot, trying every available untyped and
+/// growing the pool through `memmgr` when needed.
 unsafe fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
     let slot = caps::alloc_slot();
     let mut last = rt::Error::NotEnoughMemory;
-    for u in uts() {
-        if u == 0 { continue; }
-        match rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, slot, 1) {
-            Ok(()) => {
-                return Ok(slot);
+    for attempt in 0..2 {
+        for u in uts() {
+            if u == 0 { continue; }
+            match rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, slot, 1) {
+                Ok(()) => {
+                    return Ok(slot);
+                }
+                Err(er) => last = er,
             }
-            Err(er) => last = er,
+        }
+        if attempt == 0 {
+            if memmgr_get_untyped(4096).is_none() { break; }
         }
     }
     let _ = caps::delete(slot);

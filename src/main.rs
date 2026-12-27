@@ -4032,18 +4032,22 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = -38;
             } else { ret = 0; }
         }
-        15 => { // rt_sigreturn: restore the context saved on handler entry
-            let mut r = [0u64; 10];
-            let sp = w[R_RSP];
-            let mut b = [0u8; 80];
-            if sp != 0 && gread(p, sp, &mut b) >= 80 {
-                for i in 0..10 { r[i] = rd64(&b, i * 8); }
-                // layout: [rax, rdi, rsi, rdx, rcx, r8, r9, r10, r11, rip] ... rsp stored separately
-                w[R_RIP] = r[9];
-                w[R_RSP] = r[10.min(9)];
-                ret = 0;
+        15 => { // rt_sigreturn: restore the trap frame saved on handler entry
+            let mut b = [0u8; 96];
+            if gread(p, w[R_RSP], &mut b) >= 96 {
+                w[R_RAX] = rd64(&b, 0);
+                w[R_RDI] = rd64(&b, 8);
+                w[R_RSI] = rd64(&b, 16);
+                w[R_RDX] = rd64(&b, 24);
+                w[R_RCX] = rd64(&b, 32);
+                w[R_R8] = rd64(&b, 40);
+                w[R_R9] = rd64(&b, 48);
+                w[R_R10] = rd64(&b, 56);
+                w[R_R11] = rd64(&b, 64);
+                w[R_RFLAGS] = rd64(&b, 72);
+                w[R_RSP] = rd64(&b, 80);
+                w[R_RIP] = rd64(&b, 88);
             }
-            // if no frame: just return 0
             ret = 0;
         }
         56 => { // clone(flags, stack, ptid, ctid, tls) — fork-like handled in the
@@ -5811,6 +5815,8 @@ fn main() -> ! {
             else if let Some(&h) = procs[pi].sig_handler.get(&sig) {
                 if h > 1 {
                     // Full sigframe: [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
+                    // After the handler `ret`s to the restorer, RSP points at
+                    // this frame, and rt_sigreturn restores it.
                     let mut frame = [0u8; 96];
                     let vals = [wregs[R_RAX], wregs[R_RDI], wregs[R_RSI], wregs[R_RDX],
                                 wregs[R_RCX], wregs[R_R8], wregs[R_R9], wregs[R_R10],
@@ -5818,6 +5824,24 @@ fn main() -> ! {
                     for (i, v) in vals.iter().enumerate() { frame[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); }
                     let sp = (wregs[R_RSP] - 128) & !0xf;
                     gwrite(&mut procs[pi], sp, &frame);
+                    // SA_SIGINFO handlers expect valid `siginfo_t *` in RSI (128
+                    // bytes) and `ucontext_t *` in RDX. Synthesize both on the
+                    // guest stack below the frame: handlers like libecore's
+                    // SIGPIPE handler read si_signo/si_code from RSI.
+                    let si = sp - 0x100;
+                    let uc = si - 0x200;
+                    let mut siginfo = [0u8; 128];
+                    siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes()); // si_signo
+                    siginfo[8..12].copy_from_slice(&0i32.to_le_bytes());        // si_code = SI_USER
+                    if sig == 11 || sig == 7 || sig == 8 || sig == 4 {
+                        siginfo[16..24].copy_from_slice(&0u64.to_le_bytes());   // si_addr
+                    } else {
+                        siginfo[16..20].copy_from_slice(&(procs[pi].pid as i32).to_le_bytes()); // si_pid
+                        siginfo[20..24].copy_from_slice(&0u32.to_le_bytes());   // si_uid
+                    }
+                    gwrite(&mut procs[pi], si, &siginfo);
+                    let uctx = [0u8; 0x200];
+                    gwrite(&mut procs[pi], uc, &uctx);
                     // Return address at the top of the handler stack is the restorer
                     // (if set) so a plain `ret` from the handler runs rt_sigreturn.
                     let sp2 = sp - 8;
@@ -5825,6 +5849,8 @@ fn main() -> ! {
                     gwrite(&mut procs[pi], sp2, &rest.to_le_bytes());
                     wregs[R_RSP] = sp2;
                     wregs[R_RDI] = sig as u64;
+                    wregs[R_RSI] = si;
+                    wregs[R_RDX] = uc;
                     wregs[R_RIP] = h;
                 }
             }
