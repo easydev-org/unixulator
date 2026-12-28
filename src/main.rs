@@ -5241,6 +5241,20 @@ fn main() -> ! {
     loop {
         if procs.iter().all(|p| p.exited) { break; }
         if stats_enabled() { dump_procs(&procs); }
+        // The guest X/Wayland server maps the displayd arena directly and
+        // paints it via mmap; only guest write()/FBIOPAN paths call
+        // displayd OP_PRESENT, so the scanout would never see the pixels.
+        // Periodically present the acquired arena buffer (displayd copies
+        // it to the virtio-gpu scanout + flushes).
+        {
+            static mut LAST_FB_PRESENT_MS: u64 = 0;
+            let now = mono_ms();
+            let due = unsafe { now.saturating_sub(LAST_FB_PRESENT_MS) >= 200 };
+            if due && fb_dev().is_some() {
+                let _ = e::fb_present();
+                unsafe { LAST_FB_PRESENT_MS = now; }
+            }
+        }
         // Wait for the next guest event on the fault endpoint. Every delegated
         // syscall / fault arrives as a one-shot Call: words [kind, addr, rip,
         // err] (kind 1=VM fault, 2=user exception, 3=delegated syscall) and the
