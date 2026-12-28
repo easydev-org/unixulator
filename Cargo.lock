@@ -17,12 +17,12 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "easy-abi"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#3f8a6a4bd3058457914d56a5605a41eaa964985c"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#6ea7aaab2823261a73c778860004e7c1ff7e3a79"
 
 [[package]]
 name = "easy-alloc"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#cae99d0edffbdd0ba557c85d6a4ae6dc6431e14c"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#bad56ed8e073f2b2d24c4262069db52c19df20f0"
 dependencies = [
  "easyrt",
 ]
@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 name = "easy-svc"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#cae99d0edffbdd0ba557c85d6a4ae6dc6431e14c"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#bad56ed8e073f2b2d24c4262069db52c19df20f0"
 dependencies = [
  "easyrt",
 ]
@@ -38,7 +38,7 @@ dependencies = [
 [[package]]
 name = "easyrt"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#3f8a6a4bd3058457914d56a5605a41eaa964985c"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#6ea7aaab2823261a73c778860004e7c1ff7e3a79"
 dependencies = [
  "easy-abi",
 ]
