@@ -1006,7 +1006,8 @@ pub fn task_kill(tid: usize) -> bool {
 pub fn set_tls(tid: usize, base: u64) -> bool {
     let idx = match st().tasks.iter().position(|t| t.tid == tid as u64) { Some(i) => i, None => return false };
     let rec = st().tasks[idx];
-    let ok = unsafe { rt::tcb_set_tls_base(rec.tcb, base).is_ok() };
+    let ok = rt::safe::Tcb::from_slot_borrowed(rec.tcb).ok()
+        .map(|t| t.set_tls_base(base).is_ok()).unwrap_or(false);
     if ok { st().tasks[idx].tls = base; }
     ok
 }
@@ -1038,16 +1039,17 @@ fn logical_to_old(l: &[u64]) -> [u64; 22] {
 }
 
 fn read_logical(tcb: u64, out: &mut [u64]) -> bool {
-    unsafe {
-        let n = out.len().min(19) as u64;
-        if n == 0 { return false; }
-        let o = rt::invoke_raw(tcb, rt::INV_TCBREADREGISTERS, &[0, n], &[]);
-        if rt::mi_label(o.info) != 0 { return false; }
-        let cnt = (rt::mi_length(o.info) as usize).min(out.len());
-        for i in 0..cnt {
-            out[i] = if i < 4 { o.mr[i] } else { rt::ipc_buf_get(rt::IPC_W_MSG + i) };
+    // easyrt::safe (issue #38): full seL4 user context (frameRegisters ++
+    // gpRegisters; 20 words on x86_64) via Tcb::read_registers.
+    let Ok(t) = rt::safe::Tcb::from_slot_borrowed(tcb) else { return false; };
+    let mut ctx = [0u64; 36];
+    let n = out.len().min(18);
+    match t.read_registers(&mut ctx[..n.max(20)]) {
+        Ok(cnt) if cnt > 0 => {
+            for i in 0..n.min(ctx.len()) { out[i] = ctx[i]; }
+            true
         }
-        cnt > 0
+        _ => false,
     }
 }
 
@@ -1064,7 +1066,10 @@ pub fn read_regs(tid: usize, out: &mut [u64]) -> Option<usize> {
 pub fn write_regs(tid: usize, words: &[u64]) -> Option<usize> {
     let rec = find_task(tid as u64)?;
     let l = old_to_logical(words);
-    unsafe { rt::tcb_write_registers(rec.tcb, false, 18, &l).ok()?; }
+    // easyrt::safe (issue #38): write the 18-word frame context (gp regs keep
+    // TLS base); Tcb::write_registers forwards to TCB_WriteRegisters.
+    let t = rt::safe::Tcb::from_slot_borrowed(rec.tcb).ok()?;
+    t.write_registers(&l, false).ok()?;
     Some(words.len().min(22))
 }
 
