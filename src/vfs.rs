@@ -30,7 +30,7 @@ fn vfs_err(code: u32) -> i64 { -(code as i64) }
 
 impl FsClient {
     fn open(open_ep: u64, root: &[u8]) -> Option<FsClient> {
-        let mut c = unsafe { easy_svc::fs::FsClient::open(open_ep)? };
+        let mut c = unsafe { easy_svc::fs::FsClient::open_large(open_ep)? };
         if !root.is_empty() && c.set_root(root).is_err() { return None; }
         Some(FsClient { c: core::cell::UnsafeCell::new(c) })
     }
@@ -42,17 +42,26 @@ impl FsClient {
         Ok((k, sz))
     }
     fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
-        // read_at loops over the session frame capacity (4 KiB); FsClient::read
-        // returns at most one frame, which would truncate large files (ELFs).
+        // Read through the 2 MiB large FsClient frame (issue #8).
         let mut out = alloc::vec![0u8; size as usize];
-        let n = self.c().read_at(path, 0, &mut out).map_err(vfs_err)?;
-        out.truncate(n);
+        let mut done = 0usize;
+        while done < out.len() {
+            let n = self.c().read_at(path, done as u64, &mut out[done..]).map_err(vfs_err)?;
+            if n == 0 { break; }
+            done += n;
+        }
+        out.truncate(done);
         Ok(out)
     }
     fn read_at(&self, path: &[u8], off: u64, len: usize) -> Result<Vec<u8>, i64> {
         let mut out = alloc::vec![0u8; len];
-        let n = self.c().read_at(path, off, &mut out).map_err(vfs_err)?;
-        out.truncate(n);
+        let mut done = 0usize;
+        while done < out.len() {
+            let n = self.c().read_at(path, off + done as u64, &mut out[done..]).map_err(vfs_err)?;
+            if n == 0 { break; }
+            done += n;
+        }
+        out.truncate(done);
         Ok(out)
     }
     fn readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
