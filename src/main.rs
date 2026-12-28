@@ -2682,6 +2682,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some(f) = p.fds.get_mut(&rfd) { f.flags |= 0x800; }
                     if let Some(f) = p.fds.get_mut(&wfd) { f.flags |= 0x800; }
                 }
+                // pipe2 O_CLOEXEC (0x80000): the ends must not leak across
+                // fork+exec. Without it a child that execs keeps the parent's
+                // write end open, so the parent's blocking read never sees EOF
+                // (cinnamon waits forever on its Xwayland readiness pipe).
+                if a[1] as u32 & 0x80000 != 0 {
+                    if let Some(f) = p.fds.get_mut(&rfd) { f.flags |= 0x80000; }
+                    if let Some(f) = p.fds.get_mut(&wfd) { f.flags |= 0x80000; }
+                }
                 let mut b = [0u8; 8];
                 b[0..4].copy_from_slice(&rfd.to_le_bytes());
                 b[4..8].copy_from_slice(&wfd.to_le_bytes());
@@ -5587,11 +5595,15 @@ fn main() -> ! {
         if nr == 61 { // wait4
             let want = a[0] as i64;
             let st_ptr = a[1];
+            // A non-leader thread calling wait4() waits for children of its
+            // whole thread group: children forked by any thread record the
+            // group id as parent_pid.
+            let caller_pid = if procs[pi].is_thread { procs[pi].group_id } else { procs[pi].pid };
             let mut target: Option<usize> = None;
             for (j, cp) in procs.iter().enumerate() {
                 if j == pi { continue; }
                 if cp.is_thread { continue; } // threads share the leader: not waitable children
-                if cp.parent_pid != procs[pi].pid { continue; }
+                if cp.parent_pid != caller_pid { continue; }
                 if want > 0 && cp.pid != want as u64 { continue; }
                 if cp.exited { target = Some(j); break; }
             }
@@ -5612,7 +5624,7 @@ fn main() -> ! {
                 // all, Linux returns -ECHILD instead of blocking (dash waits in
                 // a loop until wait4 reports ECHILD). Also honour WNOHANG.
                 let has_child = procs.iter().enumerate().any(|(j, cp)| {
-                    j != pi && !cp.is_thread && cp.parent_pid == procs[pi].pid
+                    j != pi && !cp.is_thread && cp.parent_pid == caller_pid
                         && (want <= 0 || cp.pid == want as u64)
                 });
                 let nohang = (a[2] as i32) & 1 != 0;
@@ -6167,7 +6179,7 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
         for i in 0..procs.len() {
             if procs[i].exited { continue; }
             let (want, _) = match procs[i].wait_for { Some(v) => v, None => continue };
-            let parent_pid = procs[i].pid;
+            let parent_pid = if procs[i].is_thread { procs[i].group_id } else { procs[i].pid };
             let mut found = None;
             for &(pp, pid, j) in exited.iter() {
                 if used[j] || j == i { continue; }
