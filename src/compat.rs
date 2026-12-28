@@ -53,7 +53,9 @@ const NET_FRAME_VA: u64 = 0x7000_5000_0000;
 
 // Server VAs (distinct from image/stack/startup/bootinfo/clock and from the
 // easy-svc FsClient frame at 0x7000_9000_0000).
-const SELF_VA_BASE: u64 = 0x6000_0000_0000;
+// easy_alloc owns the 0x6000_0000_0000 window for its heap growth arenas;
+// the server's own frame-mapping window starts well above it.
+const SELF_VA_BASE: u64 = 0x7100_0000_0000;
 const REGION_VA_BASE: u64 = 0x5000_0000_0000;
 const GUEST_IPC_BUF_VA: u64 = 0x80_3000_0000;
 
@@ -188,6 +190,21 @@ pub fn compat_init() {
         for i in 0..bn { push(bl[i].0); }
         s.ut_list = list;
     }
+    // Enable `easy_alloc` heap growth through memmgr.  It adopts one untyped
+    // for the explicit PageTable objects that back its heap mappings; hand it
+    // the last granted RAM untyped (removed from the raw pool so the two
+    // allocators never share the same sequential retype source).
+    let pt_ut_slot = {
+        let s = st();
+        let mut pt = 0u64;
+        if s.ut_list.len() > 1 {
+            if let Some(pos) = s.ut_list.iter().rposition(|&u| u != s.ut && u != 0) {
+                pt = s.ut_list.remove(pos);
+            }
+        }
+        pt
+    };
+    easy_alloc::init_memmgr(mem_slot, pt_ut_slot);
     // init creates every child's root CNode with radix 12 (4096 slots). The
     // guest pager needs one live Frame cap per mapped guest page, and a full
     // desktop (Xorg + libraries + Xfce clients) maps far more than 4096 pages.
