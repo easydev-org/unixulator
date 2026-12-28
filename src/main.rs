@@ -4136,6 +4136,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // load ELF, build stack, restart the TCB at the new entry.
             match exec_into_env(p, &path, &argv, &envp_g) {
                 Ok((entry, rsp)) => {
+                    // POSIX execve: close every fd marked O_CLOEXEC (FD_CLOEXEC
+                    // is stored as flag 0x80000 in Fd::flags). Without this a
+                    // forked child that execs keeps the parent private
+                    // socketpair/pipe ends open, so peers never see EOF/HUP
+                    // (e.g. enlightenment e-ipc and dbus connections leaked
+                    // into enlightenment_fm, deadlocking its select() loop).
+                    let cloexec_fds: Vec<i32> = p.fds.iter()
+                        .filter(|(_, f)| f.flags & 0x80000 != 0)
+                        .map(|(&fd, _)| fd).collect();
+                    for fd in cloexec_fds {
+                        if let Some(f) = p.fds.remove(&fd) { close_fd_entry(&f); }
+                    }
                     // Update the trap frame: when the syscall returns, jump to entry.
                     w[R_RAX] = 0;
                     w[R_RIP] = entry;
