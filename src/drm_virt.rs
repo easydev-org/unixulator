@@ -212,7 +212,9 @@ pub fn drm_ioctl(p: &mut crate::Proc, is_render: bool, req: u64, arg: u64) -> i6
     if ty != 0x64 { return -25; } // only 'd' (DRM) ioctls
     match nr {
         // ---- core ----
-        0x00 => { // VERSION (drm_version 64 bytes)
+        0x00 => { // VERSION (struct drm_version, 64 bytes on x86_64)
+            // layout: major@0 minor@4 patchlevel@8 name_len@16 name@24
+            //         date_len@32 date@40 desc_len@48 desc@56
             let mut b = [0u8; 64];
             if crate::gread(p, arg, &mut b) < 64 { return -14; }
             let name: &[u8] = b"easyos-vdrm";

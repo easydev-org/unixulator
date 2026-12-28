@@ -919,8 +919,18 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     // udev database entries marking the DRM nodes as initialized (sd-device
     // MATCH_INITIALIZED_COMPAT rejects char devices without a db entry).
     for d in [b"/run".as_slice(), b"/run/udev", b"/run/udev/data"] { mkdir(v, d); }
-    dfile(v, b"/run/udev/data/c226:0", b"I:1\nE:ID_PATH=platform-vdrm\n");
-    dfile(v, b"/run/udev/data/c226:128", b"I:1\nE:ID_PATH=platform-vdrm\n");
+    // Tags/properties needed by GUdevEnumerator (muffin's native backend
+    // matches name=card*, subsystem=drm, tag=seat, then reads DEVTYPE=drm_minor
+    // and ID_SEAT from the udev db).
+    dfile(v, b"/run/udev/data/c226:0",
+          b"I:1\nE:ID_PATH=platform-vdrm\nE:ID_SEAT=seat0\nE:DEVTYPE=drm_minor\nG:seat\nQ:seat\n");
+    dfile(v, b"/run/udev/data/c226:128",
+          b"I:1\nE:ID_PATH=platform-vdrm\nE:ID_SEAT=seat0\nE:DEVTYPE=drm_minor\nG:seat\nQ:seat\n");
+    // libudev enumeration with a tag filter scans /run/udev/tags/<tag>/ for
+    // device IDs (muffin's GUdevEnumerator matches tag "seat").
+    for d in [b"/run/udev/tags".as_slice(), b"/run/udev/tags/seat"] { mkdir(v, d); }
+    dfile(v, b"/run/udev/tags/seat/c226:0", b"");
+    dfile(v, b"/run/udev/tags/seat/c226:128", b"");
     // /dev/dri nodes
     for d in [b"/dev".as_slice(), b"/dev/dri"] { mkdir(v, d); }
     mkfile(v, b"/dev/dri/card0", b"");
