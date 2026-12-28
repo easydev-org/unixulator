@@ -30,7 +30,7 @@ fn vfs_err(code: u32) -> i64 { -(code as i64) }
 
 impl FsClient {
     fn open(open_ep: u64, root: &[u8]) -> Option<FsClient> {
-        let mut c = unsafe { easy_svc::fs::FsClient::open_large(open_ep)? };
+        let mut c = unsafe { easy_svc::fs::FsClient::open(open_ep)? };
         if !root.is_empty() && c.set_root(root).is_err() { return None; }
         Some(FsClient { c: core::cell::UnsafeCell::new(c) })
     }
@@ -42,26 +42,20 @@ impl FsClient {
         Ok((k, sz))
     }
     fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
-        // Read through the 2 MiB large FsClient frame (issue #8).
+        // Read through the 4 KiB FsClient frame (FsClient::read_at loops over
+        // frame capacity internally). `open_large` (2 MiB frame, issue #8)
+        // regressed enlightenment startup several-fold because each request
+        // remaps a 2 MiB frame server-side; 4 KiB + coalesced store reads is
+        // faster for this metadata/ELF workload.
         let mut out = alloc::vec![0u8; size as usize];
-        let mut done = 0usize;
-        while done < out.len() {
-            let n = self.c().read_at(path, done as u64, &mut out[done..]).map_err(vfs_err)?;
-            if n == 0 { break; }
-            done += n;
-        }
-        out.truncate(done);
+        let n = self.c().read_at(path, 0, &mut out).map_err(vfs_err)?;
+        out.truncate(n);
         Ok(out)
     }
     fn read_at(&self, path: &[u8], off: u64, len: usize) -> Result<Vec<u8>, i64> {
         let mut out = alloc::vec![0u8; len];
-        let mut done = 0usize;
-        while done < out.len() {
-            let n = self.c().read_at(path, off + done as u64, &mut out[done..]).map_err(vfs_err)?;
-            if n == 0 { break; }
-            done += n;
-        }
-        out.truncate(done);
+        let n = self.c().read_at(path, off, &mut out).map_err(vfs_err)?;
+        out.truncate(n);
         Ok(out)
     }
     fn readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
