@@ -122,6 +122,7 @@ fn dump_procs(procs: &[Proc]) {
             console(b" ring=");
             if let Some(r) = ST_LAST_NRS.as_ref().and_then(|m| m.get(&p.pid)) { for &x in r { console(b" "); putn(x); } }
             if p.pending_epoll.is_some() { console(b" epoll"); }
+            if p.pending_select.is_some() { console(b" select"); }
             if let Some((fds_ptr, nfds, to, dl, _)) = p.pending_poll {
                 console(b" poll to="); putn(to as u64);
                 console(b" fds=");
@@ -577,6 +578,8 @@ struct Proc {
     pending_epoll: Option<(i32, u64, usize, i32, u64, usize)>,
     /// task parked in poll/ppoll: (fds_ptr, nfds, timeout_ms, deadline_ms, saved Reply cap)
     pending_poll: Option<(u64, usize, i64, u64, usize)>,
+    /// parked in select/pselect6: (nfds, readfds_ptr, writefds_ptr, exceptfds_ptr, deadline_ms, saved Reply cap)
+    pending_select: Option<(usize, u64, u64, u64, u64, usize)>,
     /// parked in nanosleep/clock_nanosleep: (deadline_ms, saved Reply cap)
     pending_sleep: Option<(u64, usize)>,
     /// blocked in futex(FUTEX_WAIT): (uaddr, expected, saved Reply cap)
@@ -1250,7 +1253,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
-        pending_epoll: None, pending_poll: None,
+        pending_epoll: None, pending_poll: None, pending_select: None,
         pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
@@ -3093,11 +3096,17 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if a[0] != 0 { gwrite(p, a[0], &sec.to_le_bytes()); }
             ret = sec as i64;
         }
-        228 => { // clock_gettime
+        228 => { // clock_gettime(clockid, timespec*)
+            // CLOCK_REALTIME (0) is the epoch-based wall clock; MONOTONIC (1),
+            // MONOTONIC_RAW (4), BOOTTIME (7) etc. count from boot. timerfd and
+            // futex absolute timeouts compare against mono_ns(), so the
+            // monotonic clocks must NOT include the wall-clock epoch offset.
             let ts = a[1];
+            let clockid = a[0] as i32;
             if ts != 0 {
                 let ns = mono_ns();
-                let sec = 1704067200u64 + ns / 1_000_000_000;
+                let epoch = if clockid == 0 { 1704067200u64 } else { 0 };
+                let sec = epoch + ns / 1_000_000_000;
                 let nsec = ns % 1_000_000_000;
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&sec.to_le_bytes());
@@ -3379,6 +3388,49 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         145 => { ret = 0; } // sched_getscheduler: SCHED_OTHER
         146 => { ret = 0; } // sched_get_priority_max
         147 => { ret = 0; } // sched_get_priority_min
+        23 | 270 => { // select / pselect6
+            // select(nfds, rfds, wfds, efds, timeval*)
+            // pselect6(nfds, rfds, wfds, efds, timespec*, sigmask*)
+            let nfds = (a[0] as usize).min(1024);
+            let rp = a[1]; let wp = a[2]; let ep = a[3];
+            let timeout_ms: i64 = if a[4] == 0 {
+                -1
+            } else if nr == 23 {
+                let mut tb = [0u8; 16];
+                if gread(p, a[4], &mut tb) == 16 {
+                    let sec = i64::from_le_bytes([tb[0],tb[1],tb[2],tb[3],tb[4],tb[5],tb[6],tb[7]]);
+                    let usec = i64::from_le_bytes([tb[8],tb[9],tb[10],tb[11],tb[12],tb[13],tb[14],tb[15]]);
+                    sec.saturating_mul(1000).saturating_add(usec / 1000)
+                } else { -1 }
+            } else {
+                let mut tb = [0u8; 16];
+                if gread(p, a[4], &mut tb) == 16 {
+                    let sec = i64::from_le_bytes([tb[0],tb[1],tb[2],tb[3],tb[4],tb[5],tb[6],tb[7]]);
+                    let nsec = i64::from_le_bytes([tb[8],tb[9],tb[10],tb[11],tb[12],tb[13],tb[14],tb[15]]);
+                    sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+                } else { -1 }
+            };
+            let mut out_r = [0u8; 128]; let mut out_w = [0u8; 128]; let mut out_e = [0u8; 128];
+            if rp != 0 { gread(p, rp, &mut out_r); }
+            if wp != 0 { gread(p, wp, &mut out_w); }
+            if ep != 0 { gread(p, ep, &mut out_e); }
+            let ready = select_scan(p, nfds, rp, wp, ep, &mut out_r, &mut out_w, &mut out_e);
+            if ready > 0 {
+                if rp != 0 { gwrite(p, rp, &out_r); }
+                if wp != 0 { gwrite(p, wp, &out_w); }
+                if ep != 0 { gwrite(p, ep, &out_e); }
+                ret = ready;
+            } else if timeout_ms == 0 {
+                if rp != 0 { gwrite(p, rp, &out_r); }
+                if wp != 0 { gwrite(p, wp, &out_w); }
+                if ep != 0 { gwrite(p, ep, &out_e); }
+                ret = 0;
+            } else if !p.sig_pending.is_empty() {
+                ret = -4;
+            } else {
+                ret = i64::MIN; // park until an fd is ready or timeout expires
+            }
+        }
         7 | 271 => { // poll / ppoll
             let fds_ptr = a[0]; let nfds = (a[1] as usize).min(256);
             // poll(): a[2] = timeout in ms; ppoll(): a[2] = *timespec (NULL = infinite).
@@ -3403,7 +3455,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if fd < 0 { continue; }
                 let events = u16::from_le_bytes([out[o+4],out[o+5]]);
                 let mut rev = 0u16;
-                if fd == 0 {
+                if fd == 0 && !p.fds.contains_key(&0) {
                     if !stdin_buf().is_empty() && events & 1 != 0 { rev = 1; }
                 } else {
                     let r = fd_ready(p, fd, events as u32) as u16;
@@ -5192,6 +5244,7 @@ fn main() -> ! {
                 || p.itimer_next != 0
                 || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
                 || p.pending_poll.map(|(_, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
+                || p.pending_select.is_some()
                 || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
             ));
             if has_epoll {
@@ -5899,6 +5952,38 @@ fn main() -> ! {
                 if procs[pi].pending_poll.is_some() { continue; }
                 continue;
             }
+            if v == i64::MIN && (nr == 23 || nr == 270) {
+                // select/pselect6 with no ready fd: park until ready or timeout.
+                let nfds = (a[0] as usize).min(1024);
+                let timeout: i64 = if a[4] == 0 { -1 } else if nr == 23 {
+                    let mut tb = [0u8; 16];
+                    if gread(&mut procs[pi], a[4], &mut tb) == 16 {
+                        let sec = i64::from_le_bytes([tb[0],tb[1],tb[2],tb[3],tb[4],tb[5],tb[6],tb[7]]);
+                        let usec = i64::from_le_bytes([tb[8],tb[9],tb[10],tb[11],tb[12],tb[13],tb[14],tb[15]]);
+                        sec.saturating_mul(1000).saturating_add(usec / 1000)
+                    } else { -1 }
+                } else {
+                    let mut tb = [0u8; 16];
+                    if gread(&mut procs[pi], a[4], &mut tb) == 16 {
+                        let sec = i64::from_le_bytes([tb[0],tb[1],tb[2],tb[3],tb[4],tb[5],tb[6],tb[7]]);
+                        let nsec = i64::from_le_bytes([tb[8],tb[9],tb[10],tb[11],tb[12],tb[13],tb[14],tb[15]]);
+                        sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+                    } else { -1 }
+                };
+                let deadline = if timeout < 0 { u64::MAX } else { mono_ms() + timeout as u64 };
+                match e::save_caller() {
+                    Some(rc) => {
+                        procs[pi].pending_select = Some((nfds, a[1], a[2], a[3], deadline, rc));
+                    }
+                    None => {
+                        wregs[R_RAX] = (-11i64) as u64;
+                        tf_store(&procs[pi], &wregs);
+                        let _ = e::reply(0);
+                    }
+                }
+                if procs[pi].pending_select.is_some() { continue; }
+                continue;
+            }
             if v == i64::MIN && (nr == 232 || nr == 281) {
                 // epoll_wait with no ready fd: park the task; wake_epoll_waiters
                 // resumes it when an fd becomes ready or the timeout expires.
@@ -6131,7 +6216,7 @@ fn clear_child_tid_and_wake(procs: &mut Vec<Proc>, idx: usize) {
 /// blocking reply_recv_regs (which would never observe timer deadlines).
 fn has_parked(procs: &[Proc]) -> bool {
     procs.iter().any(|p| !p.exited && (
-        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() ||
+        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_select.is_some() || p.pending_sleep.is_some() ||
         p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| (f.is_dev >= 9 && f.is_dev <= 13) || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
     ))
 }
@@ -6169,12 +6254,63 @@ static mut EP_OUT: [u8; 12 * 64] = [0; 12 * 64];
 static mut IO_DIRTY: bool = false;
 #[inline]
 fn mark_io_dirty() { unsafe { IO_DIRTY = true; } }
+/// Evaluate a select(2)/pselect6(2) fd_set set: `which` 0=read, 1=write, 2=except.
+/// Returns the number of bits set in `out` (and fills the 128-byte fd_set).
+fn select_scan(p: &Proc, nfds: usize, rp: u64, wp: u64, ep: u64, out_r: &mut [u8; 128], out_w: &mut [u8; 128], out_e: &mut [u8; 128]) -> i64 {
+    let mut ready = 0i64;
+    for fd in 0..nfds.min(1024) {
+        let bit = (fd / 8, 1u8 << (fd % 8));
+        if rp != 0 && (out_r[bit.0] & bit.1) != 0 {
+            // fd 0 is only the zone console when the process has no explicit
+            // fd 0 (children of a pipe/pty get fd 0 in their fd table).
+            let r = if fd == 0 && !p.fds.contains_key(&0) {
+                if !stdin_buf().is_empty() { EPOLLIN } else { 0 }
+            } else { fd_ready(p, fd as i32, EPOLLIN) };
+            if r & (EPOLLIN | EPOLLHUP | EPOLLERR) != 0 { ready += 1; } else { out_r[bit.0] &= !bit.1; }
+        }
+        if wp != 0 && (out_w[bit.0] & bit.1) != 0 {
+            let r = fd_ready(p, fd as i32, EPOLLOUT);
+            if r & (EPOLLOUT | EPOLLERR | EPOLLHUP) != 0 { ready += 1; } else { out_w[bit.0] &= !bit.1; }
+        }
+        if ep != 0 && (out_e[bit.0] & bit.1) != 0 {
+            let r = fd_ready(p, fd as i32, EPOLLERR | EPOLLHUP);
+            if r & (EPOLLERR | EPOLLHUP) != 0 { ready += 1; } else { out_e[bit.0] &= !bit.1; }
+        }
+    }
+    ready
+}
+
 fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
     // Fast path: most syscalls have no poll/epoll waiter at all.
-    if !procs.iter().any(|p| !p.exited && (p.pending_epoll.is_some() || p.pending_poll.is_some())) {
+    if !procs.iter().any(|p| !p.exited && (p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_select.is_some())) {
         return false;
     }
     let mut woke = false;
+    // select/pselect6 waiters: re-scan the fd_sets.
+    for i in 0..procs.len() {
+        if procs[i].exited { continue; }
+        let (nfds, rp, wp, ep, deadline, cap) = match procs[i].pending_select { Some(v) => v, None => continue };
+        let mut out_r = [0u8; 128]; let mut out_w = [0u8; 128]; let mut out_e = [0u8; 128];
+        if rp != 0 { gread(&mut procs[i], rp, &mut out_r); }
+        if wp != 0 { gread(&mut procs[i], wp, &mut out_w); }
+        if ep != 0 { gread(&mut procs[i], ep, &mut out_e); }
+        let ready = select_scan(&procs[i], nfds, rp, wp, ep, &mut out_r, &mut out_w, &mut out_e);
+        let timed_out = deadline != u64::MAX && mono_ms() >= deadline;
+        let res = if ready > 0 {
+            if rp != 0 { gwrite(&mut procs[i], rp, &out_r); }
+            if wp != 0 { gwrite(&mut procs[i], wp, &out_w); }
+            if ep != 0 { gwrite(&mut procs[i], ep, &out_e); }
+            Some(ready)
+        } else if !procs[i].sig_pending.is_empty() { Some(-4) } else if timed_out { Some(0) } else { None };
+        if let Some(r) = res {
+            procs[i].pending_select = None;
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = r as u64;
+            tf_store(&procs[i], &w);
+            let _ = e::reply_cap(cap, 0);
+            woke = true;
+        }
+    }
     // poll/ppoll waiters: re-scan the pollfd array.
     for i in 0..procs.len() {
         if procs[i].exited { continue; }
@@ -6189,7 +6325,7 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
             if fd < 0 { continue; }
             let events = u16::from_le_bytes([out[o+4],out[o+5]]);
             let mut rev = 0u16;
-            if fd == 0 {
+            if fd == 0 && !procs[i].fds.contains_key(&0) {
                 if !stdin_buf().is_empty() && events & 1 != 0 { rev = 1; }
             } else {
                 let r = fd_ready(&procs[i], fd, events as u32) as u16;
@@ -6619,7 +6755,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
         wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
-        pending_epoll: None, pending_poll: None,
+        pending_epoll: None, pending_poll: None, pending_select: None,
         pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
@@ -6651,6 +6787,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,
+        pending_select: None,
         pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
