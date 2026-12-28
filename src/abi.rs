@@ -1,10 +1,21 @@
-//! compat — phase A adapter from the legacy easyos ABI surface used by
-//! linuxserver (`e::*`) to the seL4 ABI (`easyrt` + `easy-svc`).
+//! abi — linuxserver's seL4 mechanism layer.
 //!
-//! Phase A (unixulator#1): dependency switch, startup page and the VFS
-//! `FsClient`.  The server's syscall/fault loop is rewritten in phase B; this
-//! module keeps the existing source compiling and running on the new ABI.
-//! Every function is a real implementation over seL4 primitives.
+//! The server is a Linux-ABI kernel in ring 3: it owns guest VSpaces, TCBs and
+//! Frame caps, receives guest syscalls/faults as fault-endpoint messages, and
+//! manages per-process address spaces. This module is the thin, documented
+//! boundary over `easyrt` / `easy-svc::caps` for those seL4 primitives.
+//!
+//! What lives here and why (see kernel issue #38):
+//!   * full 18-word guest register context read/write (`TCB_ReadRegisters` /
+//!     `TCB_WriteRegisters` with count 18, mostly in the IPC buffer);
+//!   * fault-endpoint receive + deferred Reply (`save_caller`/`reply_cap`) and
+//!     fault dispatch (`decode_msg`) — the server's whole event loop;
+//!   * per-guest-VSpace Frame mapping with one dup cap per mapping and a
+//!     VSpace/TCB/SC/CNode factory (`create_task_in_vspace`), because guest
+//!     VSpaces and TCBs are created/destroyed per Linux process.
+//! Everything else (startup page, service clients, heap growth, slot
+//! allocation, frame/object retyping) comes directly from `easyrt::safe`,
+//! `easy-svc` and `easy-alloc` — see `plat.rs` for the service clients.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -351,9 +362,9 @@ pub fn sleep(ticks: u64) {
     while clock_ns() < target { unsafe { rt::yield_now() } }
 }
 
-// ---- startup page ----
-/// The new `init` prepends the service name as argv[0]; the legacy startup
-/// page did not, so hide it to keep the server's argv logic unchanged.
+// ---- startup page (easy_svc::startup) ----
+/// argv without the service name that init prepends (service.rs / startup page
+/// convention: argv[0] = service name, then manifest argv).
 pub fn startup_arg_count() -> usize {
     match easy_svc::startup::header() { Some((a, _, _)) => a.saturating_sub(1), None => 0 }
 }
@@ -363,18 +374,26 @@ pub fn startup_env_count() -> usize {
 pub fn startup_argv(i: usize, dst: &mut [u8]) -> usize { easy_svc::startup::argv(i + 1, dst) }
 pub fn startup_env(i: usize, dst: &mut [u8]) -> usize { easy_svc::startup::env(i, dst) }
 
-// ---- capability naming (legacy names -> startup-page slots) ----
-pub fn cap_slot_named(_kind_tag: u64, name: &[u8]) -> Option<usize> {
-    let s = st();
-    match name {
-        b"fs-open-send" | b"fs-open" | b"fs-open-recv" | b"cube-rootfs" =>
-            if s.fs_ep != 0 { Some(s.fs_ep as usize) } else { None },
+// ---- service capability slots (startup page, see service.rs) ----
+/// Startup-page cap by role index (order of REQUIRES in service.rs).
+pub fn cap_role(idx: usize) -> Option<usize> {
+    match easy_svc::startup::cap_slot(idx) {
+        Some(s) if s != 0 => Some(s as usize),
         _ => None,
     }
 }
 pub fn endpoint_named(name: &[u8]) -> Option<u64> {
-    cap_slot_named(0, name).map(|s| s as u64)
+    let s = st();
+    match name {
+        b"fs-open-send" | b"fs-open" | b"fs-open-recv" | b"cube-rootfs" =>
+            if s.fs_ep != 0 { Some(s.fs_ep) } else { None },
+        _ => None,
+    }
 }
+/// Frozen-launcher compatibility: no named SharedPages exist in the coreland
+/// boot model (displayd arena Frames replace fb0-buf; inputs are polled on the
+/// IF_INPUT endpoint). Always None; callers synthesize what they need.
+pub fn cap_slot_named(_kind_tag: u64, _name: &[u8]) -> Option<usize> { None }
 /// Synthetic object identity: cap slot (new ABI has no kernel object ids).
 pub fn cap_objid(slot: usize) -> Option<u64> { Some(slot as u64) }
 pub fn cap_delete(slot: usize) -> u64 {
@@ -400,8 +419,9 @@ pub fn create_shared_page(_rights: u8) -> Option<usize> {
 }
 
 // ---- coreland service clients (displayd / virtio-input / netstack) ----
-/// One service Call: returns `(reply_word, recv_cap_slot)`; the extra cap
-/// slot is the caller's receive slot when the reply carried a capability.
+/// One service Call via the shared easy-svc envelope: returns
+/// `(reply_word, recv_cap_slot)` (the installed receive-slot cap when the
+/// reply carried one).
 pub fn svc_call(ep: u64, op: u64, words: &[u64], caps: &[u64]) -> (u64, u64) {
     if ep == 0 { return (u64::MAX, 0); }
     let m = unsafe { easy_svc::ipc::call(ep, op, words, caps) };
@@ -422,9 +442,10 @@ pub fn adopt_recv_cap() -> Option<u64> {
     }
 }
 
-/// Query displayd: geometry, acquire a scanout buffer and obtain the arena
-/// Frame caps (one or more 2 MiB Frames, mapped contiguously at ARENA_VA +
-/// i*2MiB in our VSpace). Returns false when no displayd endpoint was granted.
+/// Query displayd (IF_DISPLAY_MGR, coreland issue #9 for a typed client):
+/// geometry, acquire a scanout buffer and obtain the arena Frame caps (one or
+/// more 2 MiB Frames, mapped contiguously at ARENA_VA + i*2MiB). Returns false
+/// when no displayd endpoint was granted.
 pub fn display_init() -> bool {
     let s = st();
     if s.display_ep == 0 { return false; }
@@ -518,13 +539,13 @@ pub fn net_frame() -> Option<(u64, u64)> {
 
 
 
-// ---- untyped-backed allocation ----
+// ---- untyped-backed allocation (easyrt::safe + memmgr) ----
 /// Snapshot of the RAM untyped cap slots currently available.
 fn uts() -> Vec<u64> { st().ut_list.clone() }
 
-/// Ask the coreland `memmgr` service for a child RAM untyped covering
-/// `pages` 4 KiB pages (rounded up to a power of two by the manager) and
-/// register it in `ut_list`. Returns the local cap slot on success.
+/// Ask the coreland `memmgr` service for a child RAM untyped covering `pages`
+/// 4 KiB pages (rounded up to a power of two by the manager) and register it
+/// in `ut_list`. Returns the local cap slot on success.
 fn memmgr_get_untyped(pages: u64) -> Option<u64> {
     let ep = st().mem_ep;
     if ep == 0 { return None; }
@@ -535,46 +556,47 @@ fn memmgr_get_untyped(pages: u64) -> Option<u64> {
     Some(slot)
 }
 
-/// Retype `n` objects from whichever granted untyped has room; when all are
-/// exhausted, request a fresh child untyped from `memmgr` and retry.
-unsafe fn retype_n(ty: u64, bits: u64, dest: u64, n: u64) -> bool {
-    for attempt in 0..2 {
-        for u in uts() {
-            if u == 0 { continue; }
-            if rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, dest, n).is_ok() {
-                return true;
-            }
-        }
-        if attempt == 0 {
-            // Ask for 16 MiB (4096 pages) chunks; enough for many 2 MiB heap
-            // arenas or thousands of 4 KiB guest frames.
-            if memmgr_get_untyped(4096).is_none() { break; }
-        }
-    }
-    false
-}
-
-/// Retype one object from a fresh slot, trying every available untyped and
-/// growing the pool through `memmgr` when needed.
-unsafe fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
-    let slot = caps::alloc_slot();
+/// Retype one object from the first granted untyped that has room through
+/// `easyrt::safe::Untyped::retype_at`; grows the pool via memmgr on OOM.
+fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
+    let dest = unsafe { caps::alloc_slot() };
     let mut last = rt::Error::NotEnoughMemory;
     for attempt in 0..2 {
         for u in uts() {
             if u == 0 { continue; }
-            match rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, slot, 1) {
-                Ok(()) => {
-                    return Ok(slot);
-                }
+            let r = match unsafe { rt::safe::Untyped::from_slot_borrowed(u) } {
+                Ok(ut) => ut.retype_at(ty, bits, dest, 1),
+                Err(er) => Err(er),
+            };
+            match r {
+                Ok(()) => return Ok(dest),
                 Err(er) => last = er,
             }
+            if unsafe { rt::debug_cap_identify(dest) } == 0 { break; }
         }
         if attempt == 0 {
             if memmgr_get_untyped(4096).is_none() { break; }
         }
     }
-    let _ = caps::delete(slot);
+    let _ = unsafe { caps::delete(dest) };
     Err(last)
+}
+
+/// Retype `n` contiguous objects into a freshly reserved slot range with one
+/// batched `Untyped::retype_at` (issue #36/#37), growing via memmgr if needed.
+fn retype_n(ty: u64, bits: u64, dest: u64, n: u64) -> bool {
+    for attempt in 0..2 {
+        for u in uts() {
+            if u == 0 { continue; }
+            let r = match unsafe { rt::safe::Untyped::from_slot_borrowed(u) } {
+                Ok(ut) => ut.retype_at(ty, bits, dest, n),
+                Err(_) => continue,
+            };
+            if r.is_ok() { return true; }
+        }
+        if attempt == 0 && memmgr_get_untyped(4096).is_none() { break; }
+    }
+    false
 }
 
 fn ty_4k() -> u64 {
@@ -583,24 +605,16 @@ fn ty_4k() -> u64 {
     #[cfg(target_arch = "riscv64")] { rt::OT_RISCV_4K_PAGE }
 }
 
-unsafe fn create_frame_any() -> Result<u64, rt::Error> { create_any(ty_4k(), 12) }
-unsafe fn create_pagetable_any(level: u8) -> Result<u64, rt::Error> {
-    #[cfg(target_arch = "x86_64")]
-    let ty = match level { 1 => rt::OT_X86_PDPT, 2 => rt::OT_X86_PAGE_DIRECTORY, _ => rt::OT_X86_PAGE_TABLE };
-    #[cfg(target_arch = "aarch64")]
-    let ty = rt::OT_ARM_PAGE_TABLE;
-    #[cfg(target_arch = "riscv64")]
-    let ty = rt::OT_RISCV_PAGE_TABLE;
-    create_any(ty, 12)
-}
+fn create_frame_any() -> Result<u64, rt::Error> { create_any(ty_4k(), 12) }
 
-/// `Page_Map` with explicit intermediate PageTable creation (seL4 model: the
-/// kernel never allocates page tables implicitly), creating tables from any
-/// granted untyped.
-unsafe fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs: u64) -> Result<(), rt::Error> {
+/// `Page_Map` with the explicit PageTable path (seL4 never allocates
+/// intermediate tables implicitly): map first; on FailedLookup retype the
+/// next level's table from the granted untypeds and map it (`safe::Untyped`
+/// + the arch PageTable_Map label), then retry.
+fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs: u64) -> Result<(), rt::Error> {
     let mut last = Ok(());
     for attempt in 0..4u8 {
-        match rt::frame_map(frame, vspace, vaddr, rights, attrs) {
+        match unsafe { rt::frame_map(frame, vspace, vaddr, rights, attrs) } {
             Ok(()) => return Ok(()),
             Err(rt::Error::FailedLookup) => {
                 last = Err(rt::Error::FailedLookup);
@@ -608,20 +622,12 @@ unsafe fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs:
                 let level = (attempt + 1).min(3);
                 #[cfg(not(target_arch = "x86_64"))]
                 let level = 3u8;
-                match create_pagetable_any(level) {
+                let ty = pt_type_for_level(level);
+                match create_any(ty, 12) {
                     Ok(pt) => {
-                        #[cfg(target_arch = "x86_64")]
-                        let label = match level {
-                            1 => rt::arch_labels::INV_X86PDPTMAP,
-                            2 => rt::arch_labels::INV_X86PAGEDIRECTORYMAP,
-                            _ => rt::arch_labels::INV_X86PAGETABLEMAP,
-                        };
-                        #[cfg(target_arch = "aarch64")]
-                        let label = rt::arch_labels::INV_ARMPAGETABLEMAP;
-                        #[cfg(target_arch = "riscv64")]
-                        let label = rt::arch_labels::INV_RISCV_PAGETABLEMAP;
-                        if rt::invoke(pt, label, &[vaddr, 0], &[vspace]).is_err() {
-                            let _ = rt::cnode_delete(pt, rt::ROOT_DEPTH as u64);
+                        let label = pt_map_label(level);
+                        if unsafe { rt::invoke(pt, label, &[vaddr, 0], &[vspace]) }.is_err() {
+                            let _ = unsafe { caps::delete(pt) };
                         }
                     }
                     Err(_) => return last,
@@ -632,17 +638,38 @@ unsafe fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs:
     }
     last
 }
+fn pt_type_for_level(level: u8) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    { match level { 1 => rt::OT_X86_PDPT, 2 => rt::OT_X86_PAGE_DIRECTORY, _ => rt::OT_X86_PAGE_TABLE } }
+    #[cfg(target_arch = "aarch64")]
+    { let _ = level; rt::OT_ARM_PAGE_TABLE }
+    #[cfg(target_arch = "riscv64")]
+    { let _ = level; rt::OT_RISCV_PAGE_TABLE }
+}
+fn pt_map_label(level: u8) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    { match level { 1 => rt::arch_labels::INV_X86PDPTMAP, 2 => rt::arch_labels::INV_X86PAGEDIRECTORYMAP, _ => rt::arch_labels::INV_X86PAGETABLEMAP } }
+    #[cfg(target_arch = "aarch64")]
+    { let _ = level; rt::arch_labels::INV_ARMPAGETABLEMAP }
+    #[cfg(target_arch = "riscv64")]
+    { let _ = level; rt::arch_labels::INV_RISCVPAGETABLEMAP }
+}
 
-unsafe fn create_vspace_any() -> Option<u64> {
-    #[cfg(target_arch = "x86_64")] let (ty, bits) = (rt::OT_X64_PML4, 12u64);
-    #[cfg(target_arch = "aarch64")] let (ty, bits) = (rt::OT_ARM_VSPACE, 12u64);
-    #[cfg(target_arch = "riscv64")] let (ty, bits) = (rt::OT_RISCV_PAGE_TABLE, 0u64);
+/// Carve a child VSpace root (`Untyped::retype_vspace`) and assign its ASID
+/// from the initial pool (easy_svc::caps::assign_asid).
+fn create_vspace_any() -> Option<u64> {
+    let (ty, bits) = vspace_root_type();
     let v = create_any(ty, bits).ok()?;
-    if caps::assign_asid(v).is_err() {
-        let _ = rt::cnode_delete(v, rt::ROOT_DEPTH as u64);
+    if unsafe { caps::assign_asid(v) }.is_err() {
+        let _ = unsafe { caps::delete(v) };
         return None;
     }
     Some(v)
+}
+fn vspace_root_type() -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")] { (rt::OT_X64_PML4, 12) }
+    #[cfg(target_arch = "aarch64")] { (rt::OT_ARM_VSPACE, 12) }
+    #[cfg(target_arch = "riscv64")] { (rt::OT_RISCV_PAGE_TABLE, 0) }
 }
 
 /// Legacy "create an untyped handle": the seL4 untyped cap is consumed

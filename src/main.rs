@@ -22,9 +22,9 @@ extern crate alloc;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use crate::compat as e;
+use crate::abi as e;
 
-mod compat;
+mod abi;
 mod drm_virt;
 pub use drm_virt::{DRM_DEV_CARD, DRM_DEV_RENDER, drm_ioctl};
 mod common;
