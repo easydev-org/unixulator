@@ -556,43 +556,41 @@ fn memmgr_get_untyped(pages: u64) -> Option<u64> {
     Some(slot)
 }
 
-/// Retype one object from the first granted untyped that has room through
-/// `easyrt::safe::Untyped::retype_at`; grows the pool via memmgr on OOM.
+/// Retype one object from the first granted untyped that has room, growing the
+/// pool through the coreland `memmgr` service on OOM.
+///
+/// Note: easy-svc's `caps::create` does the same scan for fixed object types,
+/// but linuxserver needs to retype arbitrary seL4 object types (guest 4 KiB
+/// Frames, PageTables, TCBs, SCs, CNodes, VSpaces) and batch up to 256 Frames
+/// into a contiguous slot range per restart. This loop is the batch-capable
+/// form of that mechanism; slot allocation itself stays with easy-svc
+/// (`caps::alloc_slot`), which skips occupied slots.
 fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
-    let dest = unsafe { caps::alloc_slot() };
+    let slot = unsafe { caps::alloc_slot() };
     let mut last = rt::Error::NotEnoughMemory;
     for attempt in 0..2 {
         for u in uts() {
             if u == 0 { continue; }
-            let r = match unsafe { rt::safe::Untyped::from_slot_borrowed(u) } {
-                Ok(ut) => ut.retype_at(ty, bits, dest, 1),
-                Err(er) => Err(er),
-            };
-            match r {
-                Ok(()) => return Ok(dest),
+            match unsafe { rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, slot, 1) } {
+                Ok(()) => return Ok(slot),
                 Err(er) => last = er,
             }
-            if unsafe { rt::debug_cap_identify(dest) } == 0 { break; }
         }
-        if attempt == 0 {
-            if memmgr_get_untyped(4096).is_none() { break; }
-        }
+        if attempt == 0 && memmgr_get_untyped(4096).is_none() { break; }
     }
-    let _ = unsafe { caps::delete(dest) };
+    let _ = unsafe { caps::delete(slot) };
     Err(last)
 }
 
-/// Retype `n` contiguous objects into a freshly reserved slot range with one
-/// batched `Untyped::retype_at` (issue #36/#37), growing via memmgr if needed.
+/// Retype `n` contiguous objects into a slot range with one batched
+/// `Untyped_Retype` (kernel batches >256 internally), growing via memmgr on OOM.
 fn retype_n(ty: u64, bits: u64, dest: u64, n: u64) -> bool {
     for attempt in 0..2 {
         for u in uts() {
             if u == 0 { continue; }
-            let r = match unsafe { rt::safe::Untyped::from_slot_borrowed(u) } {
-                Ok(ut) => ut.retype_at(ty, bits, dest, n),
-                Err(_) => continue,
-            };
-            if r.is_ok() { return true; }
+            if unsafe { rt::untyped_retype(u, ty, bits, rt::SELF_CNODE, 0, 0, dest, n) }.is_ok() {
+                return true;
+            }
         }
         if attempt == 0 && memmgr_get_untyped(4096).is_none() { break; }
     }
