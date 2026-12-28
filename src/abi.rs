@@ -960,23 +960,36 @@ pub fn set_fault_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
         Some(i) => i, None => return false,
     };
     let rec = st().tasks[idx];
-    unsafe {
-        let mut minted = 0u64;
-        if let Some(ep) = ep_slot {
-            let dest = caps::alloc_slot();
-            if rt::cnode_mint(dest, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, ep as u64,
-                              rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, rec.tid, rt::SELF_CNODE).is_err() {
-                return false;
-            }
-            minted = dest;
-        }
-        if rt::tcb_set_sched_params(rec.tcb, rt::SELF_TCB, TASK_PRIO, TASK_PRIO, rec.sc, minted).is_err() {
-            if minted != 0 { let _ = rt::cnode_delete(minted, rt::ROOT_DEPTH as u64); }
+    let Ok(tcb) = rt::safe::Tcb::from_slot_borrowed(rec.tcb) else { return false; };
+    let Ok(sc) = rt::safe::SchedContext::from_slot_borrowed(rec.sc) else { return false; };
+    let auth = rt::safe::Tcb::self_tcb();
+    let mut minted = 0u64;
+    if let Some(ep) = ep_slot {
+        let dest = unsafe { caps::alloc_slot() };
+        let root = rt::safe::CNode::root_borrowed();
+        if root.mint_into(dest, ep as u64, rt::safe::Rights::ALL, rec.tid).is_err() {
             return false;
         }
-        if rec.fault_cap != 0 { let _ = rt::cnode_delete(rec.fault_cap, rt::ROOT_DEPTH as u64); }
-        st().tasks[idx].fault_cap = minted;
+        minted = dest;
     }
+    // `borrow_slot` validates the minted cap without claiming it in the safe
+    // allocator's bitmap: the slot belongs to `easy_svc::caps::alloc_slot`
+    // and must stay live in the CNode as the child's fault endpoint. Using
+    // `Endpoint::from_slot` + `into_raw` here would return the still-live
+    // fault cap to the safe allocator's free list (a later safe allocation
+    // then overwrote it, breaking Xorg input device activation).
+    let fault_ep = if minted != 0 {
+        match rt::safe::Endpoint::borrow_slot(minted) {
+            Ok(e) => Some(e),
+            Err(_) => { let _ = unsafe { caps::delete(minted) }; return false; }
+        }
+    } else { None };
+    if tcb.set_fault_endpoint(&auth, &sc, TASK_PRIO, TASK_PRIO, fault_ep.as_ref()).is_err() {
+        if minted != 0 { let _ = unsafe { caps::delete(minted) }; }
+        return false;
+    }
+    if rec.fault_cap != 0 { let _ = unsafe { caps::delete(rec.fault_cap) }; }
+    st().tasks[idx].fault_cap = minted;
     true
 }
 
