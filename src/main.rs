@@ -6301,7 +6301,13 @@ fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
             if wp != 0 { gwrite(&mut procs[i], wp, &out_w); }
             if ep != 0 { gwrite(&mut procs[i], ep, &out_e); }
             Some(ready)
-        } else if !procs[i].sig_pending.is_empty() { Some(-4) } else if timed_out { Some(0) } else { None };
+        } else if !procs[i].sig_pending.is_empty() { Some(-4) } else if timed_out {
+            // On timeout Linux clears all fd_set bits.
+            if rp != 0 { gwrite(&mut procs[i], rp, &out_r); }
+            if wp != 0 { gwrite(&mut procs[i], wp, &out_w); }
+            if ep != 0 { gwrite(&mut procs[i], ep, &out_e); }
+            Some(0)
+        } else { None };
         if let Some(r) = res {
             procs[i].pending_select = None;
             let mut w = tf_load(&procs[i]);
