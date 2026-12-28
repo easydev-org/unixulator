@@ -6938,6 +6938,10 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     e::console_write(b"[lsrv] panic: ");
+    if let Some(m) = info.message().as_str() {
+        e::console_write(m.as_bytes());
+        e::console_write(b" @ ");
+    }
     if let Some(l) = info.location() {
         e::console_write(l.file().as_bytes()); e::console_write(b":");
         let mut n = l.line(); let mut b = [0u8; 12]; let mut k = 0;

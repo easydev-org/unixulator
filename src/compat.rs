@@ -144,45 +144,50 @@ fn st() -> &'static mut State {
 /// the top of main() before any other compat call.
 pub fn compat_init() {
     let s = st();
-    s.fs_ep = easy_svc::startup::cap_slot(CAP_FS_IDX).unwrap_or(0);
-    s.display_ep = easy_svc::startup::cap_slot(CAP_DISPLAY_IDX).unwrap_or(0);
-    s.input_ep = easy_svc::startup::cap_slot(CAP_INPUT_IDX).unwrap_or(0);
-    s.net_ep = easy_svc::startup::cap_slot(CAP_NET_IDX).unwrap_or(0);
-    // init installs each granted requirement at CNode slot 16 + requires
-    // index (the startup page lists only the granted subset, so a skipped
-    // grant shifts nothing but indices are fixed by the requires list).
-    // Discover every RAM untyped (cap kind 2) and the memmgr endpoint (a
-    // kind-4 endpoint other than own_ep and the known service endpoints) by
-    // scanning the startup slots, so manifest ordering changes cannot break
-    // the mapping.  Slots 16..=79 cover MAX_CAPS=64 requirements.
-    let mut ut_slots: Vec<u64> = Vec::new();
-    let mut mem_slot = 0u64;
-    for sl in 16u64..80 {
-        let kind = unsafe { rt::debug_cap_identify(sl) };
-        if kind == 2 {
-            if !ut_slots.contains(&sl) { ut_slots.push(sl); }
-        } else if kind == 4 && sl != 16 && sl != s.fs_ep && sl != s.display_ep
-            && sl != s.input_ep && sl != s.net_ep {
-            if mem_slot == 0 { mem_slot = sl; }
-        }
-    }
-    let ut_slot = easy_svc::startup::cap_slot(CAP_UNTYPED_IDX).unwrap_or(0);
-    let ut2_slot = easy_svc::startup::cap_slot(CAP_UNTYPED2_IDX).unwrap_or(0);
+    // init installs each declared requirement at CNode slot 16 + requires
+    // index, regardless of whether an earlier grant was skipped.  The startup
+    // page lists only the granted caps (compacted), so its indices are NOT
+    // the manifest positions when a grant fails.  linuxserver's manifest
+    // requires order (must match sys.ncl / cube manifest):
+    //   0 own_ep, 1 own_reply, 2 fs(IF 2), 3 untyped(29), 4 displayd(IF 14),
+    //   5 virtio-input(IF 9), 6 netstack(IF 4), 7 untyped(28), 8 untyped(28),
+    //   9 memmgr(IF 21)
+    // Identify each slot by its cap kind (4=endpoint, 8=reply, 2=untyped).
+    let kind_at = |sl: u64| -> u64 { unsafe { rt::debug_cap_identify(sl) } };
+    let ep_slot = |idx: u64| -> u64 {
+        let sl = 16 + idx;
+        if kind_at(sl) == 4 { sl } else { 0 }
+    };
+    let ut_slot_at = |idx: u64| -> u64 {
+        let sl = 16 + idx;
+        if kind_at(sl) == 2 { sl } else { 0 }
+    };
+    s.fs_ep = ep_slot(2);
+    s.display_ep = ep_slot(4);
+    s.input_ep = ep_slot(5);
+    s.net_ep = ep_slot(6);
+    let mem_slot = ep_slot(9);
+    let ut_slot = ut_slot_at(3);
+    let ut2_slot = ut_slot_at(7);
+    let ut3_slot = ut_slot_at(8);
     unsafe {
         s.ut = if ut_slot != 0 { ut_slot } else { caps::boot_untyped() };
         s.mem_ep = mem_slot;
-        // Collect all RAM untyped caps: the startup page lists every granted
-        // cap (easy-svc MAX_CAPS=64) and the BootInfo untyped range may name
-        // the primary one too. Dedupe while preserving order (primary first).
+        // Collect every granted RAM untyped: the fixed slots above plus any
+        // untyped found by scanning startup slots 16..=79 (covers MAX_CAPS=64
+        // requirements), plus BootInfo's primary untyped.
         let mut list: Vec<u64> = Vec::new();
         let mut push = |u: u64| { if u != 0 && !list.contains(&u) { list.push(u); } };
         push(s.ut);
         push(ut2_slot);
-        for &u in ut_slots.iter() { push(u); }
+        push(ut3_slot);
+        for sl in 16u64..80 {
+            if kind_at(sl) == 2 { push(sl); }
+        }
         if let Some((_, _, ncaps)) = easy_svc::startup::header() {
             for i in 0..ncaps.min(easy_svc::startup::MAX_CAPS) {
                 if let Some(sl) = easy_svc::startup::cap_slot(i) {
-                    if sl != 0 && rt::debug_cap_identify(sl) == 2 { push(sl); }
+                    if sl != 0 && kind_at(sl) == 2 { push(sl); }
                 }
             }
         }
@@ -192,19 +197,38 @@ pub fn compat_init() {
     }
     // Enable `easy_alloc` heap growth through memmgr.  It adopts one untyped
     // for the explicit PageTable objects that back its heap mappings; hand it
-    // the last granted RAM untyped (removed from the raw pool so the two
-    // allocators never share the same sequential retype source).
+    // the dedicated page-table untyped (requires[8] = slot 24), removed from
+    // the raw pool so the two allocators never share a retype source.
     let pt_ut_slot = {
         let s = st();
-        let mut pt = 0u64;
-        if s.ut_list.len() > 1 {
+        let mut pt = ut3_slot;
+        if pt == 0 && s.ut_list.len() > 1 {
             if let Some(pos) = s.ut_list.iter().rposition(|&u| u != s.ut && u != 0) {
                 pt = s.ut_list.remove(pos);
             }
+        } else if pt != 0 {
+            s.ut_list.retain(|&u| u != pt);
         }
         pt
     };
     easy_alloc::init_memmgr(mem_slot, pt_ut_slot);
+    // Pre-grow the easy-alloc heap so the server starts with a few large
+    // arenas: coreland memmgr caps leases at MAX_LEASES=128 while easy-alloc
+    // requests one child untyped per growth chunk (64 KiB for small requests),
+    // so on-demand growth from a 64 KiB arena would exhaust memmgr leases at
+    // ~8 MiB.  Holding several 16 MiB buffers forces easy-alloc to map large
+    // chunks (32 MiB each for a 512 MiB pool), then releasing them returns the
+    // memory to the free list for the rest of the session.
+    {
+        let mut hold: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..4 {
+            if easy_alloc::grow_bytes() >= 64 * 1024 * 1024 { break; }
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact(16 * 1024 * 1024).is_err() { break; }
+            hold.push(v);
+        }
+        drop(hold);
+    }
     // init creates every child's root CNode with radix 12 (4096 slots). The
     // guest pager needs one live Frame cap per mapped guest page, and a full
     // desktop (Xorg + libraries + Xfce clients) maps far more than 4096 pages.
