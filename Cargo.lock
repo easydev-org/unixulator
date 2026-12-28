@@ -22,7 +22,7 @@ source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#df23
 [[package]]
 name = "easy-alloc"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#4c94846568695aed70d2e2be411d1843193d5ed3"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#16030f68079b09d775c8ef9b7d5c1b8f1cb7e6da"
 dependencies = [
  "easyrt",
 ]
@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 name = "easy-svc"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#4c94846568695aed70d2e2be411d1843193d5ed3"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#16030f68079b09d775c8ef9b7d5c1b8f1cb7e6da"
 dependencies = [
  "easyrt",
 ]
