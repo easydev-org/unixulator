@@ -1122,18 +1122,49 @@ fn find_executable(path: &[u8]) -> Option<Option<usize>> {
     if path == INIT_PROG && !INIT_GUEST_ELF.is_empty() { return Some(None); }
     None
 }
-/// Borrow an ELF image from a VFS node (or INIT_GUEST_ELF) WITHOUT cloning it:
-/// the server's bump allocator never frees, and cloning libc (~2 MiB) on every
-/// execve leaked megabytes and cost ~3-4 M cycles per exec.
-fn executable_slice(which: Option<usize>) -> &'static [u8] {
-    match which {
-        Some(i) => {
-            let v = vfs();
-            if v.is_lazy(i) { let _ = v.materialise(i); }
-            node_data(i)
-        }
-        None => INIT_GUEST_ELF,
+/// Read only the ELF header + program header table of an executable, not the
+/// whole file: segments are mapped lazily from the VFS (Backing::File) and
+/// read on demand, so materialising a 2 MiB+ binary (libc, ld.so, every exec)
+/// just to parse two headers is pure wasted I/O. `None` = INIT_GUEST_ELF.
+fn elf_head(idx: Option<usize>) -> Vec<u8> {
+    let Some(i) = idx else { return INIT_GUEST_ELF.to_vec(); };
+    let v = vfs();
+    let sz = v.size_of(i);
+    let mut h = match v.read_at(i, 0, 64) { Ok(c) => c, Err(_) => Vec::new() };
+    if h.len() < 64 || &h[0..4] != b"\x7fELF" || h[4] != 2 { return h; }
+    let phoff = rd64(&h, 32) as usize;
+    let phent = rd16(&h, 54) as usize;
+    let phnum = rd16(&h, 56) as usize;
+    let need = phoff.saturating_add(phent.saturating_mul(phnum));
+    if need > h.len() && need <= (1 << 20) && (need as u64) <= sz {
+        if let Ok(rest) = v.read_at(i, 64, need - 64) { h.extend_from_slice(&rest); }
     }
+    h
+}
+
+/// PT_INTERP path from an ELF head; reads the .interp string from the VFS when
+/// it lies beyond the header bytes we already read.
+fn elf_interp_head(head: &[u8], idx: Option<usize>) -> Vec<u8> {
+    if head.len() < 64 || &head[0..4] != b"\x7fELF" || head[4] != 2 { return Vec::new(); }
+    let phoff = rd64(head, 32) as usize;
+    let phent = rd16(head, 54) as usize;
+    let phnum = rd16(head, 56) as usize;
+    for i in 0..phnum {
+        let o = phoff + i * phent;
+        if o + 56 > head.len() { break; }
+        if rd32(head, o) == 3 {
+            let off = rd64(head, o + 8) as usize;
+            let sz = rd64(head, o + 32) as usize;
+            let bytes: Vec<u8> = match idx {
+                Some(ix) => vfs_read_node(ix, off as u64, sz).unwrap_or_default(),
+                None => INIT_GUEST_ELF.get(off..off.saturating_add(sz)).unwrap_or(&[]).to_vec(),
+            };
+            let mut out = Vec::new();
+            for &c in bytes.iter() { if c == 0 { break; } out.push(c); }
+            return out;
+        }
+    }
+    Vec::new()
 }
 
 /// Read `want` bytes at file offset `fpos` from VFS node `idx` (lazy-safe) and
@@ -1209,11 +1240,11 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         Some(w) => w,
         None => { console(b"[lsrv] find_exec FAIL "); console(path); console(b"\n"); return None; }
     };
-    let mut elf: &[u8] = executable_slice(which);
+    let mut elf: Vec<u8> = elf_head(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     let mut used_ldso = false;
     let mut ld_idx: Option<usize> = None;
-    let interp = elf_interp(elf);
+    let interp = elf_interp_head(&elf, which);
     if !interp.is_empty() {
         // Resolve the interpreter against the rootfs (Debian layout aliases).
         let mut ipath = interp.clone();
@@ -1235,7 +1266,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
             let _ = it.next(); // skip argv[0]
             for a in it { av.push(a.clone()); }
             args = av;
-            elf = executable_slice(Some(i));
+            elf = elf_head(Some(i));
             used_ldso = true;
             ld_idx = Some(i);
         }
@@ -1263,7 +1294,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
-    let loaded = load_elf_into(&mut p, elf, elf_idx, None)?;
+    let loaded = load_elf_into(&mut p, &elf, elf_idx, None)?;
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     // stack: 64 pages (256 KiB) at top 0x80_2000_0000
@@ -1279,7 +1310,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let _ = map_info_page(&mut p);
     let vdso = map_vdso(&mut p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
-    let envp = default_env(elf);
+    let envp = default_env(&elf);
     let rsp = build_initial_stack(&mut p, stack_top, &args, &envp, &auxv);
     if !start_proc(&mut p, loaded.entry, rsp) { return None; }
     Some(p)
@@ -4729,11 +4760,11 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
 fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]) -> Result<(u64, u64), i64> {
     let real_prog = if !argv.is_empty() { argv[0].clone() } else { path.to_vec() };
     let which = find_executable(path).ok_or(-2i64)?;
-    let mut elf: &[u8] = executable_slice(which);
+    let mut elf: Vec<u8> = elf_head(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     if args.is_empty() { args.push(path.to_vec()); }
     let mut elf_idx = which;
-    let interp = elf_interp(elf);
+    let interp = elf_interp_head(&elf, which);
     if !interp.is_empty() {
         let mut ipath = interp.clone();
         let mut idx = vfs_lookup_file(&ipath);
@@ -4752,13 +4783,13 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
             av.push(path.to_vec());
             for a in args.iter().skip(1) { av.push(a.clone()); }
             args = av;
-            elf = executable_slice(Some(i));
+            elf = elf_head(Some(i));
             elf_idx = Some(i);
         }
     }
     // unmap all existing pages
     clear_proc_mem(p);
-    let loaded = load_elf_into(p, elf, elf_idx, None).ok_or(-12i64)?;
+    let loaded = load_elf_into(p, &elf, elf_idx, None).ok_or(-12i64)?;
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     let stack_top = 0x80_2000_0000u64;
@@ -4773,7 +4804,7 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
     let _ = map_info_page(p);
     let vdso = map_vdso(p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
-    let mut envp = default_env(elf);
+    let mut envp = default_env(&elf);
     // Guest-supplied environment (execve envp) overrides/extends the defaults:
     // a key present in the guest env replaces the same default key.
     for g in envp_g.iter() {
