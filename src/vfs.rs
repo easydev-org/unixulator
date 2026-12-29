@@ -30,7 +30,10 @@ fn vfs_err(code: u32) -> i64 { -(code as i64) }
 
 impl FsClient {
     fn open(open_ep: u64, root: &[u8]) -> Option<FsClient> {
-        let mut c = unsafe { easy_svc::fs::FsClient::open(open_ep)? };
+        // 2 MiB FsClient frame (issue #8/#13): FsSession keeps the server-side
+        // mapping persistent (issue #13), so a 64 KiB chunk travels in ONE
+        // client->vfsd request instead of 17 x 3840-byte requests.
+        let mut c = unsafe { easy_svc::fs::FsClient::open_large(open_ep)? };
         if !root.is_empty() && c.set_root(root).is_err() { return None; }
         Some(FsClient { c: core::cell::UnsafeCell::new(c) })
     }
