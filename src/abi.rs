@@ -398,18 +398,23 @@ pub fn cap_slot_named(_kind_tag: u64, _name: &[u8]) -> Option<usize> { None }
 pub fn cap_objid(slot: usize) -> Option<u64> { Some(slot as u64) }
 pub fn cap_delete(slot: usize) -> u64 {
     let vs = slot as u64;
+    let t0 = if crate::stats_enabled_pub() { crate::mono_ns_pub() } else { 0 };
     // Delete the object cap first so a VSpace is destroyed in one
     // free_user_space pass; the per-mapping duplicate Frame caps are dropped
     // afterwards (their finalise then sees no live VSpace and skips the
     // per-page Page_Unmap/TLB shootdown).
     let _ = unsafe { rt::cnode_delete(vs, rt::ROOT_DEPTH as u64) };
+    let t1 = if t0 != 0 { crate::mono_ns_pub() } else { 0 };
     let s = st();
     let keys: Vec<(u64, u64)> = s.vmaps.keys().filter(|&&(v, _)| v == vs).copied().collect();
+    let nk = keys.len() as u64;
     for k in keys {
         if let Some((dup, _)) = s.vmaps.remove(&k) {
             unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
         }
     }
+    let t2 = if t0 != 0 { crate::mono_ns_pub() } else { 0 };
+    if t0 != 0 { crate::stats_capdel_add(t1.saturating_sub(t0), t2.saturating_sub(t1), nk); }
     1
 }
 pub fn create_endpoint(_rights: u8) -> Option<usize> {

@@ -63,6 +63,14 @@ static mut ST_EXEC_NS: [u64; 5] = [0; 5]; // 0 total, 1 clear_mem, 2 elf_head, 3
 static mut ST_EXEC_N: u64 = 0;
 static mut ST_EXEC_SW: [u64; 4] = [0; 4]; // 0 switched, 1 no-vspace, 2 replace-fail, 3 ineligible
 static mut ST_EXEC_SUB: [u64; 5] = [0; 5]; // 0 vspace_create, 1 detach, 2 replace, 3 cap_delete, 4 fallback
+static mut ST_CD_VS: u64 = 0;
+static mut ST_CD_DUP: u64 = 0;
+static mut ST_CD_N: u64 = 0;
+pub fn stats_enabled_pub() -> bool { stats_enabled() }
+pub fn mono_ns_pub() -> u64 { mono_ns() }
+pub fn stats_capdel_add(vs_ns: u64, dup_ns: u64, nk: u64) {
+    unsafe { ST_CD_VS += vs_ns; ST_CD_DUP += dup_ns; ST_CD_N += nk; }
+}
 static mut ST_REPLY_NS: u64 = 0;
 static mut ST_TF_NS: u64 = 0;
 static mut ST_MSG_NS: u64 = 0;
@@ -329,6 +337,9 @@ fn stats_dump(tag: &[u8]) {
         console(b" sub_det="); putn(ST_EXEC_SUB[1]/1_000_000);
         console(b" sub_rep="); putn(ST_EXEC_SUB[2]/1_000_000);
         console(b" sub_del="); putn(ST_EXEC_SUB[3]/1_000_000);
+        console(b" cd_vs="); putn(ST_CD_VS/1_000_000);
+        console(b" cd_dup="); putn(ST_CD_DUP/1_000_000);
+        console(b" cd_n="); putn(ST_CD_N);
         console(b" wp="); putn(ST_WK_PIPE_NS/1_000_000);
         console(b" we="); putn(ST_WK_EPOLL_NS/1_000_000);
         console(b" ws="); putn(ST_WK_SLEEP_NS/1_000_000);
