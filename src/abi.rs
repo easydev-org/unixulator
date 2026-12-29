@@ -398,17 +398,18 @@ pub fn cap_slot_named(_kind_tag: u64, _name: &[u8]) -> Option<usize> { None }
 pub fn cap_objid(slot: usize) -> Option<u64> { Some(slot as u64) }
 pub fn cap_delete(slot: usize) -> u64 {
     let vs = slot as u64;
+    // Delete the object cap first so a VSpace is destroyed in one
+    // free_user_space pass; the per-mapping duplicate Frame caps are dropped
+    // afterwards (their finalise then sees no live VSpace and skips the
+    // per-page Page_Unmap/TLB shootdown).
+    let _ = unsafe { rt::cnode_delete(vs, rt::ROOT_DEPTH as u64) };
     let s = st();
     let keys: Vec<(u64, u64)> = s.vmaps.keys().filter(|&&(v, _)| v == vs).copied().collect();
     for k in keys {
         if let Some((dup, _)) = s.vmaps.remove(&k) {
-            unsafe {
-                let _ = rt::frame_unmap(dup);
-                let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
-            }
+            unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
         }
     }
-    let _ = unsafe { rt::cnode_delete(vs, rt::ROOT_DEPTH as u64) };
     1
 }
 pub fn create_endpoint(_rights: u8) -> Option<usize> {
@@ -1013,6 +1014,27 @@ pub fn task_kill(tid: usize) -> bool {
         let _ = rt::cnode_delete(rec.sc, rt::ROOT_DEPTH as u64);
         if rec.fault_cap != 0 { let _ = rt::cnode_delete(rec.fault_cap, rt::ROOT_DEPTH as u64); }
     }
+    true
+}
+
+/// Replace a task's VSpace root in place (execve fast path): map the task's
+/// IPC buffer frame into `new_vspace`, point the TCB at it (TCB_SetSpace),
+/// keeping CSpace, fault endpoint and TLS. The old VSpace is left to the
+/// caller to delete; the task keeps running (the caller writes the new entry
+/// RIP/RSP into the trap frame). Only valid for a non-thread task.
+pub fn task_replace_vspace(tid: usize, new_vspace: usize) -> bool {
+    let idx = match st().tasks.iter().position(|t| t.tid == tid as u64) { Some(i) => i, None => return false };
+    let rec = st().tasks[idx];
+    let dup = match dup_frame_cap(rec.ipc_frame) { Some(d) => d, None => return false };
+    if unsafe { frame_map_any(dup, new_vspace as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
+        unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+        return false;
+    }
+    let cspace_data = (0x000f_ffff_ffff_ffffu64 << 6) | 52;
+    if unsafe { rt::tcb_set_space(rec.tcb, rec.fault_cap, rec.cnode, cspace_data, new_vspace as u64, 0) }.is_err() {
+        return false;
+    }
+    st().tasks[idx].vspace = new_vspace as u64;
     true
 }
 

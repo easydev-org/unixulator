@@ -1216,6 +1216,28 @@ pub fn clear_proc_mem_opt<P: AsCtx>(p: &mut P, skip_unmap: bool) {
     p.vmas_mut().clear();
 }
 
+/// Drop a Proc's memory bookkeeping WITHOUT per-page VSpace unmaps: used by
+/// execve, where the whole old VSpace is destroyed in one pass after the TCB
+/// is pointed at a fresh one (clear_proc_mem_opt unmaps each page with a
+/// synchronous TLB shootdown — ~1.8 s per exec on a desktop binary).
+pub fn detach_proc_mem<P: AsCtx>(p: &mut P) {
+    let hbases: Vec<u64> = p.huge().keys().copied().collect();
+    for hb in hbases {
+        if let Some(hp) = p.huge_mut().remove(&hb) {
+            if hp.shared { continue; }
+            let rf = frame_refs();
+            let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+            if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+            else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+        }
+    }
+    let pages: Vec<u64> = p.pages().keys().copied().collect();
+    for page in pages {
+        if let Some(pg) = p.pages_mut().remove(&page) { release_page(&pg); }
+    }
+    p.vmas_mut().clear();
+}
+
 /// Release a dead process's VSpace (page tables / mapping tables).
 pub fn destroy_proc_space<P: AsCtx>(p: &mut P) {
     clear_proc_mem_opt(p, true);

@@ -59,6 +59,10 @@ static mut ST_FAULT_NS: u64 = 0;
 static mut ST_SYSCALL_NS: u64 = 0;
 static mut ST_FS_NS: u64 = 0;
 static mut ST_MAP_NS: u64 = 0;
+static mut ST_EXEC_NS: [u64; 5] = [0; 5]; // 0 total, 1 clear_mem, 2 elf_head, 3 load_elf, 4 stack
+static mut ST_EXEC_N: u64 = 0;
+static mut ST_EXEC_SW: [u64; 4] = [0; 4]; // 0 switched, 1 no-vspace, 2 replace-fail, 3 ineligible
+static mut ST_EXEC_SUB: [u64; 5] = [0; 5]; // 0 vspace_create, 1 detach, 2 replace, 3 cap_delete, 4 fallback
 static mut ST_REPLY_NS: u64 = 0;
 static mut ST_TF_NS: u64 = 0;
 static mut ST_MSG_NS: u64 = 0;
@@ -311,6 +315,20 @@ fn stats_dump(tag: &[u8]) {
         console(b" msg="); putn(ST_MSG_NS/1_000_000);
         console(b" wake="); putn(ST_WAKE_NS/1_000_000);
         console(b" scan="); putn(ST_SCAN_NS/1_000_000);
+        console(b" exec_n="); putn(ST_EXEC_N);
+        console(b" exec_ms="); putn(ST_EXEC_NS[0]/1_000_000);
+        console(b" exec_clr="); putn(ST_EXEC_NS[1]/1_000_000);
+        console(b" exec_head="); putn(ST_EXEC_NS[2]/1_000_000);
+        console(b" exec_ld="); putn(ST_EXEC_NS[3]/1_000_000);
+        console(b" exec_stk="); putn(ST_EXEC_NS[4]/1_000_000);
+        console(b" exec_sw="); putn(ST_EXEC_SW[0]);
+        console(b" exec_novs="); putn(ST_EXEC_SW[1]);
+        console(b" exec_repfail="); putn(ST_EXEC_SW[2]);
+        console(b" exec_inel="); putn(ST_EXEC_SW[3]);
+        console(b" sub_vs="); putn(ST_EXEC_SUB[0]/1_000_000);
+        console(b" sub_det="); putn(ST_EXEC_SUB[1]/1_000_000);
+        console(b" sub_rep="); putn(ST_EXEC_SUB[2]/1_000_000);
+        console(b" sub_del="); putn(ST_EXEC_SUB[3]/1_000_000);
         console(b" wp="); putn(ST_WK_PIPE_NS/1_000_000);
         console(b" we="); putn(ST_WK_EPOLL_NS/1_000_000);
         console(b" ws="); putn(ST_WK_SLEEP_NS/1_000_000);
@@ -4758,9 +4776,12 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     exec_into_env(p, path, argv, &[])
 }
 fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]) -> Result<(u64, u64), i64> {
+    let et0 = if stats_enabled() { mono_ns() } else { 0 };
     let real_prog = if !argv.is_empty() { argv[0].clone() } else { path.to_vec() };
     let which = find_executable(path).ok_or(-2i64)?;
+    let eh0 = if stats_enabled() { mono_ns() } else { 0 };
     let mut elf: Vec<u8> = elf_head(which);
+    if stats_enabled() { unsafe { ST_EXEC_NS[2] += mono_ns().saturating_sub(eh0); } }
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     if args.is_empty() { args.push(path.to_vec()); }
     let mut elf_idx = which;
@@ -4787,9 +4808,51 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
             elf_idx = Some(i);
         }
     }
-    // unmap all existing pages
-    clear_proc_mem(p);
+    // Replace the address space: create a fresh VSpace, detach the old pages
+    // without per-page unmaps, switch the TCB (TCB_SetSpace) and destroy the
+    // old VSpace in one pass. Fall back to clear_proc_mem for threads (shared
+    // VSpace) or if the switch fails.
+    let ec0 = if stats_enabled() { mono_ns() } else { 0 };
+    let old_vs = p.vspace;
+    let mut switched = false;
+    if p.tid != 0 && !p.is_thread && p.threads.is_empty() {
+        let t_a = if stats_enabled() { mono_ns() } else { 0 };
+        let nv = e::vspace_create();
+        if stats_enabled() { unsafe { ST_EXEC_SUB[0] += mono_ns().saturating_sub(t_a); } }
+        if let Some(new_vs) = nv {
+            let t_b = if stats_enabled() { mono_ns() } else { 0 };
+            detach_proc_mem(p);
+            if stats_enabled() { unsafe { ST_EXEC_SUB[1] += mono_ns().saturating_sub(t_b); } }
+            p.vspace = new_vs;
+            let t_c = if stats_enabled() { mono_ns() } else { 0 };
+            let rep = e::task_replace_vspace(p.tid, new_vs);
+            if stats_enabled() { unsafe { ST_EXEC_SUB[2] += mono_ns().saturating_sub(t_c); } }
+            if rep {
+                let t_d = if stats_enabled() { mono_ns() } else { 0 };
+                let _ = e::cap_delete(old_vs);
+                if stats_enabled() { unsafe { ST_EXEC_SUB[3] += mono_ns().saturating_sub(t_d); } }
+                switched = true;
+                if stats_enabled() { unsafe { ST_EXEC_SW[0] += 1; } }
+            } else {
+                p.vspace = old_vs;
+                let _ = e::cap_delete(new_vs);
+                clear_proc_mem(p);
+                if stats_enabled() { unsafe { ST_EXEC_SW[2] += 1; } }
+            }
+        } else {
+            clear_proc_mem(p);
+            if stats_enabled() { unsafe { ST_EXEC_SW[1] += 1; } }
+        }
+    } else {
+        clear_proc_mem(p);
+        if stats_enabled() { unsafe { ST_EXEC_SW[3] += 1; } }
+    }
+    let _ = switched;
+    if stats_enabled() { unsafe { ST_EXEC_NS[1] += mono_ns().saturating_sub(ec0); } }
+    let el0 = if stats_enabled() { mono_ns() } else { 0 };
     let loaded = load_elf_into(p, &elf, elf_idx, None).ok_or(-12i64)?;
+    if stats_enabled() { unsafe { ST_EXEC_NS[3] += mono_ns().saturating_sub(el0); } }
+    let es0 = if stats_enabled() { mono_ns() } else { 0 };
     p.brk_base = loaded.brk_end;
     p.brk_cur = loaded.brk_end;
     let stack_top = 0x80_2000_0000u64;
@@ -4816,6 +4879,7 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
     }
     let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
     p.argv0 = real_prog;
+    if stats_enabled() { unsafe { ST_EXEC_NS[4] += mono_ns().saturating_sub(es0); ST_EXEC_NS[0] += mono_ns().saturating_sub(et0); ST_EXEC_N += 1; } }
     Ok((loaded.entry, rsp))
 }
 
@@ -5362,7 +5426,7 @@ fn main() -> ! {
             if procs[pi].first_sys_ms == 0 { procs[pi].first_sys_ms = mono_ms().max(1); }
             procs[pi].last_sys_ms = mono_ms();
             unsafe { if kind == e::FAULT_SYSCALL { ST_SYSCALL += 1; } else { ST_FAULT += 1; } }
-            if kind == e::FAULT_SYSCALL {
+            if kind == e::FAULT_SYSCALL || (kind == e::FAULT_USER && w[1] == 6) {
                 let nr0 = wregs_get_rax(&procs[pi]);
                 stats_nr(nr0);
                 stats_pid(procs[pi].pid);
