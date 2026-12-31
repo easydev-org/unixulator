@@ -5741,6 +5741,23 @@ fn main() -> ! {
                 console(b" r11="); hex(rw[R_R11]); console(b" r12="); hex(rw[R_R12]);
                 console(b" r13="); hex(rw[R_R13]); console(b" r14="); hex(rw[R_R14]);
                 console(b" r15="); hex(rw[R_R15]); console(b" rfl="); hex(rw[R_RFLAGS]);
+                {
+                    let fip2 = rw[R_RIP];
+                    let mut bb = [0u8; 8];
+                    let n = gread(&mut procs[pi], fip2, &mut bb);
+                    console(b" code=");
+                    for k in 0..n { console(b" "); hex(bb[k] as u64); }
+                    if let Some(vm) = vma_for(&procs[pi], fip2 & !0xfff) {
+                        console(b" vma="); hex(vm.start); console(b"-"); hex(vm.end);
+                        if let Backing::File { idx, vaddr, off, .. } = vm.backing {
+                            if let Some(i) = idx { if i < vfs().nodes.len() {
+                                console(b" f="); console(&vfs().nodes[i].path);
+                                console(b" fo="); hex(off + (fip2 - vaddr));
+                            } }
+                        }
+                    }
+                    console(b" pgs="); putn(procs[pi].pages.get(&(fip2 & !0xfff)).map(|pg| pg.slot as u64).unwrap_or(0));
+                }
                 unsafe {
                     if let Some(m) = ST_LAST_NRS.as_ref() {
                         if let Some(v) = m.get(&procs[pi].pid) {
