@@ -5728,6 +5728,16 @@ fn main() -> ! {
             }
             if !ok {
                 let mut rw = tf_load(&procs[pi]);
+                if stats_enabled() && (procs[pi].pid == 7 || procs[pi].pid == 10) && faddr < 0x10000 {
+                    console(b"[lsrv] stk16 pid="); putn(procs[pi].pid as u64);
+                    let mut sb = [0u8; 128];
+                    let n5 = gread(&mut procs[pi], rw[R_RSP], &mut sb);
+                    for k in 0..(n5/8) {
+                        let v = u64::from_le_bytes([sb[k*8],sb[k*8+1],sb[k*8+2],sb[k*8+3],sb[k*8+4],sb[k*8+5],sb[k*8+6],sb[k*8+7]]);
+                        console(b" "); hex(v);
+                    }
+                    console(b"\n");
+                }
                 if stats_enabled() {
                 console(b"[lsrv] faultraw kind="); putn(w[0]); console(b" v1="); hex(w[1]);
                 console(b" fip="); hex(w[2]); console(b" err="); hex(w[3]);
@@ -5757,13 +5767,17 @@ fn main() -> ! {
                         }
                     }
                     console(b" pgs="); putn(procs[pi].pages.get(&(fip2 & !0xfff)).map(|pg| pg.slot as u64).unwrap_or(0));
-                    // dump stack words around rbp for pid 7/10 faults
+                    // dump stack words around rbp and rsp for pid 7/10 faults
                     if procs[pi].pid == 7 || procs[pi].pid == 10 {
-                        let mut sb = [0u8; 64];
-                        let rbp = rw[R_RBP];
-                        let n2 = gread(&mut procs[pi], rbp.saturating_sub(0x20), &mut sb);
-                        console(b" rbpstk=");
-                        for k in 0..n2 { console(b" "); hex(sb[k] as u64); }
+                        for (nm, base) in [(b" rbpstk=".as_slice(), rw[R_RBP]), (b" rspstk=".as_slice(), rw[R_RSP])] {
+                            let mut sb = [0u8; 64];
+                            let n2 = gread(&mut procs[pi], base.saturating_sub(0x20), &mut sb);
+                            console(nm);
+                            for k in 0..(n2/8) {
+                                let v = u64::from_le_bytes([sb[k*8],sb[k*8+1],sb[k*8+2],sb[k*8+3],sb[k*8+4],sb[k*8+5],sb[k*8+6],sb[k*8+7]]);
+                                hex(v); console(b" ");
+                            }
+                        }
                     }
                     let mut pb = [0u8; 16];
                     let pn = gread(&mut procs[pi], fip2 & !0xfff, &mut pb);
@@ -5893,6 +5907,23 @@ fn main() -> ! {
                                 console(b" f="); console(&vfs().nodes[i].path);
                                 console(b" fo="); hex(off + (fip2 - vaddr));
                             } }
+                        }
+                    }
+                    // dump [rbp+8] (return address) to see if it is corrupted
+                    let mut rb = [0u8; 8];
+                    let rbp2 = wregs[R_RBP];
+                    let n3 = gread(&mut procs[pi], rbp2.wrapping_add(8), &mut rb);
+                    console(b" ret=");
+                    if n3 == 8 { hex(u64::from_le_bytes([rb[0],rb[1],rb[2],rb[3],rb[4],rb[5],rb[6],rb[7]])); }
+                    // dump 8 words around rsp-0x20
+                    {
+                        let mut sb = [0u8; 64];
+                        let sp = wregs[R_RSP].wrapping_sub(0x20);
+                        let n4 = gread(&mut procs[pi], sp, &mut sb);
+                        console(b" spstk=");
+                        for k in 0..(n4 / 8) {
+                            let v = u64::from_le_bytes([sb[k*8],sb[k*8+1],sb[k*8+2],sb[k*8+3],sb[k*8+4],sb[k*8+5],sb[k*8+6],sb[k*8+7]]);
+                            hex(v); console(b" ");
                         }
                     }
                 }
