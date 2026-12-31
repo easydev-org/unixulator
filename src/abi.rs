@@ -101,6 +101,7 @@ struct State {
     mem_ep: u64,
     // displayd arena
     fb_ready: bool,
+    fb_head: usize,
     fb_w: u32,
     fb_h: u32,
     fb_bpp: u32,
@@ -133,7 +134,7 @@ fn st() -> &'static mut State {
         if STATE.is_none() {
             STATE = Some(State {
                 fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0, ut_list: Vec::new(), mem_ep: 0,
-                fb_ready: false, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
+                fb_ready: false, fb_head: 0, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
                 fb_arena_slots: Vec::new(), fb_arena_base: 0, fb_arena_len: 0,
                 net_frame: 0, net_frame_va: 0,
                 tasks: Vec::new(),
@@ -515,15 +516,48 @@ pub fn display_init() -> bool {
     s.fb_bpp = ((info >> 32) & 0xff) as u32;
     if s.fb_w == 0 || s.fb_h == 0 { s.fb_w = 64; s.fb_h = 48; }
     if s.fb_bpp == 0 { s.fb_bpp = 32; }
+    // Multi-head support (issue #2): read DISPLAY_HEAD=<n> from the startup
+    // env (zone config `display = { kind = "head", head = N }`).  head 0 keeps
+    // the classic OP_ACQUIRE / OP_GET_FRAME path; head N>0 uses
+    // OP_HEAD_COUNT(12) / OP_ACQUIRE_HEAD(13) / OP_GET_FRAME_HEAD(18).
+    let mut head: usize = 0;
+    {
+        let mut i = 0usize;
+        let mut buf = [0u8; 64];
+        while i < 64 {
+            let n = startup_env(i, &mut buf);
+            if n == 0 { break; }
+            let e = &buf[..n];
+            if let Some(rest) = e.strip_prefix(b"DISPLAY_HEAD=") {
+                let mut x: usize = 0; let mut ok = false;
+                for &c in rest { if c.is_ascii_digit() { x = x * 10 + (c - b'0') as usize; ok = true; } else { break; } }
+                if ok { head = x; }
+                break;
+            }
+            i += 1;
+        }
+    }
+    let (hc, _) = svc_call(s.display_ep, 12 /* OP_HEAD_COUNT */, &[], &[]);
+    let heads = if hc & (1u64 << 63) == 0 && hc >= 1 && hc <= 4 { hc as usize } else { 1 };
+    if head >= heads { head = 0; }
+    s.fb_head = head;
     // OP_FRAME_COUNT reports the number of 2 MiB arena Frames. Older displayd
     // replies with an error (bit63) -> single legacy arena Frame.
     let (fc, _) = svc_call(s.display_ep, 11 /* OP_FRAME_COUNT */, &[], &[]);
     let nframes = if fc & (1u64 << 63) == 0 && fc >= 1 && fc <= 32 { fc as usize } else { 1 };
-    let (acq, _) = svc_call(s.display_ep, 2 /* OP_ACQUIRE */, &[0], &[]);
+    let (acq, _) = if head == 0 {
+        svc_call(s.display_ep, 2 /* OP_ACQUIRE */, &[0], &[])
+    } else {
+        svc_call(s.display_ep, 13 /* OP_ACQUIRE_HEAD */, &[head as u64], &[])
+    };
     s.fb_buf = if acq & (1u64 << 63) != 0 { 0 } else { (acq & 0xff) as u8 };
     s.fb_arena_slots.clear();
     for i in 0..nframes {
-        let (fr, cap) = svc_call(s.display_ep, 10 /* OP_GET_FRAME */, &[i as u64], &[]);
+        let (fr, cap) = if head == 0 {
+            svc_call(s.display_ep, 10 /* OP_GET_FRAME */, &[i as u64], &[])
+        } else {
+            svc_call(s.display_ep, 18 /* OP_GET_FRAME_HEAD */, &[head as u64, i as u64], &[])
+        };
         if fr & (1u64 << 63) != 0 || cap == 0 { return false; }
         let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
         let va = ARENA_VA + (i as u64) * FRAME_SIZE_2M;
@@ -553,7 +587,13 @@ pub fn fb_arena() -> Option<(Vec<u64>, u64, u64, u8)> {
 pub fn fb_present() -> bool {
     let s = st();
     if s.display_ep == 0 || !s.fb_ready { return false; }
-    let (r, _) = svc_call(s.display_ep, 4 /* OP_PRESENT */, &[s.fb_buf as u64], &[]);
+    // displayd: OP_PRESENT_HEAD takes the GLOBAL buffer id as its only word
+    // (arg = word0; the head is id / MAX_BUFFERS).  Head 0 keeps OP_PRESENT.
+    let (r, _) = if s.fb_head == 0 {
+        svc_call(s.display_ep, 4 /* OP_PRESENT */, &[s.fb_buf as u64], &[])
+    } else {
+        svc_call(s.display_ep, 15 /* OP_PRESENT_HEAD */, &[s.fb_buf as u64], &[])
+    };
     r & (1u64 << 63) == 0
 }
 

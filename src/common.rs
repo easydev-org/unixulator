@@ -76,31 +76,16 @@ pub fn putn(v: u64) {
     for i in 0..n { e::console_put(b[n - 1 - i]); }
 }
 
-/// Monotonic milliseconds since boot, from the kernel's read-only clock page
-/// (CLOCK_VA: magic, ticks, hz, seconds, millis). easyrt::clock_millis() reads
-/// only the sub-second `millis` field, which wraps every second; use ticks/hz.
-/// Monotonic nanoseconds: on easyos use the kernel clock page's TSC-interpolated
-/// ns field (easyrt::clock_ns), so guest clock_gettime is no longer quantised
-/// to the 100 Hz tick; on base-linux clock_ns() maps to clock_gettime.
+/// Monotonic nanoseconds since boot.
+///
+/// The kernel has no clock page (Design D, seL4-style user-space time):
+/// `easyrt::clock::now_ns()` converts the hardware counter (rdtsc / CNTVCT_EL0
+/// / rdtime) with the frequency from the `CTR_HZ=` startup env or BootInfo
+/// TSC_FREQ.  There is no `CLOCK_VA` mapping to read.
 pub fn mono_ns() -> u64 { e::clock_ns() }
 
-pub fn mono_ms() -> u64 {
-    return mono_ns() / 1_000_000;
-    #[allow(unreachable_code)]
-    {
-    // On easyos the kernel maps its read-only clock page at 0x80_2000_0000.
-    // On base-linux there is no clock page; easyrt::clock_millis() already
-    // returns monotonic milliseconds via clock_gettime.
-    #[cfg(all(target_arch = "x86_64", not(target_os = "linux")))]
-    unsafe {
-        let base = 0x80_2000_0000u64;
-        let hz = core::ptr::read_volatile((base + 16) as *const u64);
-        let ticks = core::ptr::read_volatile((base + 8) as *const u64);
-        if hz != 0 { return ticks * 1000 / hz; }
-    }
-    mono_ms()
-    }
-}
+/// Monotonic milliseconds since boot (`now_ns() / 1_000_000`).
+pub fn mono_ms() -> u64 { mono_ns() / 1_000_000 }
 
 // ---- little-endian helpers ----
 pub fn rd16(d: &[u8], o: usize) -> u64 { u16::from_le_bytes([d[o], d[o+1]]) as u64 }

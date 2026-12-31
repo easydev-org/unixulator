@@ -238,3 +238,34 @@ nohup bash -c "timeout 1800 env QEMU_MEM=3072M /disks/work/uxa/run_coreland_desk
 - 截图/验证：`DESK_DESKTOP_OK` 后 runner 会等 `shot.ppm` 落地（QMP）再杀 QEMU，然后 `ppm2png.py` 生成 `shot.png`；QMP socket 是 `runs/run_<TAG>/qmp.sock`，`qmp_shot.py` 已做握手重试。
 - 宿主负载会严重影响一切（同输入重跑结果不同），A/B 对比要记录 `uptime`/load；尽量选低 load 窗口。
 - 当前没有正在运行的 QEMU（已 kill）。
+
+### 2026-12-31 12:30：issue #1/#2 —— 适配最新 kernel / easyrt / coreland（部分完成）
+
+issue #1（迁移到 sel4-align）与 issue #2（2026-12-31 观察报告）的要点与处理：
+
+1. **Cargo.lock 更新（完成）**：`cargo update` 后 lock 指向最新 main：
+   - `easyrt`/`easy-abi` = easy-os-kernel `main` `7f85b836`（issue #2 时是 `93fc2a2`，已前进）；
+   - `easy-svc`/`easy-alloc` = easy-os-coreland `main` `225c5c2e`（issue #2 时是 `d9e2320`）。
+   `cargo build --release --target x86_64-unknown-none` 通过（0 error）。
+2. **时间接口（完成）**：`abi.rs::clock_ns()` 已改为 `easyrt::clock::now_ns()`（Design D：rdtsc/CNTVCT，
+   无内核 clock page，无 `CLOCK_VA` 读取）；`common.rs::mono_ms()` 的死代码（读 `0x80_2000_0000` clock page）
+   与过时注释已删除，现为 `mono_ns()/1_000_000`。`CLOCK_VA` 与 guest `stack_top=0x80_2000_0000` 的地址冲突也随之消除
+   （仅剩 guest 栈顶部该地址）。
+3. **manifest / IF_MEMMGR（已是现状）**：`src/service.rs` 的 REQUIRES 已含 `CapDecl::Interface(IF_MEMMGR)`（index 9），
+   `service.ncl` 也已加 `{ kind = "interface", kind_id = 21 }`（10 项，与 REQUIRES 顺序一致）。
+4. **displayd 多 head（完成，兼容旧 head-0）**：`abi.rs` 读 startup env `DISPLAY_HEAD=<n>`（zone 配置
+   `display = { kind = "head", head = N }`），`OP_HEAD_COUNT(12)` 取 heads；head=0 走原 `OP_ACQUIRE(2)`/
+   `OP_GET_FRAME(10)`/`OP_PRESENT(4)`；head>0 走 `OP_ACQUIRE_HEAD(13)`/`OP_GET_FRAME_HEAD(18)`/
+   `OP_PRESENT_HEAD(15)`（`OP_PRESENT_HEAD` 的参数是全局 buffer id `head*MAX_BUFFERS+local`，按 displayd 的
+   `dispatch` 约定 word0=arg）。
+5. **daemon-d 服务名（待办）**：最新 coreland main 已把服务改名为 `consoled`/`timerd`/`named`/`netd`/`memd`/
+   `platformd`/`stored`/`imagefsd`/`minixfsd`/`zoned`/`virtio-*d`。unixulator 代码不按名字查找服务
+   （cap 全来自 startup page 的 slot 16+i），但 `service.ncl` 注释、`~/work/desk/sys.ncl`、runner 脚本
+   仍写旧名。待 coreland 工作树更新到最新 main 后同步 manifest 与 runner。
+6. **zoned / easy-os-zone 接入（待办）**：最新 coreland 的 `zoned`（`IF_ZONE_CTL=13`/`IF_ZONE_ADMIN_CTL=23`）
+   + `ZONE_PLAN=` 启动 env + easy-os-zone 的 `service` preset；unixulator 目前不读 zone 配置，
+   需要 coreland 侧 manifest 更新后再接。
+
+注：issue #1 的 sel4-align 分支在 GitHub 上已不存在（合并进 main）；本地 `~/src/easy-os-kernel` 与
+`~/src/easy-os-coreland` 工作树仍是旧 main（18a67e8 / a26411a），最新 main 只在 `origin/main`（fetch 后）
+与 cargo git checkout 中。要在 easyos 实际启动最新服务需先重建 kernel/coreland 二进制并更新 manifest。
