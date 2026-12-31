@@ -5757,6 +5757,14 @@ fn main() -> ! {
                         }
                     }
                     console(b" pgs="); putn(procs[pi].pages.get(&(fip2 & !0xfff)).map(|pg| pg.slot as u64).unwrap_or(0));
+                    // dump stack words around rbp for pid 7/10 faults
+                    if procs[pi].pid == 7 || procs[pi].pid == 10 {
+                        let mut sb = [0u8; 64];
+                        let rbp = rw[R_RBP];
+                        let n2 = gread(&mut procs[pi], rbp.saturating_sub(0x20), &mut sb);
+                        console(b" rbpstk=");
+                        for k in 0..n2 { console(b" "); hex(sb[k] as u64); }
+                    }
                     let mut pb = [0u8; 16];
                     let pn = gread(&mut procs[pi], fip2 & !0xfff, &mut pb);
                     console(b" pg=");
@@ -5873,6 +5881,21 @@ fn main() -> ! {
                 console(b" r14="); hex(wregs[R_R14]); console(b" r15="); hex(wregs[R_R15]);
                 console(b" rdi="); hex(wregs[R_RDI]); console(b" rsi="); hex(wregs[R_RSI]);
                 console(b" rdx="); hex(wregs[R_RDX]); console(b" rcx="); hex(wregs[R_RCX]);
+                {
+                    let fip2 = w[2];
+                    let mut bb = [0u8; 8];
+                    let n = gread(&mut procs[pi], fip2, &mut bb);
+                    console(b" code=");
+                    for k in 0..n { hex(bb[k] as u64); console(b" "); }
+                    if let Some(vm) = vma_for(&procs[pi], fip2 & !0xfff) {
+                        if let Backing::File { idx, vaddr, off, .. } = vm.backing {
+                            if let Some(i) = idx { if i < vfs().nodes.len() {
+                                console(b" f="); console(&vfs().nodes[i].path);
+                                console(b" fo="); hex(off + (fip2 - vaddr));
+                            } }
+                        }
+                    }
+                }
                 console(b"\n");
             } }
         }
@@ -6937,6 +6960,10 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     if p.huge.contains_key(&(page & !(0x20_0000u64 - 1))) { return true; }
     if let Some(pg) = p.pages.get(&page).copied() {
         if pg.cow && is_write {
+            if stats_enabled() {
+                console(b"[lsrv] cowbreak pid="); putn(p.pid as u64); console(b" pg="); hex(page);
+                console(b" oldslot="); putn(pg.slot as u64); console(b"\n");
+            }
             // COW break: copy the shared Frame into a fresh writable Frame.
             let (nslot, _nobjid) = match alloc_frame_zeroed() { Some(x) => x, None => return false };
             let mut tmp = [0u8; 4096];
@@ -7274,6 +7301,11 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
                 for k in i..j {
                     let (va, _) = pages_sorted[k];
                     let _ = e::vspace_protect(parent.vspace, va, ro0);
+                }
+                if stats_enabled() {
+                    console(b"[lsrv] fork protect partial pid="); putn(parent.pid as u64);
+                    console(b" va0="); hex(va0); console(b" n="); putn(n as u64);
+                    console(b" r="); putn(r); console(b"\n");
                 }
             }
         }
