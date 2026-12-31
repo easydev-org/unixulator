@@ -7006,7 +7006,10 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             }
             // release this Proc's reference to the shared old Frame
             release_page(&pg);
-            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false , patched: false });
+            // Keep `patched`: the copied frame still contains the ud2-rewritten
+            // syscall sites (the shared frame was patched), so the page must
+            // stay marked as patched for is_ud2_syscall to recognise them.
+            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false, fcache: false, patched: pg.patched });
             return true;
         }
         // Already mapped and writable (or a read fault): re-execute.
@@ -7328,6 +7331,12 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
         }
         if np0 {
             let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
+            if stats_enabled() && parent.pid == 1 && va0 <= 0x801fff3000 && 0x801fff3000 < va0 + (n as u64) * 0x1000 {
+                console(b"[lsrv] fork protect stack pid=1 va0="); hex(va0);
+                console(b" n="); putn(n as u64); console(b" r="); putn(r);
+                console(b" ro0="); hex(ro0 as u64); console(b" np0="); putn(if np0 {1} else {0});
+                console(b"\n");
+            }
             if r != n as u64 {
                 for k in i..j {
                     let (va, _) = pages_sorted[k];
@@ -7399,6 +7408,17 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     }
     child.tid = tid;
     if e::write_regs(tid, &w[..TF_WORDS]).is_none() { return None; }
+    if stats_enabled() {
+        let mut rb = [0u64; 52];
+        if e::read_regs(tid, &mut rb).is_some() {
+            if rb[R_RIP] != w[R_RIP] || rb[R_RSP] != w[R_RSP] || rb[R_RAX] != 0 {
+                console(b"[lsrv] fork regs mismatch tid="); putn(tid as u64);
+                console(b" rip="); hex(rb[R_RIP]); console(b"/"); hex(w[R_RIP]);
+                console(b" rsp="); hex(rb[R_RSP]); console(b"/"); hex(w[R_RSP]);
+                console(b" rax="); hex(rb[R_RAX]); console(b"\n");
+            }
+        }
+    }
     if !e::set_fault_endpoint(tid, Some(unsafe { HANDLER_EP })) { return None; }
     if !e::set_delegate(tid, true) { return None; }
     if child.fs_base != 0 { let _ = e::set_tls(tid, child.fs_base); }
