@@ -5840,6 +5840,15 @@ fn main() -> ! {
         }
         let ttf0 = if stats_enabled() { mono_ns() } else { 0 };
         let mut wregs = tf_load(&procs[pi]);
+        if stats_enabled() && procs[pi].pid == 7 {
+            static mut N10: u32 = 0;
+            unsafe { if N10 < 30 { N10 += 1;
+                console(b"[lsrv] p7 event kind="); putn(kind); console(b" v1="); hex(w[1]);
+                console(b" fip="); hex(w[2]);
+                console(b" rip="); hex(wregs[R_RIP]); console(b" rsp="); hex(wregs[R_RSP]);
+                console(b" rax="); hex(wregs[R_RAX]); console(b"\n");
+            } }
+        }
         if is_ud2_syscall {
             // #UD traps with RIP at the `ud2`; skip the 2-byte instruction so
             // the guest resumes after the original `syscall`.
