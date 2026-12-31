@@ -346,10 +346,14 @@ int main(int argc, char **argv) {
         if (!ready_printed) {
           int df = open("/tmp/demo.out", O_RDONLY);
           if (df >= 0) {
-            char db[4096]; ssize_t dn = pread(df, db, sizeof db - 1, 0); close(df);
+            char db[8192]; ssize_t dn = pread(df, db, sizeof db - 1, 0); close(df);
             if (dn > 0) {
               db[dn] = 0;
-              if (strstr(db, "KEEP_READY")) {
+              /* Accept both the full "WL_KEEP_READY" and the tail "READY out="
+               * (observed in mangowm: the leading bytes of some demo.out writes
+               * can be missing, leaving "READY out=..." instead of
+               * "WL_KEEP_READY out=..."). */
+              if (strstr(db, "KEEP_READY") || strstr(db, "READY out=")) {
                 printf("XLAUNCH_KEEP_READY z=%s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?");
                 fflush(stdout);
                 ready_printed = 1;
