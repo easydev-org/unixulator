@@ -4281,6 +4281,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         59 => { // execve
             let path = gread_cstr(p, a[0], 256);
+            if stats_enabled() { console(b"[lsrv] execve pid="); putn(p.pid as u64); console(b" path="); console(&path); console(b"\n"); }
             let mut argv: Vec<Vec<u8>> = Vec::new();
             if a[1] != 0 {
                 for i in 0..64u64 {
@@ -4305,6 +4306,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // load ELF, build stack, restart the TCB at the new entry.
             match exec_into_env(p, &path, &argv, &envp_g) {
                 Ok((entry, rsp)) => {
+                    if stats_enabled() { console(b"[lsrv] exec_ok pid="); putn(p.pid as u64); console(b" entry="); hex(entry); console(b" rsp="); hex(rsp); console(b"\n"); }
                     // POSIX execve: close every fd marked O_CLOEXEC (FD_CLOEXEC
                     // is stored as flag 0x80000 in Fd::flags). Without this a
                     // forked child that execs keeps the parent private
@@ -4326,7 +4328,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // the caller (outer loop) will write back w and resume
                     ret = 0;
                 }
-                Err(e) => { ret = e; }
+                Err(e) => { if stats_enabled() { console(b"[lsrv] exec_err pid="); putn(p.pid as u64); console(b" e="); putn((-e) as u64); console(b"\n"); } ret = e; }
             }
         }
         60 | 231 => { // exit / exit_group
@@ -5726,6 +5728,29 @@ fn main() -> ! {
             }
             if !ok {
                 let mut rw = tf_load(&procs[pi]);
+                if stats_enabled() {
+                console(b"[lsrv] faultraw kind="); putn(w[0]); console(b" v1="); hex(w[1]);
+                console(b" fip="); hex(w[2]); console(b" err="); hex(w[3]);
+                console(b" pid="); putn(procs[pi].pid);
+                console(b" rip="); hex(rw[R_RIP]); console(b" rsp="); hex(rw[R_RSP]);
+                console(b" rax="); hex(rw[R_RAX]); console(b" rdi="); hex(rw[R_RDI]);
+                console(b" rsi="); hex(rw[R_RSI]); console(b" rdx="); hex(rw[R_RDX]);
+                console(b" rcx="); hex(rw[R_RCX]); console(b" rbx="); hex(rw[R_RBX]);
+                console(b" rbp="); hex(rw[R_RBP]); console(b" r8="); hex(rw[R_R8]);
+                console(b" r9="); hex(rw[R_R9]); console(b" r10="); hex(rw[R_R10]);
+                console(b" r11="); hex(rw[R_R11]); console(b" r12="); hex(rw[R_R12]);
+                console(b" r13="); hex(rw[R_R13]); console(b" r14="); hex(rw[R_R14]);
+                console(b" r15="); hex(rw[R_R15]); console(b" rfl="); hex(rw[R_RFLAGS]);
+                unsafe {
+                    if let Some(m) = ST_LAST_NRS.as_ref() {
+                        if let Some(v) = m.get(&procs[pi].pid) {
+                            console(b" lastnrs=");
+                            for n in v.iter() { putn(*n); console(b","); }
+                        }
+                    }
+                }
+                console(b"\n");
+                }
                 let fpc = rw[R_RIP];
                 let frsp = rw[R_RSP];
                 console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" prog="); console(&procs[pi].argv0); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp);
@@ -7279,6 +7304,21 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     if !e::set_delegate(tid, true) { return None; }
     if child.fs_base != 0 { let _ = e::set_tls(tid, child.fs_base); }
     if !e::start_task(tid) { return None; }
+    if stats_enabled() {
+        static mut FDBG: u32 = 0;
+        unsafe {
+            if FDBG < 12 {
+                FDBG += 1;
+                console(b"[lsrv] fork child pid="); putn(pid as u64);
+                console(b" tid="); putn(tid as u64);
+                console(b" rip="); hex(w[R_RIP]);
+                console(b" rsp="); hex(w[R_RSP]);
+                console(b" fs="); hex(child.fs_base);
+                console(b" parent="); putn(parent.pid as u64);
+                console(b"\n");
+            }
+        }
+    }
     Some(child)
 }
 
