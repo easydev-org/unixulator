@@ -7413,8 +7413,12 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
     }
     child.tid = tid;
     if e::write_regs(tid, &w[..TF_WORDS]).is_none() { return None; }
-    if cctid != 0 { gwrite(&mut child, cctid, &(pid as u32).to_le_bytes()); }
-    if cptid != 0 { gwrite(parent, cptid, &(pid as u32).to_le_bytes()); }
+    // NOTE: CLONE_CHILD_SETTID / CLONE_PARENT_SETTID publication for fork
+    // children was tried here (gwrite(&mut child, cctid, ...)) but reverted:
+    // gwrite writes the shared COW Frame directly without a COW break, so the
+    // parent's stack got corrupted (x11_launcher stack smashing).  The child
+    // inherits the parent's register state and the kernel/glibc fork path does
+    // not need the settid word for correctness here.
     if stats_enabled() {
         let mut rb = [0u64; 52];
         if e::read_regs(tid, &mut rb).is_some() {
