@@ -1,0 +1,7 @@
+probes/eventfd_sem.c: In function 'main':
+probes/eventfd_sem.c:18:5: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   18 |     write(s, &w, 8);
+      |     ^~~~~~~~~~~~~~~
+probes/eventfd_sem.c:19:12: warning: ignoring return value of 'read' declared with attribute 'warn_unused_result' [-Wunused-result]
+   19 |     v = 0; read(s, &v, 8);
+      |            ^~~~~~~~~~~~~~

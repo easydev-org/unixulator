@@ -1,0 +1,17 @@
+stat size=144 off_st_mode=24 off_st_size=48 off_st_mtim=88
+statx size=256
+iovec 16 0
+epoll_event 12 4
+itimerspec 32 16
+signalfd_siginfo 128
+msghdr 56 16 32
+cmsghdr 16
+utsname 390
+sigaction 152 136
+sigset_t 128
+termios 60
+pollfd 8
+timespec 16
+futex_wait_op=0 requeue_op=3 wake_op=1
+tfd_abstime=1 tfd_nonblock=2048
+shm constants: 4096 8192

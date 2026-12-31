@@ -1,0 +1,5 @@
+pair=0
+empty_nonblock=1
+recv_n=2 msg=hi
+send_fd=1
+recv_fd_n=1 got_fd=1 write_ok=1

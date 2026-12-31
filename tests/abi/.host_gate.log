@@ -1,0 +1,2 @@
+host gate: extern_c=0 asm_syscall=0 dlopen=0 proc_self=0 std_fs=0 std_process=0 std_thread=0 std_net=0 c_payload=0
+HOST_GATE_PASS

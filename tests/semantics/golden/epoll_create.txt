@@ -1,0 +1,2 @@
+epoll_create213 fd>=0=1
+epoll_ctl_add_stdin=-1

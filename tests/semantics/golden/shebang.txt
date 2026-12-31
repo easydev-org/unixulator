@@ -1,0 +1,2 @@
+shebang_out=SHEBANG_OK:arg1
+exit=0

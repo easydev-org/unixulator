@@ -1,0 +1,8 @@
+add=0
+idle_wait=0
+lt_wait=1 data=1234
+after_drain=0
+et_first=1
+et_second_no_rearm=0
+hup_after_close_write=1 revents_hup=1
+ebadf=-1

@@ -151,6 +151,47 @@ fn st() -> &'static mut State {
     }
 }
 
+/// Capability-slot recycling.
+///
+/// `easy_svc::caps::alloc_slot` is a monotonic counter that never reuses a
+/// deleted slot; the guest pager allocates one dup Frame cap per mapped page
+/// and deletes it on unmap/exit, so a long-lived desktop session walks the
+/// slot counter past the root CNode's radix (2^20 = 1M slots) and
+/// CNode_Copy starts failing with FailedLookup. Keep a free list of deleted
+/// slots and hand them out first.
+static mut FREE_SLOTS: Option<Vec<u64>> = None;
+fn free_slots() -> &'static mut Vec<u64> {
+    unsafe { if FREE_SLOTS.is_none() { FREE_SLOTS = Some(Vec::new()); } FREE_SLOTS.as_mut().unwrap() }
+}
+/// Slot 128 is `easyrt::safe::RECV_SLOT`: easy-alloc (coreland) installs the
+/// memmgr child-untyped capability there when growing the server heap. Keep it
+/// free so the heap can grow (coreland's easy_svc::ipc::RECV_SLOT is 4095, but
+/// the kernel's easyrt::safe::RECV_SLOT constant is still 128).
+const RESERVED_HEAP_RECV_SLOT: u64 = 128;
+pub fn slot_alloc() -> u64 {
+    let fl = free_slots();
+    while let Some(s) = fl.pop() {
+        if s == easy_svc::ipc::RECV_SLOT || s == RESERVED_HEAP_RECV_SLOT { continue; }
+        if unsafe { rt::debug_cap_identify(s) } == 0 { return s; }
+    }
+    loop {
+        let s = unsafe { caps::alloc_slot() };
+        if s == RESERVED_HEAP_RECV_SLOT { continue; }
+        return s;
+    }
+}
+/// Delete the capability in `slot` and return the slot to the free list.
+pub fn slot_free(slot: u64) {
+    if slot == 0 { return; }
+    let _ = unsafe { rt::cnode_delete(slot, rt::ROOT_DEPTH as u64) };
+    if slot == easy_svc::ipc::RECV_SLOT || slot == RESERVED_HEAP_RECV_SLOT { return; }
+    // Slots below DYNAMIC_SLOT_BASE are the seL4 initial caps / init-granted
+    // capabilities and must never be recycled.
+    if slot < easy_svc::caps::DYNAMIC_SLOT_BASE { return; }
+    let fl = free_slots();
+    if fl.len() < 1 << 19 { fl.push(slot); }
+}
+
 /// Discover the startup-page capabilities granted by init.  Called once at
 /// the top of main() before any other compat call.
 pub fn compat_init() {
@@ -231,9 +272,33 @@ pub fn compat_init() {
     // chunks (32 MiB each for a 512 MiB pool), then releasing them returns the
     // memory to the free list for the rest of the session.
     {
+        // Configurable heap pre-grow (P2.1): LSRV_HEAP_MB (default 192 MiB).
+        // The old hard-coded 192 MiB hurt small guests and exhausted leases on
+        // big ones; the target is env-tunable and bounded by grow_bytes().
+        let target_mb: u64 = {
+            let mut v: u64 = 192;
+            // env is on the startup page: search the startup env strings
+            let mut i = 0usize;
+            let mut buf = [0u8; 64];
+            while i < 64 {
+                let n = startup_env(i, &mut buf);
+                if n == 0 { break; }
+                let e = &buf[..n];
+                if let Some(rest) = e.strip_prefix(b"LSRV_HEAP_MB=") {
+                    let mut x: u64 = 0;
+                    let mut ok = false;
+                    for &c in rest { if c.is_ascii_digit() { x = x * 10 + (c - b'0') as u64; ok = true; } else { break; } }
+                    if ok && x >= 16 { v = x; }
+                    break;
+                }
+                i += 1;
+            }
+            v
+        };
+        let target = target_mb * 1024 * 1024;
         let mut hold: Vec<Vec<u8>> = Vec::new();
-        for _ in 0..4 {
-            if easy_alloc::grow_bytes() >= 64 * 1024 * 1024 { break; }
+        for _ in 0..16 {
+            if easy_alloc::grow_bytes() >= target as usize { break; }
             let mut v: Vec<u8> = Vec::new();
             if v.try_reserve_exact(16 * 1024 * 1024).is_err() { break; }
             hold.push(v);
@@ -246,6 +311,12 @@ pub fn compat_init() {
     // Replace our root CNode with a larger one we retype from our own RAM
     // untyped, moving every existing capability across and reconfiguring our
     // TCB's CSpace root (seL4 TCB_Configure). All CPtrs keep their slot indices.
+    // Keep slot 128 free: easy-alloc (coreland) installs the memmgr
+    // child-untyped cap at easyrt::safe::RECV_SLOT == 128 when growing the
+    // server heap. easy-svc's slot allocator starts at 64 and would otherwise
+    // hand out 128 for a Frame cap (observed: heap growth then fails and
+    // linuxserver panics on a large desktop like enlightenment).
+    unsafe { caps::bump_slot_allocator(129); }
     upgrade_root_cnode();
 }
 
@@ -256,9 +327,9 @@ pub fn compat_init() {
 /// switch via a saved capability to the old root CNode.
 fn upgrade_root_cnode() {
     let ut = ut();
-    let big_slot = unsafe { caps::alloc_slot() }; // big CNode object cap
-    let g_slot = unsafe { caps::alloc_slot() };   // guarded view of big (in old root)
-    let h_slot = unsafe { caps::alloc_slot() };   // saved old root cap (in big)
+    let big_slot = unsafe { slot_alloc() }; // big CNode object cap
+    let g_slot = unsafe { slot_alloc() };   // guarded view of big (in old root)
+    let h_slot = unsafe { slot_alloc() };   // saved old root cap (in big)
     let mut rbits = 0u64;
     // The guest pager keeps one dup Frame cap per mapped guest page (and
     // fcache pages are mapped into every process that loads the library), so
@@ -328,32 +399,14 @@ pub unsafe fn slice_at_mut(va: usize, len: usize) -> &'static mut [u8] {
     core::slice::from_raw_parts_mut(va as *mut u8, len)
 }
 
-#[cfg(target_arch = "riscv64")]
-const CLOCK_VA: u64 = 0x23_0000_0000;
-#[cfg(not(target_arch = "riscv64"))]
-const CLOCK_VA: u64 = 0x80_2000_0000;
+pub fn counter_hz() -> u64 { rt::clock::counter_hz() }
 
 pub fn clock_ns() -> u64 {
-    let base = unsafe { core::ptr::read_volatile((CLOCK_VA + 56) as *const u64) };
-    let c_ts = unsafe { core::ptr::read_volatile((CLOCK_VA + 40) as *const u64) };
-    let hz = unsafe { core::ptr::read_volatile((CLOCK_VA + 48) as *const u64) };
-    #[cfg(target_arch = "x86_64")]
-    let now = {
-        let lo: u32; let hi: u32;
-        unsafe { core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack)); }
-        ((hi as u64) << 32) | lo as u64
-    };
-    #[cfg(target_arch = "aarch64")]
-    let now = {
-        let v: u64;
-        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack)); }
-        v
-    };
-    #[cfg(target_arch = "riscv64")]
-    let now = 0u64;
-    if hz != 0 && c_ts != 0 && now >= c_ts {
-        base.wrapping_add((now - c_ts).saturating_mul(1_000_000_000) / hz)
-    } else { base }
+    // Design D (seL4-style user-space time): the kernel no longer maps a
+    // shared clock page; time is the hardware counter (rdtsc / CNTVCT_EL0 /
+    // rdtime) converted with the platform frequency (CTR_HZ startup env or
+    // BootInfo X86_TSC_FREQ), as implemented by easyrt::clock.
+    rt::clock::now_ns()
 }
 
 /// Legacy sleep in 100 Hz ticks (busy-yield until the clock advances).
@@ -403,14 +456,14 @@ pub fn cap_delete(slot: usize) -> u64 {
     // free_user_space pass; the per-mapping duplicate Frame caps are dropped
     // afterwards (their finalise then sees no live VSpace and skips the
     // per-page Page_Unmap/TLB shootdown).
-    let _ = unsafe { rt::cnode_delete(vs, rt::ROOT_DEPTH as u64) };
+    let _ = unsafe { slot_free(vs) };
     let t1 = if t0 != 0 { crate::mono_ns_pub() } else { 0 };
     let s = st();
     let keys: Vec<(u64, u64)> = s.vmaps.keys().filter(|&&(v, _)| v == vs).copied().collect();
     let nk = keys.len() as u64;
     for k in keys {
         if let Some((dup, _)) = s.vmaps.remove(&k) {
-            unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+            unsafe { let _ = slot_free(dup); }
         }
     }
     let t2 = if t0 != 0 { crate::mono_ns_pub() } else { 0 };
@@ -440,10 +493,10 @@ pub fn adopt_recv_cap() -> Option<u64> {
     let src = easy_svc::ipc::RECV_SLOT;
     unsafe {
         if rt::debug_cap_identify(src) == 0 { return None; }
-        let dest = caps::alloc_slot();
+        let dest = slot_alloc();
         rt::cnode_copy(dest, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, src, rt::ROOT_DEPTH as u64,
                        rt::CAP_ALL_RIGHTS, rt::SELF_CNODE).ok()?;
-        let _ = rt::cnode_delete(src, rt::ROOT_DEPTH as u64);
+        let _ = slot_free(src);
         Some(dest)
     }
 }
@@ -475,7 +528,7 @@ pub fn display_init() -> bool {
         let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
         let va = ARENA_VA + (i as u64) * FRAME_SIZE_2M;
         if unsafe { frame_map_any(arena, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
-            unsafe { let _ = rt::cnode_delete(arena, rt::ROOT_DEPTH as u64); }
+            unsafe { let _ = slot_free(arena); }
             return false;
         }
         s.fb_arena_slots.push(arena);
@@ -535,7 +588,7 @@ pub fn net_frame() -> Option<(u64, u64)> {
     if s.net_frame != 0 { return Some((s.net_frame, s.net_frame_va)); }
     let slot = unsafe { create_frame_any().ok()? };
     if unsafe { frame_map_any(slot, rt::SELF_VSPACE, NET_FRAME_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
-        unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
+        unsafe { let _ = slot_free(slot); }
         return None;
     }
     s.net_frame = slot;
@@ -572,7 +625,7 @@ fn memmgr_get_untyped(pages: u64) -> Option<u64> {
 /// form of that mechanism; slot allocation itself stays with easy-svc
 /// (`caps::alloc_slot`), which skips occupied slots.
 fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
-    let slot = unsafe { caps::alloc_slot() };
+    let slot = unsafe { slot_alloc() };
     let mut last = rt::Error::NotEnoughMemory;
     for attempt in 0..2 {
         for u in uts() {
@@ -584,7 +637,7 @@ fn create_any(ty: u64, bits: u64) -> Result<u64, rt::Error> {
         }
         if attempt == 0 && memmgr_get_untyped(4096).is_none() { break; }
     }
-    let _ = unsafe { caps::delete(slot) };
+    let _ = unsafe { slot_free(slot) };
     Err(last)
 }
 
@@ -631,7 +684,7 @@ fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs: u64) -
                     Ok(pt) => {
                         let label = pt_map_label(level);
                         if unsafe { rt::invoke(pt, label, &[vaddr, 0], &[vspace]) }.is_err() {
-                            let _ = unsafe { caps::delete(pt) };
+                            let _ = unsafe { slot_free(pt) };
                         }
                     }
                     Err(_) => return last,
@@ -665,7 +718,7 @@ fn create_vspace_any() -> Option<u64> {
     let (ty, bits) = vspace_root_type();
     let v = create_any(ty, bits).ok()?;
     if unsafe { caps::assign_asid(v) }.is_err() {
-        let _ = unsafe { caps::delete(v) };
+        let _ = unsafe { slot_free(v) };
         return None;
     }
     Some(v)
@@ -684,7 +737,7 @@ pub fn untyped_create(_pages: u64) -> Option<usize> { Some(ut() as usize) }
 /// seL4 has no VSPACE_SPLIT to break them on fork/COW (phase B).
 pub fn untyped_retype_frame_sized(_untyped: usize, _off: u64, size: u64) -> Option<usize> {
     if size != FRAME_SIZE_4K { return None; }
-    let slot = unsafe { caps::alloc_slot() };
+    let slot = unsafe { slot_alloc() };
     if unsafe { retype_n(ty_4k(), 12, slot, 1) } { Some(slot as usize) } else { None }
 }
 
@@ -709,7 +762,7 @@ fn rights_word(rights: u8) -> u64 {
 }
 
 fn dup_frame_cap(frame: u64) -> Option<u64> {
-    let dest = unsafe { caps::alloc_slot() };
+    let dest = unsafe { slot_alloc() };
     unsafe {
         rt::cnode_copy(dest, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, frame, rt::ROOT_DEPTH as u64,
                        rt::CAP_ALL_RIGHTS, rt::SELF_CNODE).ok()?;
@@ -731,13 +784,13 @@ pub fn vspace_map_rights(vspace_slot: usize, frame_slot: usize, va: u64, rights:
         }
         unsafe {
             let _ = rt::frame_unmap(dup);
-            let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+            let _ = slot_free(dup);
         }
         s.vmaps.remove(&(vs, va));
     }
     let dup = match dup_frame_cap(fr) { Some(d) => d, None => return false };
     if unsafe { frame_map_any(dup, vs, va, rights_word(rights), 0) }.is_err() {
-        unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+        unsafe { let _ = slot_free(dup); }
         return false;
     }
     s.vmaps.insert((vs, va), (dup, fr));
@@ -786,7 +839,7 @@ pub fn vspace_unmap_va(vspace_slot: usize, va: u64) -> bool {
     if let Some((dup, _)) = st().vmaps.remove(&(vs, va)) {
         unsafe {
             let _ = rt::frame_unmap(dup);
-            let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+            let _ = slot_free(dup);
         }
         return true;
     }
@@ -813,7 +866,7 @@ fn self_map(frame: u64) -> Option<usize> {
     let va = s.self_va_next;
     let dup = dup_frame_cap(frame)?;
     if unsafe { frame_map_any(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
-        unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+        unsafe { let _ = slot_free(dup); }
         return None;
     }
     s.self_va_next = va + 0x1000;
@@ -825,7 +878,7 @@ pub fn unmap_frame(frame_slot: usize) -> u64 {
     if let Some((_va, dup)) = s.self_maps.remove(&(frame_slot as u64)) {
         unsafe {
             let _ = rt::frame_unmap(dup);
-            let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+            let _ = slot_free(dup);
         }
         return 1;
     }
@@ -857,15 +910,15 @@ pub fn region_create_scatter(pages: u64) -> Option<usize> {
     #[cfg(target_arch = "riscv64")] let ty = rt::OT_RISCV_MEGA_PAGE;
     let mut slots: Vec<u64> = Vec::new();
     for i in 0..n2m {
-        let slot = unsafe { caps::alloc_slot() };
+        let slot = unsafe { slot_alloc() };
         if !unsafe { retype_n(ty, 21, slot, 1) } {
-            unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
-            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            unsafe { let _ = slot_free(slot); }
+            for c in slots { unsafe { let _ = slot_free(c); } }
             return region_create_4k(pages, va_base);
         }
         if unsafe { frame_map_any(slot, rt::SELF_VSPACE, va_base + i * 0x20_0000, rt::CAP_READ_WRITE, 0) }.is_err() {
-            unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
-            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            unsafe { let _ = slot_free(slot); }
+            for c in slots { unsafe { let _ = slot_free(c); } }
             return region_create_4k(pages, va_base);
         }
         slots.push(slot);
@@ -881,14 +934,14 @@ fn region_create_4k(pages: u64, va_base: u64) -> Option<usize> {
     let s = st();
     let mut slots: Vec<u64> = Vec::new();
     for i in 0..pages {
-        let slot = unsafe { caps::alloc_slot() };
+        let slot = unsafe { slot_alloc() };
         if !unsafe { retype_n(ty_4k(), 12, slot, 1) } {
-            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            for c in slots { unsafe { let _ = slot_free(c); } }
             return None;
         }
         if unsafe { frame_map_any(slot, rt::SELF_VSPACE, va_base + i * 0x1000, rt::CAP_READ_WRITE, 0) }.is_err() {
-            unsafe { let _ = rt::cnode_delete(slot, rt::ROOT_DEPTH as u64); }
-            for c in slots { unsafe { let _ = rt::cnode_delete(c, rt::ROOT_DEPTH as u64); } }
+            unsafe { let _ = slot_free(slot); }
+            for c in slots { unsafe { let _ = slot_free(c); } }
             return None;
         }
         slots.push(slot);
@@ -924,7 +977,7 @@ pub fn create_task_in_vspace(vspace_slot: usize, entry: u64, stack_top: u64, arg
         // the original goes into TCB_Configure as the buffer capability).
         if let Some(dup) = dup_frame_cap(ipc_frame) {
             if frame_map_any(dup, vspace_slot as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0).is_err() {
-                let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64);
+                let _ = slot_free(dup);
                 return None;
             }
         }
@@ -971,7 +1024,7 @@ pub fn set_fault_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
     let auth = rt::safe::Tcb::self_tcb();
     let mut minted = 0u64;
     if let Some(ep) = ep_slot {
-        let dest = unsafe { caps::alloc_slot() };
+        let dest = unsafe { slot_alloc() };
         let root = rt::safe::CNode::root_borrowed();
         if root.mint_into(dest, ep as u64, rt::safe::Rights::ALL, rec.tid).is_err() {
             return false;
@@ -987,14 +1040,14 @@ pub fn set_fault_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
     let fault_ep = if minted != 0 {
         match rt::safe::Endpoint::borrow_slot(minted) {
             Ok(e) => Some(e),
-            Err(_) => { let _ = unsafe { caps::delete(minted) }; return false; }
+            Err(_) => { let _ = unsafe { slot_free(minted) }; return false; }
         }
     } else { None };
     if tcb.set_fault_endpoint(&auth, &sc, TASK_PRIO, TASK_PRIO, fault_ep.as_ref()).is_err() {
-        if minted != 0 { let _ = unsafe { caps::delete(minted) }; }
+        if minted != 0 { let _ = unsafe { slot_free(minted) }; }
         return false;
     }
-    if rec.fault_cap != 0 { let _ = unsafe { caps::delete(rec.fault_cap) }; }
+    if rec.fault_cap != 0 { let _ = unsafe { slot_free(rec.fault_cap) }; }
     st().tasks[idx].fault_cap = minted;
     true
 }
@@ -1013,11 +1066,11 @@ pub fn task_kill(tid: usize) -> bool {
     let rec = st().tasks.remove(idx);
     unsafe {
         let _ = rt::tcb_suspend(rec.tcb);
-        let _ = rt::cnode_delete(rec.tcb, rt::ROOT_DEPTH as u64);
-        let _ = rt::cnode_delete(rec.cnode, rt::ROOT_DEPTH as u64);
-        let _ = rt::cnode_delete(rec.ipc_frame, rt::ROOT_DEPTH as u64);
-        let _ = rt::cnode_delete(rec.sc, rt::ROOT_DEPTH as u64);
-        if rec.fault_cap != 0 { let _ = rt::cnode_delete(rec.fault_cap, rt::ROOT_DEPTH as u64); }
+        let _ = slot_free(rec.tcb);
+        let _ = slot_free(rec.cnode);
+        let _ = slot_free(rec.ipc_frame);
+        let _ = slot_free(rec.sc);
+        if rec.fault_cap != 0 { let _ = slot_free(rec.fault_cap); }
     }
     true
 }
@@ -1032,7 +1085,7 @@ pub fn task_replace_vspace(tid: usize, new_vspace: usize) -> bool {
     let rec = st().tasks[idx];
     let dup = match dup_frame_cap(rec.ipc_frame) { Some(d) => d, None => return false };
     if unsafe { frame_map_any(dup, new_vspace as u64, GUEST_IPC_BUF_VA, rt::CAP_READ_WRITE, 0) }.is_err() {
-        unsafe { let _ = rt::cnode_delete(dup, rt::ROOT_DEPTH as u64); }
+        unsafe { let _ = slot_free(dup); }
         return false;
     }
     let cspace_data = (0x000f_ffff_ffff_ffffu64 << 6) | 52;

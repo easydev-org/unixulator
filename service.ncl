@@ -9,12 +9,15 @@
 #   5 IF_INPUT (virtio-input: evdev events)
 #   6 IF_NET_REQ (netstack: TCP sockets)
 #   7 RAM untyped #2 (28 bits = 256 MiB)
-let base = {
+#   8 RAM untyped #3 (28 bits = 256 MiB, page-table untyped for easy-alloc)
+#   9 IF_MEMMGR (memmgr: heap growth child untypeds)
+let lib = import "/home/easy-os-userland/src/easy-os-coreland/easy-nickel/service-lib.ncl" in
+lib.mkService {
   name = "linuxserver",
   version = "0.1.0",
   kind = "server",
   provides = [],
-  requires = [
+  requires_of = fun _opts => [
     { kind = "own_ep" },
     { kind = "own_reply" },
     { kind = "interface", kind_id = 2 },
@@ -23,16 +26,7 @@ let base = {
     { kind = "interface", kind_id = 9 },
     { kind = "interface", kind_id = 4 },
     { kind = "untyped", bits = 28 },
+    { kind = "untyped", bits = 28 },
+    { kind = "interface", kind_id = 21 },
   ],
-  deps = [],
-  flags = [],
-  env = [],
-  argv = [],
-  restart = "on_fault",
-  sc_budget = 0,
-  sc_period = 0,
-  priority = 0,
-  enabled = true,
-  options = {},
-} in
-base & { apply = fun ov => base & ov }
+}

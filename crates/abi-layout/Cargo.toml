@@ -1,0 +1,6 @@
+[package]
+name = "ux-abi-layout"
+version = "0.1.0"
+edition = "2021"
+description = "Linux x86_64 kernel-ABI constants for linuxserver (verified by tests/abi gates)"
+license = "Apache-2.0"

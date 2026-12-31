@@ -1,4 +1,3 @@
-// vfs.rs — pluggable VFS for linuxserver: read-only lower (imagefs FsSession or
 // the legacy compile-time embedded rootfs) + in-memory writable upper overlay.
 //
 // Part of easy-cube (easy-os-cube). Included from main.rs.
@@ -11,25 +10,26 @@
 // STAT word: kind in bits 60..61 (0 file, 1 dir, 2 symlink), bit 62 = dir
 // (easyrt compatibility), size in bits 0..55.
 
+use crate::*;
 use alloc::collections::BTreeSet;
 
-const KIND_FILE: u8 = 0;
-const KIND_DIR: u8 = 1;
-const KIND_SYMLINK: u8 = 2;
+pub const KIND_FILE: u8 = 0;
+pub const KIND_DIR: u8 = 1;
+pub const KIND_SYMLINK: u8 = 2;
 
-const OP_READDIR: u32 = 0x59;
-const OP_READLINK: u32 = 0x5A;
+pub const OP_READDIR: u32 = 0x59;
+pub const OP_READLINK: u32 = 0x5A;
 
 /// Thin adapter over the canonical `easy_svc::fs::FsClient` (phase A): the
 /// session frame, wire layout and error envelope all live in easy-svc.
 /// The VFS lower layer is called through `&self` from the (single-threaded)
 /// server, so interior mutability is used to call `&mut self` client methods.
-struct FsClient { c: core::cell::UnsafeCell<easy_svc::fs::FsClient> }
+pub struct FsClient { c: core::cell::UnsafeCell<easy_svc::fs::FsClient> }
 
-fn vfs_err(code: u32) -> i64 { -(code as i64) }
+pub fn vfs_err(code: u32) -> i64 { -(code as i64) }
 
 impl FsClient {
-    fn open(open_ep: u64, root: &[u8]) -> Option<FsClient> {
+    pub fn open(open_ep: u64, root: &[u8]) -> Option<FsClient> {
         // 2 MiB FsClient frame (issue #8/#13): FsSession keeps the server-side
         // mapping persistent (issue #13), so a 64 KiB chunk travels in ONE
         // client->vfsd request instead of 17 x 3840-byte requests.
@@ -38,13 +38,13 @@ impl FsClient {
         Some(FsClient { c: core::cell::UnsafeCell::new(c) })
     }
     #[inline]
-    fn c(&self) -> &mut easy_svc::fs::FsClient { unsafe { &mut *self.c.get() } }
-    fn stat(&self, path: &[u8]) -> Result<(u8, u64), i64> {
+    pub fn c(&self) -> &mut easy_svc::fs::FsClient { unsafe { &mut *self.c.get() } }
+    pub fn stat(&self, path: &[u8]) -> Result<(u8, u64), i64> {
         let (k, sz) = self.c().stat(path).map_err(vfs_err)?;
         let k = if k == 1 { KIND_DIR } else { k };
         Ok((k, sz))
     }
-    fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
+    pub fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
         // Read through the 4 KiB FsClient frame (FsClient::read_at loops over
         // frame capacity internally). `open_large` (2 MiB frame, issue #8)
         // regressed enlightenment startup several-fold because each request
@@ -55,13 +55,13 @@ impl FsClient {
         out.truncate(n);
         Ok(out)
     }
-    fn read_at(&self, path: &[u8], off: u64, len: usize) -> Result<Vec<u8>, i64> {
+    pub fn read_at(&self, path: &[u8], off: u64, len: usize) -> Result<Vec<u8>, i64> {
         let mut out = alloc::vec![0u8; len];
         let n = self.c().read_at(path, off, &mut out).map_err(vfs_err)?;
         out.truncate(n);
         Ok(out)
     }
-    fn readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
+    pub fn readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
         let mut buf = alloc::vec![0u8; 8192];
         let n = self.c().readdir(path, &mut buf).map_err(vfs_err)?;
         let n = core::cmp::min(n, buf.len());
@@ -78,7 +78,7 @@ impl FsClient {
         }
         Ok(out)
     }
-    fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+    pub fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
         let mut buf = alloc::vec![0u8; 1024];
         let n = self.c().readlink(path, &mut buf).map_err(vfs_err)?;
         let n = core::cmp::min(n, buf.len());
@@ -86,35 +86,35 @@ impl FsClient {
     }
 }
 
-struct NodeEnt {
-    path: Vec<u8>,
-    kind: u8,
-    mode: u32,
-    data: Vec<u8>,
-    upper: bool,
+pub struct NodeEnt {
+    pub path: Vec<u8>,
+    pub kind: u8,
+    pub mode: u32,
+    pub data: Vec<u8>,
+    pub upper: bool,
     /// Lower-layer file not yet loaded into `data` (static Linux binaries and
     /// shared libraries are 1-50 MB each; loading them into the 64 MB heap on
     /// first open exhausts it). `lazy_size` is the lower file size; reads go
     /// straight to the fs server session, and the first write materialises.
-    lazy_size: u64,
+    pub lazy_size: u64,
 }
 
-enum Lower {
+pub enum Lower {
     None,
     Embedded(BTreeMap<Vec<u8>, (u8, Vec<u8>)>), // path -> (kind, data)
     Session(FsClient),
 }
 
-struct Vfs {
-    lower: Lower,
-    nodes: Vec<NodeEnt>,
-    idx: BTreeMap<Vec<u8>, usize>,
-    whiteout: BTreeSet<Vec<u8>>,
+pub struct Vfs {
+    pub lower: Lower,
+    pub nodes: Vec<NodeEnt>,
+    pub idx: BTreeMap<Vec<u8>, usize>,
+    pub whiteout: BTreeSet<Vec<u8>>,
 }
 
-static mut VFS: Option<Vfs> = None;
+pub static mut VFS: Option<Vfs> = None;
 
-fn vfs() -> &'static mut Vfs {
+pub fn vfs() -> &'static mut Vfs {
     unsafe { VFS.as_mut().unwrap() }
 }
 
@@ -126,18 +126,18 @@ fn vfs() -> &'static mut Vfs {
 // them do not exist; without a negative cache every probe becomes a
 // synchronous fs-session round-trip and cold start takes minutes.
 #[derive(Clone, Copy)]
-struct CachedStat { k: u8, sz: u64, err: i64 }
-static mut LOWER_STAT: Option<BTreeMap<Vec<u8>, CachedStat>> = None;
-static mut LOWER_READDIR: Option<BTreeMap<Vec<u8>, (i64, Vec<(u8, Vec<u8>)>)>> = None;
-static mut LOWER_READLINK: Option<BTreeMap<Vec<u8>, (i64, Vec<u8>)>> = None;
+pub struct CachedStat { k: u8, sz: u64, err: i64 }
+pub static mut LOWER_STAT: Option<BTreeMap<Vec<u8>, CachedStat>> = None;
+pub static mut LOWER_READDIR: Option<BTreeMap<Vec<u8>, (i64, Vec<(u8, Vec<u8>)>)>> = None;
+pub static mut LOWER_READLINK: Option<BTreeMap<Vec<u8>, (i64, Vec<u8>)>> = None;
 
-fn lower_stat_cache() -> &'static mut BTreeMap<Vec<u8>, CachedStat> {
+pub fn lower_stat_cache() -> &'static mut BTreeMap<Vec<u8>, CachedStat> {
     unsafe { if LOWER_STAT.is_none() { LOWER_STAT = Some(BTreeMap::new()); } LOWER_STAT.as_mut().unwrap() }
 }
-fn lower_readdir_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<(u8, Vec<u8>)>)> {
+pub fn lower_readdir_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<(u8, Vec<u8>)>)> {
     unsafe { if LOWER_READDIR.is_none() { LOWER_READDIR = Some(BTreeMap::new()); } LOWER_READDIR.as_mut().unwrap() }
 }
-fn lower_readlink_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<u8>)> {
+pub fn lower_readlink_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<u8>)> {
     unsafe { if LOWER_READLINK.is_none() { LOWER_READLINK = Some(BTreeMap::new()); } LOWER_READLINK.as_mut().unwrap() }
 }
 
@@ -145,24 +145,24 @@ fn lower_readlink_cache() -> &'static mut BTreeMap<Vec<u8>, (i64, Vec<u8>)> {
 /// are loaded page by page through `read_at`; caching 64 KiB-aligned chunks
 /// turns 16 fs-session round-trips into one. FIFO eviction bounds it to
 /// 96 chunks (6 MiB).
-const READ_CACHE_CHUNK: usize = 64 * 1024;
-const READ_CACHE_MAX: usize = 96;
-struct ReadChunk { path: Vec<u8>, chunk: u64, data: Vec<u8> }
-static mut READ_CACHE: Option<Vec<ReadChunk>> = None;
-static mut READ_CACHE_HEAD: usize = 0;
-fn read_cache() -> &'static mut Vec<ReadChunk> {
+pub const READ_CACHE_CHUNK: usize = 64 * 1024;
+pub const READ_CACHE_MAX: usize = 96;
+pub struct ReadChunk { path: Vec<u8>, chunk: u64, data: Vec<u8> }
+pub static mut READ_CACHE: Option<Vec<ReadChunk>> = None;
+pub static mut READ_CACHE_HEAD: usize = 0;
+pub fn read_cache() -> &'static mut Vec<ReadChunk> {
     unsafe { if READ_CACHE.is_none() { READ_CACHE = Some(Vec::new()); } READ_CACHE.as_mut().unwrap() }
 }
 /// Index of a cached chunk (None on miss). Avoids cloning the 64 KiB chunk
 /// just to test for presence (the caller copies the wanted slice directly).
-fn read_cache_find(path: &[u8], chunk: u64) -> Option<usize> {
+pub fn read_cache_find(path: &[u8], chunk: u64) -> Option<usize> {
     let c = read_cache();
     for (i, e) in c.iter().enumerate() {
         if e.chunk == chunk && e.path.as_slice() == path { return Some(i); }
     }
     None
 }
-fn read_cache_put(path: &[u8], chunk: u64, data: Vec<u8>) {
+pub fn read_cache_put(path: &[u8], chunk: u64, data: Vec<u8>) {
     let c = read_cache();
     if c.len() >= READ_CACHE_MAX {
         unsafe {
@@ -175,7 +175,7 @@ fn read_cache_put(path: &[u8], chunk: u64, data: Vec<u8>) {
     }
 }
 
-fn path_parent(path: &[u8]) -> Vec<u8> {
+pub fn path_parent(path: &[u8]) -> Vec<u8> {
     if path.len() <= 1 { return b"/".to_vec(); }
     match path.iter().rposition(|&c| c == b'/') {
         Some(0) | None => b"/".to_vec(),
@@ -183,7 +183,7 @@ fn path_parent(path: &[u8]) -> Vec<u8> {
     }
 }
 
-fn path_join(dir: &[u8], name: &[u8]) -> Vec<u8> {
+pub fn path_join(dir: &[u8], name: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(dir.len() + 1 + name.len());
     if dir == b"/" {
         v.push(b'/');
@@ -196,7 +196,7 @@ fn path_join(dir: &[u8], name: &[u8]) -> Vec<u8> {
 }
 
 /// Normalize an absolute path (no symlink resolution): collapse `//`, `.`, `..`.
-fn norm_path(cwd: &[u8], p: &[u8]) -> Vec<u8> {
+pub fn norm_path(cwd: &[u8], p: &[u8]) -> Vec<u8> {
     let mut comps: Vec<&[u8]> = Vec::new();
     let start: &[u8] = if !p.is_empty() && p[0] == b'/' { p } else {
         // join cwd + p in a temp buffer is avoided by iterating twice
@@ -219,7 +219,7 @@ fn norm_path(cwd: &[u8], p: &[u8]) -> Vec<u8> {
 }
 
 impl Vfs {
-    fn new(lower: Lower, embedded_files: &[(&[u8], &[u8])], embedded_dirs: &[&[u8]]) -> Vfs {
+    pub fn new(lower: Lower, embedded_files: &[(&[u8], &[u8])], embedded_dirs: &[&[u8]]) -> Vfs {
         let mut v = Vfs { lower, nodes: Vec::new(), idx: BTreeMap::new(), whiteout: BTreeSet::new() };
         // Embedded fallback rootfs: populate lower map plus implicit parent dirs.
         if let Lower::Embedded(ref mut m) = v.lower {
@@ -246,7 +246,7 @@ impl Vfs {
         }
         v
     }
-    fn lower_stat(&self, path: &[u8]) -> Result<(u8, u64), i64> {
+    pub fn lower_stat(&self, path: &[u8]) -> Result<(u8, u64), i64> {
         if self.whiteout.contains(path) { return Err(-2); }
         match &self.lower {
             Lower::None => Err(-2),
@@ -273,7 +273,7 @@ impl Vfs {
             }
         }
     }
-    fn lower_read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
+    pub fn lower_read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
         match &self.lower {
             Lower::None => Err(-2),
             Lower::Embedded(m) => match m.get(path) {
@@ -286,7 +286,7 @@ impl Vfs {
             Lower::Session(c) => c.read(path, size),
         }
     }
-    fn lower_readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
+    pub fn lower_readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
         match &self.lower {
             Lower::None => Err(-2),
             Lower::Embedded(m) => {
@@ -320,7 +320,7 @@ impl Vfs {
             }
         }
     }
-    fn lower_readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
+    pub fn lower_readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
         match &self.lower {
             Lower::None => Err(-22),
             Lower::Embedded(m) => match m.get(path) {
@@ -345,7 +345,7 @@ impl Vfs {
     }
 
     /// Raw lstat: upper (idx) wins, then lower (unless whited out).
-    fn lstat(&self, path: &[u8]) -> Result<(u8, u64, u32), i64> {
+    pub fn lstat(&self, path: &[u8]) -> Result<(u8, u64, u32), i64> {
         if let Some(&i) = self.idx.get(path) {
             let n = &self.nodes[i];
             let sz = if n.kind == KIND_FILE { if n.lazy_size != 0 { n.lazy_size } else { n.data.len() as u64 } }
@@ -360,7 +360,7 @@ impl Vfs {
         };
         Ok((k, sz, mode))
     }
-    fn readlink_raw(&mut self, path: &[u8]) -> Result<Vec<u8>, i64> {
+    pub fn readlink_raw(&mut self, path: &[u8]) -> Result<Vec<u8>, i64> {
         if let Some(&i) = self.idx.get(path) {
             let n = &self.nodes[i];
             if n.kind != KIND_SYMLINK { return Err(-22); }
@@ -371,7 +371,7 @@ impl Vfs {
 
     /// Follow symlinks including the final component. Returns the resolved path
     /// and its lstat info.
-    fn resolve(&mut self, path: &[u8], follow_final: bool) -> Result<(Vec<u8>, u8, u64, u32), i64> {
+    pub fn resolve(&mut self, path: &[u8], follow_final: bool) -> Result<(Vec<u8>, u8, u64, u32), i64> {
         // A trailing slash requires the final component to be a directory
         // (POSIX): Xorg's module loader probes each candidate with `path/` and
         // relies on ENOTDIR to skip regular files.
@@ -424,7 +424,7 @@ impl Vfs {
         Err(-40) // ELOOP
     }
 
-    fn node_for_lower(&mut self, path: &[u8], kind: u8, size: u64) -> Result<usize, i64> {
+    pub fn node_for_lower(&mut self, path: &[u8], kind: u8, size: u64) -> Result<usize, i64> {
         if let Some(&i) = self.idx.get(path) { return Ok(i); }
         let (data, lazy_size) = if kind == KIND_FILE {
             if self.lower_is_session() {
@@ -444,9 +444,9 @@ impl Vfs {
         self.idx.insert(path.to_vec(), i);
         Ok(i)
     }
-    fn lower_is_session(&self) -> bool { matches!(self.lower, Lower::Session(_)) }
+    pub fn lower_is_session(&self) -> bool { matches!(self.lower, Lower::Session(_)) }
     /// Read up to `len` bytes at `off` from node `i` (upper data or lazy lower).
-    fn read_at(&self, i: usize, off: usize, len: usize) -> Result<Vec<u8>, i64> {
+    pub fn read_at(&self, i: usize, off: usize, len: usize) -> Result<Vec<u8>, i64> {
         let n = &self.nodes[i];
         if n.kind != KIND_FILE { return Err(-21); }
         if n.lazy_size == 0 && !n.data.is_empty() || n.upper {
@@ -503,7 +503,7 @@ impl Vfs {
     }
     /// Materialise a lazy lower file into `data` (e.g. before a write or when
     /// the caller needs the whole content, such as loading an ELF image).
-    fn materialise(&mut self, i: usize) -> Result<(), i64> {
+    pub fn materialise(&mut self, i: usize) -> Result<(), i64> {
         if self.nodes[i].lazy_size == 0 { return Ok(()); }
         let size = self.nodes[i].lazy_size as usize;
         let path = self.nodes[i].path.clone();
@@ -518,10 +518,10 @@ impl Vfs {
     /// Materialise a loaded lower file node so that afterwards the server no
     /// longer needs its fs-server session for reads: the content lives in the
     /// upper layer and the lower session is released.
-    fn release_lower(&mut self) {
+    pub fn release_lower(&mut self) {
         self.lower = Lower::None;
     }
-    fn ensure_upper(&mut self, i: usize) -> usize {
+    pub fn ensure_upper(&mut self, i: usize) -> usize {
         if !self.nodes[i].upper {
             self.nodes[i].upper = true;
         }
@@ -529,18 +529,18 @@ impl Vfs {
     }
     /// Promote a node to the upper layer AND materialise its lower content so
     /// callers can modify `nodes[i].data` in place.
-    fn upper_materialised(&mut self, i: usize) -> Result<usize, i64> {
+    pub fn upper_materialised(&mut self, i: usize) -> Result<usize, i64> {
         self.ensure_upper(i);
         if self.nodes[i].lazy_size != 0 { self.materialise(i)?; }
         Ok(i)
     }
     /// Replace the node's content with `data` (promoting to upper).
-    fn set_upper_data(&mut self, i: usize, data: Vec<u8>) {
+    pub fn set_upper_data(&mut self, i: usize, data: Vec<u8>) {
         self.nodes[i].upper = true;
         self.nodes[i].lazy_size = 0;
         self.nodes[i].data = data;
     }
-    fn create_upper(&mut self, path: &[u8], kind: u8, data: Vec<u8>, mode: u32) -> usize {
+    pub fn create_upper(&mut self, path: &[u8], kind: u8, data: Vec<u8>, mode: u32) -> usize {
         self.whiteout.remove(path);
         if let Some(&i) = self.idx.get(path) {
             self.nodes[i].kind = kind; self.nodes[i].data = data; self.nodes[i].mode = mode; self.nodes[i].upper = true;
@@ -551,7 +551,7 @@ impl Vfs {
         self.idx.insert(path.to_vec(), i);
         i
     }
-    fn remove_tree(&mut self, path: &[u8]) {
+    pub fn remove_tree(&mut self, path: &[u8]) {
         let pfx = if path == b"/" { b"/".to_vec() } else { let mut p = path.to_vec(); p.push(b'/'); p };
         let victims: Vec<Vec<u8>> = self.idx.keys().filter(|k| k.as_slice() == path || (k.len() > pfx.len() - 1 && k.starts_with(&pfx))).cloned().collect();
         for v in victims { self.idx.remove(&v); }
@@ -559,7 +559,7 @@ impl Vfs {
         // whiteout descendants encountered in lower listing
         // (readdir filtering checks ancestors, so inserting path is enough)
     }
-    fn is_whiteouted(&self, path: &[u8]) -> bool {
+    pub fn is_whiteouted(&self, path: &[u8]) -> bool {
         if self.whiteout.contains(path) { return true; }
         let mut cur = path.to_vec();
         loop {
@@ -569,11 +569,11 @@ impl Vfs {
             cur = p;
         }
     }
-    fn is_lower_dir(&self, path: &[u8]) -> bool {
+    pub fn is_lower_dir(&self, path: &[u8]) -> bool {
         if self.is_whiteouted(path) { return false; }
         matches!(self.lower_stat(path), Ok((KIND_DIR, _)))
     }
-    fn readdir(&mut self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
+    pub fn readdir(&mut self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
         // Must be a directory in the merged view.
         let (_, k, _, _) = self.resolve(path, true)?;
         if k != KIND_DIR { return Err(-20); }
@@ -607,7 +607,7 @@ impl Vfs {
     /// [u8 magic[10]="CUBELAYER1"][u32 count] then per node
     /// [u16 path_len][path][u8 kind][u32 mode][u32 data_len][data].
     /// Used by easy-cube builder RUN to commit container filesystem changes.
-    fn dump_upper(&self, out: &mut [u8]) -> usize {
+    pub fn dump_upper(&self, out: &mut [u8]) -> usize {
         let mut need = 10 + 4;
         let ups: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].upper && self.nodes[i].path != b"/").collect();
         for &i in ups.iter() {
@@ -630,29 +630,29 @@ impl Vfs {
         }
         o
     }
-    fn data_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].data }
-    fn size_of(&self, idx: usize) -> u64 {
+    pub fn data_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].data }
+    pub fn size_of(&self, idx: usize) -> u64 {
         let n = &self.nodes[idx];
         if n.lazy_size != 0 { n.lazy_size } else { n.data.len() as u64 }
     }
-    fn path_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].path }
-    fn kind_of(&self, idx: usize) -> u8 { self.nodes[idx].kind }
-    fn is_lazy(&self, idx: usize) -> bool { self.nodes[idx].lazy_size != 0 }
+    pub fn path_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].path }
+    pub fn kind_of(&self, idx: usize) -> u8 { self.nodes[idx].kind }
+    pub fn is_lazy(&self, idx: usize) -> bool { self.nodes[idx].lazy_size != 0 }
 }
 
-fn node_data(idx: usize) -> &'static [u8] {
+pub fn node_data(idx: usize) -> &'static [u8] {
     let v = vfs();
     let d: &[u8] = v.data_of(idx);
     unsafe { core::slice::from_raw_parts(d.as_ptr(), d.len()) }
 }
 
 /// Resolve the cwd-relative guest path.
-fn guest_abs(p: &Proc, path: &[u8]) -> Vec<u8> {
+pub fn guest_abs(p: &Proc, path: &[u8]) -> Vec<u8> {
     norm_path(&p.cwd, path)
 }
 
 /// VFS open: returns inode id.
-fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
+pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let creat = flags & 0x40 != 0;
     let trunc = flags & 0x200 != 0;
     let excl = flags & 0x80 != 0;
@@ -714,18 +714,18 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
 }
 
 // ---- per-process context for /proc synthesis (set before fs_open by the syscall layer) ----
-static mut PROC_PID: u64 = 1;
-static mut PROC_PPID: u64 = 0;
-static mut PROC_TID: u64 = 1;
-static mut PROC_CWD: Option<Vec<u8>> = None;
-static mut PROC_ARGV0: Option<Vec<u8>> = None;
+pub static mut PROC_PID: u64 = 1;
+pub static mut PROC_PPID: u64 = 0;
+pub static mut PROC_TID: u64 = 1;
+pub static mut PROC_CWD: Option<Vec<u8>> = None;
+pub static mut PROC_ARGV0: Option<Vec<u8>> = None;
 pub fn set_proc_ctx(pid: u64, ppid: u64, tid: u64, cwd: &[u8], argv0: &[u8]) {
     unsafe {
         PROC_PID = pid; PROC_PPID = ppid; PROC_TID = tid;
         PROC_CWD = Some(cwd.to_vec()); PROC_ARGV0 = Some(argv0.to_vec());
     }
 }
-fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
+pub fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
     let mut b = [0u8; 20]; let mut n = 0usize;
     if v == 0 { b[0] = b'0'; n = 1; }
     while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; }
@@ -736,7 +736,7 @@ fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
 // Minimal procfs: /proc/self/{status,stat,cmdline,cwd,exe}, /proc/{pid}/... and
 // /proc/self/maps, /proc/self/fd, /proc/mounts, /proc/cpuinfo, /proc/meminfo.
 // Content is generated on open (static snapshot in the upper layer).
-fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
+pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     let (pid, ppid, tid, cwd, argv0) = unsafe {
         (PROC_PID, PROC_PPID, PROC_TID,
          PROC_CWD.clone().unwrap_or_else(|| b"/".to_vec()),
@@ -807,7 +807,7 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Create a transient VFS node holding a procfs file's contents.
-fn procfs_open(path: &[u8]) -> Option<usize> {
+pub fn procfs_open(path: &[u8]) -> Option<usize> {
     let data = proc_read_file(path)?;
     let v = vfs();
     let i = v.create_upper(path, KIND_FILE, data, 0o100444);
@@ -947,12 +947,12 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     mkfile(v, b"/dev/input/event1", b"");
 }
 
-fn fs_is_dir(path: &[u8]) -> bool {
+pub fn fs_is_dir(path: &[u8]) -> bool {
     let v = vfs();
     matches!(v.resolve(path, true), Ok((_, KIND_DIR, _, _)))
 }
 
-fn fill_stat_from(out: &mut [u8; 144], kind: u8, size: u64, ino: u64, mode_override: Option<u32>) {
+pub fn fill_stat_from(out: &mut [u8; 144], kind: u8, size: u64, ino: u64, mode_override: Option<u32>) {
     for b in out.iter_mut() { *b = 0; }
     let mode = mode_override.unwrap_or(match kind {
         KIND_DIR => 0o040755,
@@ -972,10 +972,10 @@ fn fill_stat_from(out: &mut [u8; 144], kind: u8, size: u64, ino: u64, mode_overr
     out[32..40].copy_from_slice(&1u64.to_le_bytes()); // st_nlink
 }
 
-fn fs_stat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
+pub fn fs_stat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
     fs_stat_mode(path, out, true)
 }
-fn fs_lstat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
+pub fn fs_lstat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
     fs_stat_mode(path, out, false)
 }
 /// Stable per-path inode number (FNV-1a 32-bit). Distinct paths get distinct
@@ -987,7 +987,7 @@ pub fn path_ino(path: &[u8]) -> u64 {
     for &c in path { h = ((h ^ c as u64) & 0xffff_ffff).wrapping_mul(0x01000193) & 0xffff_ffff; }
     if h == 0 { 1 } else { h }
 }
-fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i64> {
+pub fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i64> {
     let v = vfs();
     let (rp, kind, sz, mut mode) = v.resolve(path, follow)?;
     // Virtual DRM char devices: S_IFCHR + st_rdev so libdrm finds them.
@@ -999,13 +999,17 @@ fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i6
     }
     // Preserve the file-type bits (an upper node created by mkdir stores the
     // caller's permission bits with S_IFDIR already set; normalise if not).
-    let ifmt = match kind { KIND_DIR => 0o040000, KIND_SYMLINK => 0o120000, _ => 0o100000 };
+    // A pathname socket created by bind()/listen() carries S_IFSOCK
+    // (0o140000) in its mode; glibc/ecore_con checks S_ISSOCK(st_mode) before
+    // connecting to a local IPC server (efreetd), so keep the socket type.
+    let mut ifmt = match kind { KIND_DIR => 0o040000, KIND_SYMLINK => 0o120000, _ => 0o100000 };
+    if (mode & 0o170000) == 0o140000 { ifmt = 0o140000; }
     mode = ifmt | (mode & 0o7777);
     let ino = path_ino(&rp);
     fill_stat_from(out, kind, sz, ino, Some(mode));
     Ok(())
 }
-fn fs_fstat(idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
+pub fn fs_fstat(idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
     let v = vfs();
     if idx >= v.nodes.len() { return Err(-9); }
     let n = &v.nodes[idx];

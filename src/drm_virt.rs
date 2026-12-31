@@ -899,19 +899,30 @@ pub fn drm_ioctl(p: &mut crate::Proc, is_render: bool, req: u64, arg: u64) -> i6
             let mut b = [0u8; 12];
             if crate::gread(p, arg, &mut b) < 12 { return -14; }
             let handle = get_u32(&b, 0);
+            // Export the dumb buffer's backing store as a shm/memfd object fd
+            // (real DRM PRIME returns a dma-buf fd; the closest guest-usable
+            // equivalent is a shared-memory fd of the buffer size).  Muffin
+            // (meta_anonymous_file_open_fd) passes the returned fd to
+            // anonymous-file helpers that expect a real mmap-able fd.
+            let size = state().dumbs.get(&handle).map(|d| d.size as usize).unwrap_or(4096).max(4096);
+            let shm_id = match crate::shm_create(size, None) { Some(i) => i, None => return -12 };
+            if let Some(sf) = crate::shm_files().get_mut(shm_id).and_then(|x| x.as_mut()) { sf.refs += 1; }
             let mut fd = 3i32;
             while p.fds.contains_key(&fd) { fd += 1; }
-            let id = crate::drm_new_eventfd();
-            p.fds.insert(fd, crate::Fd { file: id, pos: 0, is_dir: false, is_dev: 11, flags: 0x800 });
+            p.fds.insert(fd, crate::Fd { file: shm_id, pos: 0, is_dir: false, is_dev: 14, flags: 0x800 });
             put_u32(&mut b, 8, fd as u32);
-            let _ = handle;
             crate::gwrite(p, arg, &b);
             0
         }
         0x2e => { // PRIME_FD_TO_HANDLE (drm_prime_handle 12 bytes)
             let mut b = [0u8; 12];
             if crate::gread(p, arg, &mut b) < 12 { return -14; }
-            put_u32(&mut b, 0, 1);
+            let fd = get_u32(&b, 8) as i32;
+            let handle = p.fds.get(&fd).and_then(|f| {
+                if f.is_dev == 14 { Some(1u32) } else { None }
+            }).unwrap_or(0);
+            put_u32(&mut b, 0, handle);
+            put_u32(&mut b, 8, fd as u32);
             crate::gwrite(p, arg, &b);
             0
         }

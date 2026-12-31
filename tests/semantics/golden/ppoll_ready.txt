@@ -1,0 +1,6 @@
+pipe=0
+idle_timeout=0 revents=0
+readable=1 revents=1
+read_char=x
+after_read_idle=0 revents=0
+hup_ready=1 hup_bit=1

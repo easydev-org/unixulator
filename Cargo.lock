@@ -17,12 +17,12 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 [[package]]
 name = "easy-abi"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#1da01e3454a02e9cb79b008ebff2cb8dc43e8fbb"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#18a67e8a923d322df8baed5a17b7df6ef3f96cfe"
 
 [[package]]
 name = "easy-alloc"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#354bea8a2162811ed81651f41bac09094ebedce2"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#a26411ab909432b35fdac013c630390aa7114327"
 dependencies = [
  "easyrt",
 ]
@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 name = "easy-svc"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#354bea8a2162811ed81651f41bac09094ebedce2"
+source = "git+https://github.com/easydev-org/easy-os-coreland.git?branch=main#a26411ab909432b35fdac013c630390aa7114327"
 dependencies = [
  "easyrt",
 ]
@@ -38,7 +38,7 @@ dependencies = [
 [[package]]
 name = "easyrt"
 version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#1da01e3454a02e9cb79b008ebff2cb8dc43e8fbb"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#18a67e8a923d322df8baed5a17b7df6ef3f96cfe"
 dependencies = [
  "easy-abi",
 ]
@@ -50,6 +50,8 @@ dependencies = [
  "easy-alloc",
  "easy-svc",
  "easyrt",
+ "ux-abi-layout",
+ "ux-hostsys",
  "yaxpeax-arch",
  "yaxpeax-x86",
 ]
@@ -62,6 +64,14 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "ux-abi-layout"
+version = "0.1.0"
+
+[[package]]
+name = "ux-hostsys"
+version = "0.1.0"
 
 [[package]]
 name = "yaxpeax-arch"

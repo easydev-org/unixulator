@@ -1,0 +1,4 @@
+empty_read_EAGAIN=1 errno=11
+write8=1
+read=1 val=5
+semaphore_returns_one=1

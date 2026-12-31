@@ -1,0 +1,9 @@
+create fd>=0=1
+past_abstime_set=0
+past_fires_immediately=1 expirations>=1=1
+future_abstime_set=0
+future_not_ready=1 errno_is_EAGAIN=1
+relative_30ms_fires=1
+rt_past_set=0
+rt_past_fires=1
+rt_future_not_ready=1
