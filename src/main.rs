@@ -6162,7 +6162,7 @@ fn main() -> ! {
                 console(b" tls="); hex(ctls); console(b" parent_pid="); putn(procs[pi].pid); console(b"\n");
             }
             let child_rsp = if cstack != 0 { cstack } else { wregs[R_RSP] };
-            let child_opt = do_fork(&mut procs[pi], &wregs, child_rsp);
+            let child_opt = do_fork_settid(&mut procs[pi], &wregs, child_rsp, cctid, cptid);
             match child_opt {
                 Some(mut child) => {
                     let child_pid = child.pid;
@@ -7246,6 +7246,11 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
 
 /// copy VMAs, create a TCB with the parent's full register state.
 fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Proc> {
+    do_fork_settid(parent, parent_w, child_rsp, 0, 0)
+}
+
+/// fork/clone child with CLONE_CHILD_SETTID / CLONE_PARENT_SETTID publication.
+fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid: u64, cptid: u64) -> Option<Proc> {
     let vspace = e::vspace_create()?;
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut child = Proc {
@@ -7408,6 +7413,8 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
     }
     child.tid = tid;
     if e::write_regs(tid, &w[..TF_WORDS]).is_none() { return None; }
+    if cctid != 0 { gwrite(&mut child, cctid, &(pid as u32).to_le_bytes()); }
+    if cptid != 0 { gwrite(parent, cptid, &(pid as u32).to_le_bytes()); }
     if stats_enabled() {
         let mut rb = [0u64; 52];
         if e::read_regs(tid, &mut rb).is_some() {
