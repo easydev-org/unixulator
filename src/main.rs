@@ -5757,6 +5757,10 @@ fn main() -> ! {
                         }
                     }
                     console(b" pgs="); putn(procs[pi].pages.get(&(fip2 & !0xfff)).map(|pg| pg.slot as u64).unwrap_or(0));
+                    let mut pb = [0u8; 16];
+                    let pn = gread(&mut procs[pi], fip2 & !0xfff, &mut pb);
+                    console(b" pg=");
+                    for k in 0..pn { hex(pb[k] as u64); console(b" "); }
                 }
                 unsafe {
                     if let Some(m) = ST_LAST_NRS.as_ref() {
@@ -5863,7 +5867,13 @@ fn main() -> ! {
                 console(b"[lsrv] p7 event kind="); putn(kind); console(b" v1="); hex(w[1]);
                 console(b" fip="); hex(w[2]);
                 console(b" rip="); hex(wregs[R_RIP]); console(b" rsp="); hex(wregs[R_RSP]);
-                console(b" rax="); hex(wregs[R_RAX]); console(b"\n");
+                console(b" rax="); hex(wregs[R_RAX]);
+                console(b" rbp="); hex(wregs[R_RBP]); console(b" rbx="); hex(wregs[R_RBX]);
+                console(b" r12="); hex(wregs[R_R12]); console(b" r13="); hex(wregs[R_R13]);
+                console(b" r14="); hex(wregs[R_R14]); console(b" r15="); hex(wregs[R_R15]);
+                console(b" rdi="); hex(wregs[R_RDI]); console(b" rsi="); hex(wregs[R_RSI]);
+                console(b" rdx="); hex(wregs[R_RDX]); console(b" rcx="); hex(wregs[R_RCX]);
+                console(b"\n");
             } }
         }
         if is_ud2_syscall {
