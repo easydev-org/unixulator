@@ -1,0 +1,13 @@
+[package]
+name = "ux-linux"
+version = "0.1.0"
+edition = "2021"
+description = "Linux personality for easyos (STUB): syscall table, Linux struct layouts, epoll/eventfd/timerfd/signalfd wait backend"
+license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+easy-abirt = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+ux-unix = { path = "../ux-unix" }
