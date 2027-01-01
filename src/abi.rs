@@ -135,13 +135,6 @@ struct State {
     /// it back through the fault reply instead of TCB_WriteRegisters.
     fault_regs: [u64; 18],
     has_fault_regs: bool,
-    /// easyos P1-2: Notification cap slot bound to this server's TCB for the
-    /// notification timer (0 = none/unavailable). Armed with the next parked
-    /// deadline so the server blocks in SYS_RECV instead of polling.
-    timer_ntfn: u64,
-    /// Set when the last blocking recv was woken by the timer notification
-    /// (badge == TIMER_BADGE) rather than by a fault-endpoint message.
-    timer_woke: bool,
 }
 
 static mut STATE: Option<State> = None;
@@ -165,53 +158,18 @@ fn st() -> &'static mut State {
                 reply_pool: Vec::new(),
                 cur_reply: 0, cur_badge: 0, cur_is_fault: false,
                 fault_regs: [0; 18], has_fault_regs: false,
-                timer_ntfn: 0, timer_woke: false,
             });
         }
         STATE.as_mut().unwrap()
     }
 }
 
-/// Capability-slot recycling.
-///
-/// `easy_svc::caps::alloc_slot` is a monotonic counter that never reuses a
-/// deleted slot; the guest pager allocates one dup Frame cap per mapped page
-/// and deletes it on unmap/exit, so a long-lived desktop session walks the
-/// slot counter past the root CNode's radix (2^20 = 1M slots) and
-/// CNode_Copy starts failing with FailedLookup. Keep a free list of deleted
-/// slots and hand them out first.
-static mut FREE_SLOTS: Option<Vec<u64>> = None;
-fn free_slots() -> &'static mut Vec<u64> {
-    unsafe { if FREE_SLOTS.is_none() { FREE_SLOTS = Some(Vec::new()); } FREE_SLOTS.as_mut().unwrap() }
-}
-/// Slot 128 is `easyrt::safe::RECV_SLOT`: easy-alloc (coreland) installs the
-/// memmgr child-untyped capability there when growing the server heap. Keep it
-/// free so the heap can grow (coreland's easy_svc::ipc::RECV_SLOT is 4095, but
-/// the kernel's easyrt::safe::RECV_SLOT constant is still 128).
-const RESERVED_HEAP_RECV_SLOT: u64 = 128;
-pub fn slot_alloc() -> u64 {
-    let fl = free_slots();
-    while let Some(s) = fl.pop() {
-        if s == easy_svc::ipc::RECV_SLOT || s == RESERVED_HEAP_RECV_SLOT { continue; }
-        if unsafe { rt::debug_cap_identify(s) } == 0 { return s; }
-    }
-    loop {
-        let s = unsafe { caps::alloc_slot() };
-        if s == RESERVED_HEAP_RECV_SLOT { continue; }
-        return s;
-    }
-}
+/// Capability-slot recycling lives in `easy_abirt::slot` (shared by every
+/// lator: free list over `easy_svc::caps::alloc_slot`, keeping the reserved
+/// receive slots free).
+pub fn slot_alloc() -> u64 { easy_abirt::slot::alloc() }
 /// Delete the capability in `slot` and return the slot to the free list.
-pub fn slot_free(slot: u64) {
-    if slot == 0 { return; }
-    let _ = unsafe { rt::cnode_delete(slot, rt::ROOT_DEPTH as u64) };
-    if slot == easy_svc::ipc::RECV_SLOT || slot == RESERVED_HEAP_RECV_SLOT { return; }
-    // Slots below DYNAMIC_SLOT_BASE are the seL4 initial caps / init-granted
-    // capabilities and must never be recycled.
-    if slot < easy_svc::caps::DYNAMIC_SLOT_BASE { return; }
-    let fl = free_slots();
-    if fl.len() < 1 << 19 { fl.push(slot); }
-}
+pub fn slot_free(slot: u64) { easy_abirt::slot::free(slot) }
 
 /// Discover the startup-page capabilities granted by init.  Called once at
 /// the top of main() before any other compat call.
@@ -498,44 +456,14 @@ pub fn create_shared_page(_rights: u8) -> Option<usize> {
     unsafe { create_frame_any().ok().map(|s| s as usize) }
 }
 
-/// easyos P1-2: create a Notification, mint it with the fixed timer badge and
-/// bind it to this server's TCB (`TCB_BindNotification`). The kernel timer
-/// (`SYS_EXT_NTFN_TIMEOUT`) then signals it with that badge, and a blocking
-/// receive on any endpoint is cancelled and woken by the signal (seL4
-/// sendSignal Idle + bound TCB BlockedOnReceive). Returns the cap slot.
-pub const TIMER_BADGE: u64 = 0x5449_4d45_52; // "TIMER"
-pub fn timer_notification_init() -> Option<usize> {
-    unsafe {
-        let slot = create_any(rt::OT_NOTIFICATION, 6).ok()?;
-        // Give the cap all rights + the fixed timer badge so arm() (send
-        // right) and bind (receive right) both succeed and the signal carries
-        // TIMER_BADGE; cnode_mutate replaces the cap at the same slot.
-        if rt::cnode_mutate(slot, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, slot,
-                            rt::ROOT_DEPTH as u64, TIMER_BADGE, rt::SELF_CNODE).is_err() {
-            let _ = slot_free(slot);
-            return None;
-        }
-        if rt::tcb_bind_notification(rt::SELF_TCB, slot).is_err() {
-            let _ = slot_free(slot);
-            return None;
-        }
-        st().timer_ntfn = slot;
-        Some(slot as usize)
-    }
-}
+/// easyos P1-2: the kernel notification timer lives in `easy_abirt::timer`
+/// (create + badge + TCB_BindNotification, arm via SYS_EXT_NTFN_TIMEOUT).
+pub const TIMER_BADGE: u64 = easy_abirt::timer::TIMER_BADGE;
+pub fn timer_notification_init() -> Option<usize> { easy_abirt::timer::init() }
 /// Arm the bound timer notification for `timeout_us` microseconds (0 = cancel).
-pub fn timer_arm_us(timeout_us: u64) -> bool {
-    let slot = st().timer_ntfn;
-    if slot == 0 { return false; }
-    unsafe { rt::ntfn_set_timeout(slot, timeout_us) == 0 }
-}
+pub fn timer_arm_us(timeout_us: u64) -> bool { easy_abirt::timer::arm_us(timeout_us) }
 /// True when the last blocking recvv() call was woken by the timer.
-pub fn take_timer_woke() -> bool {
-    let s = st();
-    let v = s.timer_woke;
-    s.timer_woke = false;
-    v
-}
+pub fn take_timer_woke() -> bool { easy_abirt::timer::take_woke() }
 
 // ---- coreland service clients (displayd / virtio-input / netstack) ----
 /// One service Call via the shared easy-svc envelope: returns
@@ -1233,28 +1161,10 @@ pub fn get_tls(tid: usize) -> Option<u64> {
     find_task(tid as u64).map(|r| r.tls)
 }
 
-/// Convert the legacy x86 TrapFrame word layout (22 words) into seL4 logical
-/// register order (18 frameRegisters) and back.
-fn old_to_logical(old: &[u64]) -> [u64; 18] {
-    let g = |i: usize| if i < old.len() { old[i] } else { 0 };
-    // old: 0=r15 1=r14 2=r13 3=r12 4=r11 5=r10 6=r9 7=r8 8=rbp 9=rdi 10=rsi
-    //      11=rdx 12=rcx 13=rbx 14=rax 15=vector 16=err 17=rip 18=cs
-    //      19=rflags 20=rsp 21=ss
-    // logical: 0=FaultIP 1=RSP 2=FLAGS 3=RAX 4=RBX 5=RCX 6=RDX 7=RSI
-    //          8=RDI 9=RBP 10=R8 11=R9 12=R10 13=R11 14=R12 15=R13 16=R14 17=R15
-    [g(17), g(20), g(19), g(14), g(13), g(12), g(11), g(10), g(9), g(8),
-     g(7), g(6), g(5), g(4), g(3), g(2), g(1), g(0)]
-}
-fn logical_to_old(l: &[u64]) -> [u64; 22] {
-    let mut o = [0u64; 22];
-    let g = |i: usize| if i < l.len() { l[i] } else { 0 };
-    o[17] = g(0); o[20] = g(1); o[19] = g(2); o[14] = g(3); o[13] = g(4);
-    o[12] = g(5); o[11] = g(6); o[10] = g(7); o[9] = g(8); o[8] = g(9);
-    o[7] = g(10); o[6] = g(11); o[5] = g(12); o[4] = g(13); o[3] = g(14);
-    o[2] = g(15); o[1] = g(16); o[0] = g(17);
-    o[18] = 0x23; o[21] = 0x1b;
-    o
-}
+/// Register-context conversions (old trap-frame order <-> seL4 logical user
+/// context <-> SYSCALL_MSG_CTX) live in `easy_abirt::ctx`.
+fn old_to_logical(old: &[u64]) -> [u64; 18] { easy_abirt::ctx::old_to_logical(old) }
+fn logical_to_old(l: &[u64]) -> [u64; 22] { easy_abirt::ctx::logical_to_old(l) }
 
 fn read_logical(tcb: u64, out: &mut [u64]) -> bool {
     // easyrt::safe (issue #38): full seL4 user context (frameRegisters ++
@@ -1370,7 +1280,7 @@ pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
         // next receive takes it again.
         put_reply(rc);
         st().cur_reply = 0;
-        st().timer_woke = true;
+        easy_abirt::timer::note_woke();
         return 0;
     }
     unsafe { decode_msg(o.info, o.cap, o.mr, out) }
@@ -1511,36 +1421,11 @@ pub fn take_fault_regs() -> Option<[u64; 18]> {
 pub fn clear_fault_regs() { st().has_fault_regs = false; }
 
 #[cfg(target_arch = "x86_64")]
-fn old_to_sysctx(old: &[u64], w: &mut [u64; 18]) {
-    let g = |i: usize| if i < old.len() { old[i] } else { 0 };
-    // old: 0=r15 1=r14 2=r13 3=r12 4=r11 5=r10 6=r9 7=r8 8=rbp 9=rdi 10=rsi
-    //      11=rdx 12=rcx 13=rbx 14=rax 15=vector 16=err 17=rip 18=cs
-    //      19=rflags 20=rsp 21=ss
-    // SYSCALL_MSG_CTX: RAX,RBX,RCX,RDX,RSI,RDI,RBP,R8,R9,R10,R11,R12,R13,R14,
-    //                  R15,FaultIP,SP,FLAGS
-    w[0] = g(14); w[1] = g(13); w[2] = g(12); w[3] = g(11);
-    w[4] = g(10); w[5] = g(9); w[6] = g(8); w[7] = g(7);
-    w[8] = g(6); w[9] = g(5); w[10] = g(4); w[11] = g(3);
-    w[12] = g(2); w[13] = g(1); w[14] = g(0);
-    w[15] = g(17); w[16] = g(20); w[17] = g(19);
-}
+fn old_to_sysctx(old: &[u64], w: &mut [u64; 18]) { easy_abirt::ctx::old_to_sysctx(old, w) }
 /// Build the old-order TrapFrame register set from a delegated syscall's
-/// SYSCALL_MSG_CTX context (no TCB_ReadRegisters). Linux `syscall` leaves
-/// RCX = return RIP and R11 = RFLAGS, so reconstruct those from the saved
-/// FaultIP/FLAGS (the kernel entry stores 0 in RCX/R11).
+/// SYSCALL_MSG_CTX context (no TCB_ReadRegisters).
 #[cfg(target_arch = "x86_64")]
-pub fn sysctx_to_old(fr: &[u64; 18]) -> [u64; 22] {
-    let mut o = [0u64; 22];
-    let g = |i: usize| if i < fr.len() { fr[i] } else { 0 };
-    o[14] = g(0); o[13] = g(1); o[12] = 0; o[11] = g(3);
-    o[10] = g(4); o[9] = g(5); o[8] = g(6); o[7] = g(7);
-    o[6] = g(8); o[5] = g(9); o[4] = 0; o[3] = g(11);
-    o[2] = g(12); o[1] = g(13); o[0] = g(14);
-    o[17] = g(15); o[20] = g(16); o[19] = g(17);
-    o[18] = 0x23; o[21] = 0x1b;
-    o
-}
-
+pub fn sysctx_to_old(fr: &[u64; 18]) -> [u64; 22] { easy_abirt::ctx::sysctx_to_old(fr) }
 
 // ---------------------------------------------------------------------------
 // easy-abirt backend: the Linux server's implementation of the ABI-neutral

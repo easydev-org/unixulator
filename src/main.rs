@@ -159,9 +159,9 @@ fn dump_procs(procs: &[Proc]) {
                 }
                 let _ = dl;
             }
-            if p.pending_sleep.is_some() { console(b" sleep"); }
+            if sleep_parked(p.tid) { console(b" sleep"); }
             if let Some((pfd, _, _, _, _)) = p.pending_poll { let _ = pfd; }
-            if p.pending_pipe.is_none() && p.pending_epoll.is_none() && p.pending_poll.is_none() && p.pending_select.is_none() && p.pending_sleep.is_none() && p.futex_wait.is_none() {
+            if p.pending_pipe.is_none() && p.pending_epoll.is_none() && p.pending_poll.is_none() && p.pending_select.is_none() && !sleep_parked(p.tid) && p.futex_wait.is_none() {
                 // dump all fds of this proc when it is parked on none of the known wait kinds
                 console(b" fds:"); for (fd, f) in p.fds.iter() {
                     console(b" "); putn(*fd as u64); console(b":d"); putn(f.is_dev as u64); console(b":f"); putn(f.file as u64);
@@ -622,8 +622,6 @@ struct Proc {
     pending_poll: Option<(u64, usize, i64, u64, usize)>,
     /// parked in select/pselect6: (nfds, readfds_ptr, writefds_ptr, exceptfds_ptr, deadline_ms, saved Reply cap)
     pending_select: Option<(usize, u64, u64, u64, u64, usize)>,
-    /// parked in nanosleep/clock_nanosleep: (deadline_ms, saved Reply cap)
-    pending_sleep: Option<(u64, usize)>,
     /// blocked in futex(FUTEX_WAIT): (uaddr, expected, saved Reply cap)
     futex_wait: Option<(u64, u32, usize)>,
     /// saved user context while a signal handler runs: (rip, rsp, rflags, rdi..)
@@ -1353,7 +1351,6 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
-        pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
         threads: Vec::new(), is_thread: false, group_id: 0,
@@ -1424,10 +1421,13 @@ fn drm_fstat(st: &mut [u8; 144], is_render: bool) {
     let rdev: u64 = if is_render { (226u64 << 8) | 128 } else { 226u64 << 8 };
     st[40..48].copy_from_slice(&rdev.to_le_bytes());
 }
+#[derive(Clone)]
 struct TimerFd { next_ns: u64, interval_ns: u64, armed: bool, clockid: i32 }
-static mut TIMERFDS: Option<Vec<Option<TimerFd>>> = None;
-fn timerfds() -> &'static mut Vec<Option<TimerFd>> {
-    unsafe { if TIMERFDS.is_none() { TIMERFDS = Some(Vec::new()); } TIMERFDS.as_mut().unwrap() }
+/// Timer objects keyed by a reusable dense id (`easy_abirt::HandleTable`):
+/// timerfd_create allocates, timerfd read/settime look up, close releases.
+static mut TIMERFDS: Option<easy_abirt::HandleTable<TimerFd>> = None;
+fn timerfds() -> &'static mut easy_abirt::HandleTable<TimerFd> {
+    unsafe { if TIMERFDS.is_none() { TIMERFDS = Some(easy_abirt::HandleTable::new()); } TIMERFDS.as_mut().unwrap() }
 }
 struct SignalFd { mask: u64 }
 static mut SIGNALFDS: Option<Vec<Option<SignalFd>>> = None;
@@ -1439,7 +1439,7 @@ fn fd_ready_extra(p: &Proc, f: &Fd) -> u32 {
     if f.is_dev == 11 {
         if let Some(Some(ef)) = eventfds().get(f.file) { if ef.count > 0 { return EPOLLIN; } }
     } else if f.is_dev == 12 {
-        if let Some(Some(tf)) = timerfds().get(f.file) {
+        if let Some(tf) = timerfds().get(f.file as u64) {
             if tf.armed && mono_ns() >= tf.next_ns { return EPOLLIN; }
         }
     } else if f.is_dev == 13 {
@@ -1614,6 +1614,15 @@ struct Pipe {
     readers: u32,
     writers: u32,
 }
+/// Waiters parked in nanosleep/clock_nanosleep, managed by easy-abirt's
+/// generic `WaitQueue` (tid -> saved Reply token + absolute deadline in ms).
+static mut SLEEP_WAITERS: Option<easy_abirt::WaitQueue> = None;
+fn sleep_waiters() -> &'static mut easy_abirt::WaitQueue {
+    unsafe { if SLEEP_WAITERS.is_none() { SLEEP_WAITERS = Some(easy_abirt::WaitQueue::new()); } SLEEP_WAITERS.as_mut().unwrap() }
+}
+#[inline]
+fn sleep_parked(tid: usize) -> bool { sleep_waiters().contains(tid as u64) }
+
 static mut PIPES: Option<Vec<Pipe>> = None;
 fn pipes() -> &'static mut Vec<Pipe> {
     unsafe { if PIPES.is_none() { PIPES = Some(Vec::new()); } PIPES.as_mut().unwrap() }
@@ -1854,8 +1863,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &v.to_le_bytes()) as i64;
         }
         if fdinfo.is_dev == 12 { // timerfd read: 8 bytes of expirations
-            if fdinfo.file >= timerfds().len() { return -9; }
-            let tf = match timerfds()[fdinfo.file].as_mut() { Some(t) => t, None => return -9 };
+            let tf = match timerfds().get_mut(fdinfo.file as u64) { Some(t) => t, None => return -9 };
             if !tf.armed || mono_ns() < tf.next_ns {
                 if fdinfo.flags & 0x800 != 0 { return -11; }
                 return i64::MIN;
@@ -3477,9 +3485,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = fd as i64;
         }
         283 => { // timerfd_create(clockid, flags)
-            let id = timerfds().len();
             let clkid = a[0] as i32;
-            timerfds().push(Some(TimerFd { next_ns: 0, interval_ns: 0, armed: false, clockid: clkid }));
+            let id = timerfds().insert(TimerFd { next_ns: 0, interval_ns: 0, armed: false, clockid: clkid }, 0) as usize;
             let mut fd = 3i32;
             while p.fds.contains_key(&fd) { fd += 1; }
             let mut fl = 0u32;
@@ -3517,7 +3524,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         286 => { // timerfd_settime(fd, flags, new_value, old_value)
             let fd = a[0] as i32;
             let tfid = p.fds.get(&fd).filter(|f| f.is_dev == 12).map(|f| f.file);
-            if tfid.is_none() || tfid.unwrap() >= timerfds().len() || timerfds()[tfid.unwrap()].is_none() { ret = -9; }
+            if tfid.is_none() || timerfds().get(tfid.unwrap() as u64).is_none() { ret = -9; }
             else {
                 let tfid = tfid.unwrap();
                 let mut b = [0u8; 32];
@@ -3526,7 +3533,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let insec = i64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]);
                 let vsec = i64::from_le_bytes([b[16],b[17],b[18],b[19],b[20],b[21],b[22],b[23]]);
                 let vnsec = i64::from_le_bytes([b[24],b[25],b[26],b[27],b[28],b[29],b[30],b[31]]);
-                let clkid = timerfds()[tfid].as_ref().map(|t| t.clockid).unwrap_or(1);
+                let clkid = timerfds().get(tfid as u64).map(|t| t.clockid).unwrap_or(1);
                 // CLOCK_REALTIME(0) absolute values are epoch-based; the guest
                 // clock_gettime(CLOCK_REALTIME) is EPOCH + mono_ns, so subtract
                 // EPOCH to compare/arm against mono_ns.
@@ -3541,7 +3548,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     (abs, true)
                 };
                 let interval = (isec.max(0) as u64) * 1_000_000_000 + (insec.max(0) as u64);
-                if let Some(tf) = timerfds()[tfid].as_mut() { tf.next_ns = next; tf.interval_ns = interval; tf.armed = armed; }
+                if let Some(tf) = timerfds().get_mut(tfid as u64) { tf.next_ns = next; tf.interval_ns = interval; tf.armed = armed; }
                 if a[3] != 0 { gwrite(p, a[3], &[0u8; 32]); }
                 ret = 0;
             }
@@ -5402,7 +5409,7 @@ fn main() -> ! {
             // woken by wake_* after each guest syscall, so with none of those we
             // can block in recvv (no kernel-trap polling while the guest runs).
             let has_epoll = procs.iter().any(|p| !p.exited && (
-                p.pending_sleep.is_some()
+                sleep_parked(p.tid)
                 || p.itimer_next != 0
                 || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
                 || p.pending_poll.map(|(_, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
@@ -5415,7 +5422,7 @@ fn main() -> ! {
                     unsafe { if PN < 6 { PN += 1;
                         console(b"[lsrv] has_epoll why:");
                         for p in procs.iter().filter(|p| !p.exited) {
-                            if p.pending_sleep.is_some() { console(b" sleep"); }
+                            if sleep_parked(p.tid) { console(b" sleep"); }
                             if p.itimer_next != 0 { console(b" itimer"); }
                             if p.pending_epoll.is_some() { console(b" epoll"); }
                             if p.pending_poll.is_some() { console(b" poll"); }
@@ -6261,10 +6268,14 @@ fn main() -> ! {
                     total_ms = (sec.max(0) as u64) * 1000 + (nsec.max(0) as u64) / 1_000_000;
                 }
                 match e::save_caller() {
-                    Some(rc) => { procs[pi].pending_sleep = Some((mono_ms() + total_ms, rc)); }
+                    Some(rc) => {
+                        sleep_waiters().park(easy_abirt::Waiter {
+                            tid: procs[pi].tid as u64, token: rc as u64, key: 0,
+                            deadline_ms: mono_ms() + total_ms,
+                        });
+                    }
                     None => { wregs[R_RAX] = (-11i64) as u64; tf_store(&procs[pi], &wregs); let _ = e::reply(0); }
                 }
-                if procs[pi].pending_sleep.is_some() { continue; }
                 continue;
             }
             if v == i64::MIN && (nr == 7 || nr == 271) {
@@ -6570,15 +6581,15 @@ fn next_parked_deadline_ms(procs: &[Proc]) -> Option<u64> {
     };
     for p in procs.iter() {
         if p.exited { continue; }
-        if let Some((dl, _)) = p.pending_sleep { consider(dl); }
         if p.itimer_next != 0 { consider(p.itimer_next); }
         if let Some((_, _, _, to, dl, _)) = p.pending_epoll { if to >= 0 { consider(dl); } }
         if let Some((_, _, _, dl, _)) = p.pending_poll { consider(dl); }
         if let Some((_, _, _, _, dl, _)) = p.pending_select { consider(dl); }
     }
-    for tf in timerfds().iter().flatten() {
+    for (_, tf) in timerfds().iter() {
         if tf.armed && tf.next_ns != 0 { consider(tf.next_ns / 1_000_000); }
     }
+    if let Some(d) = sleep_waiters().earliest_deadline_ms() { consider(d); }
     best
 }
 
@@ -6587,7 +6598,7 @@ fn next_parked_deadline_ms(procs: &[Proc]) -> Option<u64> {
 /// blocking reply_recv_regs (which would never observe timer deadlines).
 fn has_parked(procs: &[Proc]) -> bool {
     procs.iter().any(|p| !p.exited && (
-        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_select.is_some() || p.pending_sleep.is_some() ||
+        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_select.is_some() || sleep_parked(p.tid) ||
         p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| (f.is_dev >= 9 && f.is_dev <= 13) || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
     ))
 }
@@ -6595,19 +6606,34 @@ fn has_parked(procs: &[Proc]) -> bool {
 /// Resume tasks parked in nanosleep whose deadline passed (or with a pending
 /// signal, which interrupts the sleep with -EINTR). Returns true if any woke.
 fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
-    if !procs.iter().any(|p| !p.exited && p.pending_sleep.is_some()) { return false; }
+    let q = sleep_waiters();
+    if q.is_empty() { return false; }
+    let now = mono_ms();
     let mut woke = false;
-    for i in 0..procs.len() {
-        if procs[i].exited { continue; }
-        let (deadline, cap) = match procs[i].pending_sleep { Some(v) => v, None => continue };
-        let now = mono_ms();
-        let res = if !procs[i].sig_pending.is_empty() { Some(-4i64) } else if now >= deadline { Some(0i64) } else { None };
-        if let Some(r) = res {
-            procs[i].pending_sleep = None;
-            let mut w = tf_load(&procs[i]);
-            w[R_RAX] = r as u64;
-            tf_store(&procs[i], &w);
-            let _ = e::reply_cap(cap, 0);
+    // Interrupt a parked sleep whose task has a pending signal (-EINTR).
+    let mut sig_tids: Vec<u64> = Vec::new();
+    for w in q.waiters() {
+        if let Some(p) = procs.iter().find(|p| p.tid as u64 == w.tid && !p.exited) {
+            if !p.sig_pending.is_empty() { sig_tids.push(w.tid); }
+        }
+    }
+    for tid in sig_tids {
+        if let Some(w) = q.cancel(tid) {
+            if let Some(p) = procs.iter_mut().find(|p| p.tid as u64 == tid) {
+                let mut ww = tf_load(p);
+                ww[R_RAX] = (-4i64) as u64;
+                tf_store(p, &ww);
+                let _ = e::reply_cap(w.token as usize, 0);
+                woke = true;
+            }
+        }
+    }
+    for w in q.take_expired(now) {
+        if let Some(p) = procs.iter_mut().find(|p| p.tid as u64 == w.tid && !p.exited) {
+            let mut ww = tf_load(p);
+            ww[R_RAX] = 0;
+            tf_store(p, &ww);
+            let _ = e::reply_cap(w.token as usize, 0);
             woke = true;
         }
     }
@@ -7144,7 +7170,6 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
-        pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: true, group_id: if parent.is_thread { parent.group_id } else { parent.pid },
@@ -7186,7 +7211,6 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pending_epoll: None,
         pending_poll: None,
         pending_select: None,
-        pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: false, group_id: 0,
