@@ -459,7 +459,7 @@ fn map_info_page(p: &mut Proc) -> bool {
     #[allow(unreachable_code)]
     {
         if map_fresh_page(p, EASYINFO_VA, P_READ | P_USER).is_none() { return false; }
-        push_vma(p, Vma { start: EASYINFO_VA, end: EASYINFO_VA + 0x1000, rights: P_READ | P_USER, backing: Backing::Anon });
+        push_vma(p, Vma { start: EASYINFO_VA, end: EASYINFO_VA + 0x1000, rights: P_READ | P_USER, backing: Backing::Anon, flags: 0, committed: true });
         let mut info = [0u64; 16];
         info[0] = 0x45415359494e464f; // "EASYINFO"
         info[1] = p.pid;              // pid
@@ -509,7 +509,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
     // Register a VMA so fork()/mprotect()/munmap() know the vDSO's rights
     // (without it fork would derive read-only rights from a missing VMA and
     // the child's first vDSO call would #PF -> SIGSEGV).
-    push_vma(p, Vma { start: VDSO_BASE, end: VDSO_BASE + VDSO_PAGES * 0x1000, rights: rwx, backing: Backing::Anon });
+    push_vma(p, Vma { start: VDSO_BASE, end: VDSO_BASE + VDSO_PAGES * 0x1000, rights: rwx, backing: Backing::Anon, flags: 0, committed: true });
     let e_phoff = rd64(img, 32) as usize;
     let e_phent = rd16(img, 54) as usize;
     let e_phnum = rd16(img, 56) as usize;
@@ -766,6 +766,32 @@ fn evdev_ioctl(dev: u8, req: u64, arg: u64, p: &mut Proc) -> i64 {
         }
         _ => -25, // ENOTTY (ABS axes etc: not supported; Xorg treats as absent)
     }
+}
+
+// ---- Backing::External tag encoding (easy-abirt generic backing) ----
+// Shared-memory object pages: tag = EXT_TAG_SHARED_MEM (1) | id << 8.
+// DRM dumb buffers:          tag = EXT_TAG_SERVER_BASE + handle.
+// /dev/fb0 shared pages:     tag = FB_TAG (EXT_TAG_SERVER_BASE + 0xffff_ffff).
+const EXT_TAG_SHARED_MEM: u64 = easy_abirt::mem::EXT_TAG_SHARED_MEM;
+const EXT_TAG_SERVER_BASE: u64 = easy_abirt::mem::EXT_TAG_SERVER_BASE;
+const FB_TAG: u64 = EXT_TAG_SERVER_BASE + 0xffff_ffff;
+#[inline]
+fn shm_tag(id: usize) -> u64 { EXT_TAG_SHARED_MEM | ((id as u64) << 8) }
+#[inline]
+fn shm_tag_of(b: &Backing) -> Option<usize> {
+    if let Backing::External { tag } = b {
+        if *tag & 0xff == EXT_TAG_SHARED_MEM && *tag != FB_TAG { return Some((*tag >> 8) as usize); }
+    }
+    None
+}
+#[inline]
+fn drm_tag(handle: u32) -> u64 { EXT_TAG_SERVER_BASE + handle as u64 }
+#[inline]
+fn drm_tag_of(b: &Backing) -> Option<u32> {
+    if let Backing::External { tag } = b {
+        if *tag >= EXT_TAG_SERVER_BASE && *tag < FB_TAG { return Some((*tag - EXT_TAG_SERVER_BASE) as u32); }
+    }
+    None
 }
 
 fn fb_init(env: &[Vec<u8>]) {
@@ -2609,21 +2635,21 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         }
                         ret = -12;
                     } else {
-                        push_vma(p, Vma { start: base, end: base + (k * 4096) as u64, rights, backing: Backing::Shm { id } });
+                        push_vma(p, Vma { start: base, end: base + (k * 4096) as u64, rights, backing: Backing::External { tag: shm_tag(id) }, flags: 0, committed: true });
                         ret = base as i64;
                     }
                 }
             } else if drm_fd {
                 // DRM dumb buffer mmap: `off` is the token from MODE_MAP_DUMB
                 // (handle << 32). Pages are materialised from the dumb
-                // buffer's backing frames (Backing::Drm).
+                // buffer's backing frames (Backing::External, DRM tag).
                 let handle = (off >> 32) as u32;
                 if drm_virt::dumb_meta(handle).is_none() { ret = -22; return Some(ret); }
-                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Drm { handle } });
+                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::External { tag: drm_tag(handle) }, flags: 0, committed: true });
                 ret = base as i64;
             } else if anon {
                 // Lazy: register the VMA; pages are materialised on first touch.
-                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon });
+                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon, flags: 0, committed: true });
                 ret = base as i64;
             } else if fb_fd {
                 // /dev/fb0: map the displayd arena Frames into the guest
@@ -2650,7 +2676,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let _ = &mut gbase;
                         if !fb_map_proc(p, gbase, nbytes, rights) { ret = -12; }
                         else {
-                            push_vma(p, Vma { start: gbase, end: gbase + nbytes as u64, rights, backing: Backing::Fb });
+                            push_vma(p, Vma { start: gbase, end: gbase + nbytes as u64, rights, backing: Backing::External { tag: FB_TAG }, flags: 0, committed: true });
                             ret = gbase as i64;
                         }
                     }
@@ -2658,7 +2684,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let map_len = core::cmp::min(len as usize, (fb_len + 0xfff) & !0xfff);
                     if !fb_map_proc(p, base, map_len, rights) { ret = -12; }
                     else {
-                        push_vma(p, Vma { start: base, end: base + map_len as u64, rights, backing: Backing::Fb });
+                        push_vma(p, Vma { start: base, end: base + map_len as u64, rights, backing: Backing::External { tag: FB_TAG }, flags: 0, committed: true });
                         ret = base as i64;
                     }
                 }
@@ -2666,7 +2692,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let file = match p.fds.get(&fd).copied() { Some(f) => f.file, None => { ret = -9; return Some(ret); } };
                 let filesz = vfs().size_of(file).saturating_sub(off).min(len);
                 push_vma(p, Vma {
-                    start: base, end: base + len, rights,
+                    start: base, end: base + len, rights, flags: 0, committed: true,
                     backing: Backing::File { idx: Some(file), vaddr: base, off, filesz },
                 });
                 ret = base as i64;
@@ -2767,7 +2793,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let from = (cur_brk + 0xfff) & !0xfff;
                 let to = (nva + 0xfff) & !0xfff;
                 // Lazy heap: one VMA; pages materialise on first access.
-                push_vma(p, Vma { start: from, end: to, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon });
+                push_vma(p, Vma { start: from, end: to, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon, flags: 0, committed: true });
                 *p.brk_cur = nva; ret = nva as i64;
             }
         }
@@ -3365,7 +3391,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let end = base + (k as u64) * 0x1000;
             if end > *p.mmap_next && want_addr == 0 { *p.mmap_next = end + 0x1000; }
             if k < npages as usize { ret = -12; } else {
-                push_vma(p, Vma { start: base, end, rights, backing: Backing::Shm { id: id as usize } });
+                push_vma(p, Vma { start: base, end, rights, backing: Backing::External { tag: shm_tag(id as usize) }, flags: 0, committed: true });
                 ret = base as i64;
             }
         }
@@ -3373,7 +3399,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let addr = a[0] & !0xfff;
             let vma = p.vmas.iter().find(|v| v.start == addr).cloned();
             match vma {
-                Some(v) if matches!(v.backing, Backing::Shm { .. }) => {
+                Some(v) if shm_tag_of(&v.backing).is_some() => {
                     remove_vmas(p, v.start, v.end);
                     let victims: Vec<u64> = p.pages.keys().copied().filter(|&va| va >= v.start && va < v.end).collect();
                     for va in victims {
@@ -5076,7 +5102,29 @@ impl GuestFs for LsrvFs {
         // (and none happens, keeping the file-cache and COW pages untouched).
         false
     }
-    fn drm_page_slot(&self, handle: u32, pg: u64) -> Option<usize> { drm_virt::dumb_page_slot(handle, pg) }
+    fn external_page(&self, tag: u64, pg: u64, rights: u8) -> Option<usize> {
+        let _ = rights;
+        if tag == FB_TAG {
+            // Legacy /dev/fb0 SharedPage pages (non-arena path): map the zone
+            // framebuffer SharedPage into the guest.
+            let f = fb_dev()?;
+            if f.arena_slots.is_empty() {
+                let idx = pg as usize;
+                if idx < f.pages.len() { return Some(f.pages[idx]); }
+            }
+            return None;
+        }
+        if let Some(handle) = drm_tag_of(&Backing::External { tag }) {
+            return drm_virt::dumb_page_slot(handle, pg);
+        }
+        if let Some(id) = shm_tag_of(&Backing::External { tag }) {
+            // Shared-memory object page: the ShmFile owns the Frame (keyed by
+            // page index, not byte offset).
+            let sf = shm_files().get(id)?.as_ref()?;
+            return sf.pages.get(&pg).copied();
+        }
+        None
+    }
     fn release_shared(&self, pg: &Page) {
         if pg.shm {
             // shm pages are keyed by Frame slot in SHM_FILES; the object id is
@@ -6897,7 +6945,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // /dev/fb0 VMA: map the zone framebuffer SharedPage at this VA (zero-copy).
     // displayd arena frames are pre-mapped as shared 2 MiB huge pages at
     // mmap time; only the legacy SharedPage path faults pages in lazily.
-    if matches!(vma.backing, Backing::Fb) {
+    if matches!(vma.backing, Backing::External { tag } if tag == FB_TAG) {
         if let Some(f) = fb_dev() {
             if f.arena_slots.is_empty() {
                 let idx = ((page - vma.start) / 0x1000) as usize;
@@ -6930,9 +6978,9 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
         // are dense and shared through FCACHE, so a bigger forward window
         // amortises the per-fault trap + VSPACE_MAP_RANGE over more pages.
         Backing::File { .. } => if vma.rights & P_WRITE != 0 { 4 } else { 32 },
-        Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => 16,
+        Backing::Anon | Backing::External { .. } => 16,
     };
-    if matches!(vma.backing, Backing::Drm { .. }) {
+    if drm_tag_of(&vma.backing).is_some() {
         // DRM dumb buffer: materialise only the faulting page (its frame is
         // owned by DrmState; see common::populate_page).
         return populate_window(p, page, 1, &vma);
@@ -6984,7 +7032,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                         }
                     } else { false }
                 }
-                Backing::Anon | Backing::Fb | Backing::Shm { .. } | Backing::Drm { .. } => false,
+                Backing::Anon | Backing::External { .. } => false,
             };
             let (slot, objid) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
                 Some(x) => x,
@@ -7149,7 +7197,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
     // COW fork: share the parent's materialised Frames read-only with the child.
     // /dev/fb0 pages are zone framebuffer SharedPages: they are NOT COW-shared
     // (writes must stay visible to the zone). Drop them from the COW set and let
-    // the child fault them in via Backing::Fb / handle_fault.
+    // the child fault them in via the fb External tag / handle_fault.
     for (&va, pg) in parent.pages.iter() { let _ = (va, pg); }
     // (fb pages keep fb=true; see the mapping loop below)
     // and protect the parent's PTEs read-only. The first write in either process
@@ -7270,7 +7318,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
             let r = vma_for(parent, va).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
             if e::vspace_map_rights(child.vspace, pg.slot, va, r) {
                 if let Some(vm) = vma_for(parent, va) {
-                    if let Backing::Shm { id } = vm.backing {
+                    if let Some(id) = shm_tag_of(&vm.backing) {
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
                     }
                 }

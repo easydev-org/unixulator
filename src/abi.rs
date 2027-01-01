@@ -657,12 +657,8 @@ pub fn has_net() -> bool { st().net_ep != 0 }
 pub fn input_poll() -> Option<u64> {
     let ep = st().input_ep;
     if ep == 0 { return None; }
-    // easy_svc has no typed input client yet; use the typed Endpoint path
-    // (the virtio-inputd OP_READ=0x31 protocol) instead of raw svc_call.
-    let e = easyrt::safe::Endpoint::borrow_slot(ep).ok()?;
-    let m = e.call(0x31 /* OP_READ */, &[]);
-    let r = easy_svc::session::Reply(m.word(0));
-    if r.is_err() || r.value() == 0 { None } else { Some(r.value()) }
+    let ic = easy_svc::input::InputClient::from_slot(ep).ok()?;
+    ic.read_raw()
 }
 
 /// netstack Call with an optional data Frame cap (typed `NetClient` protocol;
