@@ -41,6 +41,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "freebsd-lator"
+version = "0.1.0"
+dependencies = [
+ "easy-abirt",
+ "easy-alloc",
+ "easy-svc",
+ "easyrt",
+ "ux-unix",
+]
+
+[[package]]
 name = "linuxserver"
 version = "0.1.0"
 dependencies = [

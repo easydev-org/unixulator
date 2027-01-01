@@ -1,0 +1,22 @@
+[package]
+name = "freebsd-lator"
+version = "0.1.0"
+edition = "2021"
+description = "Second lator (FreeBSD ABI personality) over easy-abirt + ux-unix — validates the shared runtime/POSIX layer abstraction (P3-5)."
+license = "Apache-2.0"
+
+[lib]
+name = "freebsd_lator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "freebsdserver"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+ux-unix = { path = "../ux-unix" }
+easy-abirt = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false }
+easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+easy-alloc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
