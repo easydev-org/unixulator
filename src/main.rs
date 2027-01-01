@@ -2987,10 +2987,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         33 => { // dup2 / dup3
             let old = a[0] as i32; let new = a[1] as i32;
+            // POSIX: dup2 clears FD_CLOEXEC on the new descriptor (the old
+            // descriptor's close-on-exec flag is not inherited by the new fd).
             if new < 0 { ret = -9; }
             else if old == new { ret = if old <= 2 || p.fds.get(old).is_some() { new as i64 } else { -9 }; }
-            else if let Some(f) = p.fds.get(old).cloned() {
+            else if let Some(mut f) = p.fds.get(old).cloned() {
                 if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
+                f.flags &= !0x80000;
                 inc_pipe_end(&f);
                 fd_put(&mut p.fds, new, f); ret = new as i64;
             } else if old <= 2 {
@@ -3767,6 +3770,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let mut nfd = minfd;
                         while p.fds.get(nfd).is_some() { nfd += 1; }
                         let mut nf = f;
+                        // F_DUPFD clears FD_CLOEXEC; F_DUPFD_CLOEXEC sets it.
+                        nf.flags &= !0x80000;
                         if cmd == 1030 { nf.flags |= 0x80000; }
                         inc_pipe_end(&nf);
                         fd_put(&mut p.fds, nfd, nf);
@@ -4745,6 +4750,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
                 inc_pipe_end(&f);
                 if flags & 0x80000 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; }
+                // (dup3 always replaces the new fd's cloexec with the flag)
                 fd_put(&mut p.fds, new, f); ret = new as i64;
             } else if old <= 2 {
                 if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
@@ -4925,14 +4931,25 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = total as i64;
         }
         436 => { // close_range(first, last, flags)
-            let first = a[0] as i32; let last = if a[1] as i32 == -1 { 1024 } else { a[1] as i32 };
-            let unshare = a[2] as u32 & 2 != 0; // CLOSE_RANGE_UNSHARE
-            let _ = unshare;
-            for fd in first..=last {
-                if fd <= 2 { continue; }
-                if let Some(f) = p.fds.close(fd) { close_fd_entry(&f); }
+            // Linux iterates fds 0..size; our fd table is sparse and `last` is
+            // often INT_MAX / -1, so walk only live fds. CLOSE_RANGE_CLOEXEC (4)
+            // marks fds close-on-exec instead of closing them; CLOSE_RANGE_UNSHARE
+            // (2) is unnecessary (fds are per-process copies).
+            let first = a[0] as i32;
+            let last = if (a[1] as u32) == 0xffff_ffff { i32::MAX } else { (a[1] as u32).min(i32::MAX as u32) as i32 };
+            let flags = a[2] as u32;
+            let cloexec = flags & 4 != 0;
+            if last < first || flags & !6 != 0 { ret = -22; }
+            else {
+                let fds: Vec<i32> = p.fds.iter().map(|(fd, _)| fd as i32)
+                    .filter(|&fd| fd >= first && fd <= last && fd > 2).collect();
+                for fd in fds {
+                    if cloexec {
+                        if let Some(f) = p.fds.get_mut(fd) { f.flags |= 0x80000; }
+                    } else if let Some(f) = p.fds.close(fd) { close_fd_entry(&f); }
+                }
+                ret = 0;
             }
-            ret = 0;
         }
         216 => { // remap_file_pages(addr, size, prot, pgoff, flags): no-op (deprecated)
             ret = 0;
