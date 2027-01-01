@@ -3760,10 +3760,34 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         72 => { // fcntl(fd, cmd, arg)
             let fd = a[0] as i32; let cmd = a[1] as i32;
             match cmd {
-                1 => { ret = p.fds.get(fd).map(|f| if f.flags & 0x80000 != 0 { 1 } else { 0 }).unwrap_or(0); } // F_GETFD
-                2 => { if let Some(f) = p.fds.get_mut(fd) { if a[2] as u32 & 1 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; } } ret = 0; } // F_SETFD
-                3 => { ret = p.fds.get(fd).map(|f| (f.flags as i64) | 2).unwrap_or(0); } // F_GETFL
-                4 => { if let Some(f) = p.fds.get_mut(fd) { f.flags = (a[2] as u32) & 0x80800; } ret = 0; } // F_SETFL
+                // POSIX: F_GETFD/F_SETFD/F_GETFL/F_SETFL on a descriptor that
+                // is not open must fail with EBADF; returning 0 makes callers
+                // that scan fd numbers (musl's stdio / close-on-exec loops)
+                // spin forever. fds 0..2 are the implicit console descriptors.
+                1 => { // F_GETFD
+                    ret = match p.fds.get(fd) {
+                        Some(f) => if f.flags & 0x80000 != 0 { 1 } else { 0 },
+                        None if fd >= 0 && fd <= 2 => 0,
+                        None => -9,
+                    };
+                }
+                2 => { // F_SETFD
+                    if let Some(f) = p.fds.get_mut(fd) {
+                        if a[2] as u32 & 1 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; }
+                        ret = 0;
+                    } else if fd >= 0 && fd <= 2 { ret = 0; } else { ret = -9; }
+                }
+                3 => { // F_GETFL
+                    ret = match p.fds.get(fd) {
+                        Some(f) => (f.flags as i64) | 2,
+                        None if fd >= 0 && fd <= 2 => 2,
+                        None => -9,
+                    };
+                }
+                4 => { // F_SETFL
+                    if let Some(f) = p.fds.get_mut(fd) { f.flags = (a[2] as u32) & 0x80800; ret = 0; }
+                    else if fd >= 0 && fd <= 2 { ret = 0; } else { ret = -9; }
+                }
                 0 | 1030 => { // F_DUPFD / F_DUPFD_CLOEXEC
                     if let Some(f) = p.fds.get(fd).cloned() {
                         let minfd = if a[2] < 3 { 3 } else { a[2] as i32 };
@@ -4791,6 +4815,32 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     *p.vmas = nv;
                 }
                 ret = old_addr as i64;
+            } else if !maymove {
+                // Grow in place: Linux allows mremap(old, old_size, new_size, 0)
+                // when the range after the old mapping is free (or already part
+                // of the same VMA, e.g. a thread stack growing down). Check that
+                // [old+old_size, old+new_size) is not occupied by a different
+                // mapping; then extend the VMA.
+                let grow_s = old_addr + old_size;
+                let grow_e = old_addr + new_size;
+                let conflict = p.vmas.iter().any(|v| v.start < grow_e && v.end > grow_s && !(v.start <= old_addr && v.end > old_addr))
+                    || p.pages.range(grow_s..grow_e).next().is_some();
+                if conflict { ret = -12; }
+                else {
+                    // Extend the VMA that covers old_addr (if any) to grow_e.
+                    let mut extended = false;
+                    for v in p.vmas.iter_mut() {
+                        if v.start <= old_addr && v.end > old_addr {
+                            if v.end < grow_e { v.end = grow_e; }
+                            extended = true;
+                            break;
+                        }
+                    }
+                    if !extended {
+                        push_vma(p, Vma { start: old_addr, end: grow_e, rights: P_READ | P_WRITE | P_USER, backing: Backing::Anon, flags: 0, committed: true });
+                    }
+                    ret = old_addr as i64;
+                }
             } else if maymove {
                 // Enlarge: allocate a new region, copy, unmap the old one.
                 let nbase = if fixed { a[4] & !0xfff } else {
@@ -6304,10 +6354,73 @@ fn main() -> ! {
                         if procs[pi].pid == 58 { g_ring_dump(); }
                     }
                     match e::save_caller() {
-                        Some(rc) => { procs[pi].futex_wait = Some((uaddr, a[2] as u32, rc)); }
+                        Some(rc) => {
+                            // Re-check the word after save_caller(): the kernel
+                            // call yields, so another thread may have changed
+                            // the word and called FUTEX_WAKE in between (it saw
+                            // no waiter and woke 0). Parking on the stale check
+                            // would lose that wake -> deadlock (node worker
+                            // join hang). If the value changed, return EAGAIN
+                            // instead of sleeping.
+                            let mut b2 = [0u8; 4];
+                            gread(&mut procs[pi], uaddr, &mut b2);
+                            if u32::from_le_bytes(b2) != a[2] as u32 {
+                                wregs[R_RAX] = (-11i64) as u64;
+                                tf_store(&procs[pi], &wregs);
+                                let _ = e::reply_cap(rc, 0);
+                            } else {
+                                procs[pi].futex_wait = Some((uaddr, a[2] as u32, rc));
+                            }
+                        }
                         None => { wregs[R_RAX] = (-11i64) as u64; tf_store(&procs[pi], &wregs); let _ = e::reply(0); }
                     }
                     if procs[pi].futex_wait.is_some() { continue; }
+                }
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
+                continue;
+            } else if op == 3 || op == 4 {
+                // FUTEX_REQUEUE(uaddr, nr_wake, nr_requeue, uaddr2) /
+                // FUTEX_CMP_REQUEUE(uaddr, nr_wake, nr_requeue, uaddr2, val3):
+                // wake up to nr_wake waiters on uaddr, then move up to
+                // nr_requeue remaining waiters from uaddr to uaddr2 (musl's
+                // pthread_cond_broadcast uses CMP_REQUEUE to move waiters to
+                // the mutex queue). CMP_REQUEUE first checks *uaddr == val3.
+                let nr_wake = a[2] as u32;
+                let nr_requeue = a[3] as u32;
+                let uaddr2 = a[4];
+                let mut ok = true;
+                if op == 4 {
+                    let mut b = [0u8; 4];
+                    gread(&mut procs[pi], uaddr, &mut b);
+                    if u32::from_le_bytes(b) != a[5] as u32 { ok = false; }
+                }
+                if !ok {
+                    wregs[R_RAX] = (-11i64) as u64; // EAGAIN
+                } else {
+                    let mut woke = 0u32;
+                    let mut moved = 0u32;
+                    for j in 0..procs.len() {
+                        if j == pi || procs[j].exited { continue; }
+                        let j_gid = if procs[j].is_thread { procs[j].group_id } else { procs[j].pid };
+                        if j_gid != my_gid { continue; }
+                        if let Some((wa, exp, rc)) = procs[j].futex_wait {
+                            if wa == uaddr {
+                                if woke < nr_wake {
+                                    procs[j].futex_wait = None;
+                                    let mut tw = tf_load(&procs[j]);
+                                    tw[R_RAX] = 0;
+                                    tf_store(&procs[j], &tw);
+                                    let _ = e::reply_cap(rc, 0);
+                                    woke += 1;
+                                } else if moved < nr_requeue {
+                                    procs[j].futex_wait = Some((uaddr2, exp, rc));
+                                    moved += 1;
+                                }
+                            }
+                        }
+                    }
+                    wregs[R_RAX] = (woke + moved) as u64;
                 }
                 tf_store(&procs[pi], &wregs);
                 let _ = e::reply(0);

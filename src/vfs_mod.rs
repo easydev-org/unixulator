@@ -227,7 +227,16 @@ impl Vfs {
                 }
                 unsafe { ST_LOWER_CACHE_MISS += 1; ST_FS_STAT += 1; }
                 let tf0 = if stats_enabled() { crate::mono_ns() } else { 0 };
-                let r = c.stat(path);
+                let mut r = c.stat(path);
+                if let Err(-2) = r {
+                    // Workaround for imagefsd's stat() not resolving relative
+                    // symlinks whose target contains `..` (e.g. Ubuntu's
+                    // /etc/os-release -> ../usr/lib/os-release): a failed stat
+                    // may still be a symlink; ask readlink.
+                    if let Ok(t) = c.readlink(path) {
+                        if !t.is_empty() { r = Ok((KIND_SYMLINK, t.len() as u64)); }
+                    }
+                }
                 if tf0 != 0 { unsafe { ST_FS_NS += crate::mono_ns() - tf0; } }
                 let e = match r {
                     Ok((k, sz)) => CachedStat { k, sz, err: 0 },

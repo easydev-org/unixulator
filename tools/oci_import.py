@@ -174,6 +174,12 @@ def apply_layer(rootfs, tar_path):
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 if os.path.lexists(dst) and os.path.isdir(dst) and not os.path.islink(dst):
                     shutil.rmtree(dst)
+                # A later layer can replace an earlier symlink/hardlink at the
+                # same path with a regular file; open("wb") follows the old
+                # symlink (e.g. busybox -> /bin/busybox, which has mode 0700 or
+                # is a dangling target) and fails with EACCES. Unlink first.
+                if os.path.islink(dst):
+                    os.unlink(dst)
                 src = tf.extractfile(m)
                 with open(dst, "wb") as f:
                     shutil.copyfileobj(src, f)
