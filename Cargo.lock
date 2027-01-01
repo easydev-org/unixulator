@@ -58,8 +58,24 @@ name = "ux-abi-layout"
 version = "0.1.0"
 
 [[package]]
+name = "ux-freebsd"
+version = "0.1.0"
+dependencies = [
+ "easy-abirt",
+ "ux-unix",
+]
+
+[[package]]
 name = "ux-hostsys"
 version = "0.1.0"
+
+[[package]]
+name = "ux-illumos"
+version = "0.1.0"
+dependencies = [
+ "easy-abirt",
+ "ux-unix",
+]
 
 [[package]]
 name = "ux-unix"
