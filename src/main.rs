@@ -4576,7 +4576,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if a[2] != 0 { gwrite(p, a[2], &24u64.to_le_bytes()); }
             ret = 0;
         }
-        187 | 277 => { ret = 0; } // readahead / sync_file_range: in-memory VFS, accept
+        187 | 277 => { // readahead / sync_file_range: in-memory VFS, accept (no-op)
+            let _ = (a[0], a[1], a[2], a[3]);
+            ret = 0;
+        }
         188 | 189 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 => { ret = -95; } // xattr: ENOTSUP (no xattr storage)
         452 => { // fchmodat2(dirfd, path, mode, flags)
             let raw = gread_cstr(p, a[1], 256);
@@ -4586,6 +4589,173 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let i = if let Some(&i) = v.idx.get(&rp) { i } else if let Ok(i) = v.node_for_lower(&rp, kind, sz) { i } else { usize::MAX };
                 if i != usize::MAX { v.nodes[i].mode = (v.nodes[i].mode & 0o170000) | ((a[2] as u32) & 0o7777); ret = 0; } else { ret = -2; }
             } else { ret = -2; }
+        }
+
+        37 => { // alarm(seconds): return remaining time of the ITIMER_REAL alarm
+            let now = mono_ms();
+            let rem_ms = if p.itimer_next > now { p.itimer_next - now } else { 0 };
+            let rem_s = (rem_ms + 999) / 1000;
+            if a[0] != 0 {
+                p.itimer_next = now + a[0] * 1000;
+                p.itimer_interval = 0;
+            } else {
+                p.itimer_next = 0;
+                p.itimer_interval = 0;
+            }
+            ret = rem_s as i64;
+        }
+        98 => { // getrusage(who, rusage*): zeroed usage (maxrss in KB)
+            if a[1] != 0 {
+                let mut b = [0u8; 144];
+                b[32..40].copy_from_slice(&4096u64.to_le_bytes()); // ru_maxrss (KB)
+                gwrite(p, a[1], &b);
+            }
+            ret = 0;
+        }
+        99 => { // sysinfo(info*): uptime, totals, free/total RAM (basic)
+            if a[0] != 0 {
+                let mut b = [0u8; 112];
+                let now_s = mono_ns() / 1_000_000_000;
+                b[0..8].copy_from_slice(&now_s.to_le_bytes()); // uptime
+                let totalram: u64 = 1024 * 1024 * 1024 / 1024; // in mem_units (KiB)
+                let freeram: u64 = totalram / 2;
+                b[32..40].copy_from_slice(&totalram.to_le_bytes());
+                b[40..48].copy_from_slice(&freeram.to_le_bytes());
+                b[48..50].copy_from_slice(&1u16.to_le_bytes()); // procs-ish? keep 1
+                b[72..76].copy_from_slice(&4096u32.to_le_bytes()); // mem_unit (bytes)
+                gwrite(p, a[0], &b);
+            }
+            ret = 0;
+        }
+        100 => { // times(buf): user/system times (tick = 100 Hz), return uptime ticks
+            let t = mono_ms() / 10;
+            if a[0] != 0 {
+                let mut b = [0u8; 32];
+                b[0..8].copy_from_slice(&t.to_le_bytes());
+                b[8..16].copy_from_slice(&(t / 4).to_le_bytes());
+                gwrite(p, a[0], &b);
+            }
+            ret = t as i64;
+        }
+        124 => { // getsid(pid): sessions are single (return pid or 1)
+            if a[0] == 0 || a[0] == p.pid { ret = p.pid as i64; } else { ret = -3; }
+        }
+        140 => { // getpriority(which, who): nice 0
+            ret = 20;
+        }
+        141 => { // setpriority: accept (virtual nice)
+            ret = 0;
+        }
+        142 => { // sched_setparam: accept
+            ret = 0;
+        }
+        148 => { // sched_rr_get_interval(pid, timespec*): 100 ms
+            if a[1] != 0 { let mut b = [0u8; 16]; b[0..8].copy_from_slice(&0u64.to_le_bytes()); b[8..16].copy_from_slice(&100_000_000u64.to_le_bytes()); gwrite(p, a[1], &b); }
+            ret = 0;
+        }
+        149 | 150 | 151 | 152 => { // mlock/munlock/mlockall/munlockall: accept
+            ret = 0;
+        }
+        160 | 161 => { // setrlimit / prlimit(pid, resource, new, old)
+            let (res, newp, oldp) = if nr == 161 { (a[1], a[2], a[3]) } else { (a[0], a[1], 0u64) };
+            if oldp != 0 {
+                let v: u64 = if res == 3 { 64 * 1024 * 1024 } else if res == 7 { 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&v.to_le_bytes());
+                b[8..16].copy_from_slice(&v.to_le_bytes());
+                gwrite(p, oldp, &b);
+            }
+            let _ = newp;
+            ret = 0;
+        }
+        203 => { // sched_setaffinity(pid, len, mask): accept
+            ret = 0;
+        }
+        227 => { // clock_settime: wall clock is virtual; accept no-op
+            ret = 0;
+        }
+        229 => { // clock_getres(clockid, timespec*)
+            if a[1] != 0 {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&0u64.to_le_bytes());
+                b[8..16].copy_from_slice(&1u64.to_le_bytes()); // 1 ns resolution
+                gwrite(p, a[1], &b);
+            }
+            ret = 0;
+        }
+        164 => { // settimeofday: wall clock is virtual; accept no-op
+            ret = 0;
+        }
+        309 => { // getcpu(cpu*, node*, cache*): single cpu 0, node 0
+            if a[0] != 0 { gwrite(p, a[0], &0u32.to_le_bytes()); }
+            if a[1] != 0 { gwrite(p, a[1], &0u32.to_le_bytes()); }
+            ret = 0;
+        }
+        282 => { // signalfd(fd, mask, sizemask) — old form without flags
+            let mut m = [0u8; 8];
+            if a[1] != 0 && a[2] >= 8 { gread(p, a[1], &mut m); }
+            let mask = u64::from_le_bytes(m);
+            let id = signalfds().len();
+            signalfds().push(Some(SignalFd { mask }));
+            let oldfd = a[0] as i32;
+            if oldfd >= 0 {
+                if let Some(f) = p.fds.get_mut(oldfd) { f.file = id; }
+                ret = oldfd as i64;
+            } else {
+                let mut fd = 3i32;
+                while p.fds.get(fd).is_some() { fd += 1; }
+                fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 13, flags: 0 });
+                ret = fd as i64;
+            }
+        }
+        284 => { // eventfd(initval) — old form without flags
+            let id = eventfds().len();
+            eventfds().push(Some(EventFd { count: a[0], semaphore: false }));
+            let mut fd = 3i32;
+            while p.fds.get(fd).is_some() { fd += 1; }
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 11, flags: 0 });
+            ret = fd as i64;
+        }
+        287 => { // timerfd_gettime(fd, curr_value*): report remaining time
+            let fd = a[0] as i32;
+            let tfid = p.fds.get(fd).filter(|f| f.is_dev == 12).map(|f| f.file);
+            if tfid.is_none() || timerfds().get(tfid.unwrap() as u64).is_none() { ret = -9; }
+            else {
+                let tf = timerfds().get(tfid.unwrap() as u64).unwrap().clone();
+                if a[1] != 0 {
+                    let mut b = [0u8; 32];
+                    let (iv_s, iv_ns) = (tf.interval_ns / 1_000_000_000, tf.interval_ns % 1_000_000_000);
+                    b[0..8].copy_from_slice(&(iv_s as i64).to_le_bytes());
+                    b[8..16].copy_from_slice(&(iv_ns as i64).to_le_bytes());
+                    if tf.armed {
+                        let now = mono_ns();
+                        let rem = tf.next_ns.saturating_sub(now);
+                        b[16..24].copy_from_slice(&((rem / 1_000_000_000) as i64).to_le_bytes());
+                        b[24..32].copy_from_slice(&((rem % 1_000_000_000) as i64).to_le_bytes());
+                    }
+                    gwrite(p, a[1], &b);
+                }
+                ret = 0;
+            }
+        }
+        292 => { // dup3(oldfd, newfd, flags) — same as dup2 + O_CLOEXEC handling
+            let old = a[0] as i32; let new = a[1] as i32; let flags = a[2] as u32;
+            if old == new || new < 0 || (flags & !0x80000) != 0 { ret = -22; }
+            else if let Some(mut f) = p.fds.get(old).cloned() {
+                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
+                inc_pipe_end(&f);
+                if flags & 0x80000 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; }
+                fd_put(&mut p.fds, new, f); ret = new as i64;
+            } else if old <= 2 {
+                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
+                ret = new as i64;
+            } else { ret = -9; }
+        }
+        253 => { // inotify_init(): old form, flags 0
+            let mut fd = 3i32;
+            while p.fds.get(fd).is_some() { fd += 1; }
+            fd_put(&mut p.fds, fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 17, flags: 0 });
+            ret = fd as i64;
         }
         _ => { ret = -38; }
     }
