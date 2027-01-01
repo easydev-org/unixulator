@@ -90,6 +90,7 @@ struct RegionRec {
 
 struct State {
     fs_ep: u64,
+    init_ep: u64,
     display_ep: u64,
     input_ep: u64,
     net_ep: u64,
@@ -143,7 +144,7 @@ fn st() -> &'static mut State {
     unsafe {
         if STATE.is_none() {
             STATE = Some(State {
-                fs_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0, ut_list: Vec::new(), mem_ep: 0,
+                fs_ep: 0, init_ep: 0, display_ep: 0, input_ep: 0, net_ep: 0, ut: 0, ut_list: Vec::new(), mem_ep: 0,
                 fb_ready: false, fb_head: 0, fb_w: 0, fb_h: 0, fb_bpp: 0, fb_buf: 0,
                 fb_arena_slots: Vec::new(), fb_arena_base: 0, fb_arena_len: 0,
                 net_frame: 0, net_frame_va: 0,
@@ -194,6 +195,7 @@ pub fn compat_init() {
         if kind_at(sl) == 2 { sl } else { 0 }
     };
     s.fs_ep = ep_slot(2);
+    s.init_ep = ep_slot(10);
     s.display_ep = ep_slot(4);
     s.input_ep = ep_slot(5);
     s.net_ep = ep_slot(6);
@@ -487,6 +489,26 @@ pub fn adopt_recv_cap() -> Option<u64> {
         let _ = slot_free(src);
         Some(dest)
     }
+}
+
+/// IF_INIT_CTL bridge (P0-reconfig): call init's control endpoint on behalf of
+/// a guest reconfigured process. `op` is an `easy_svc::initctl::OP_*` value.
+/// Returns the one-word reply envelope (bit 63 = error, low 32 bits errno).
+pub fn initctl_call(op: u64, words: &[u64]) -> u64 {
+    let s = st();
+    if s.init_ep == 0 { return (1u64 << 63) | 38; } // ENOSYS
+    let m = unsafe { easy_svc::ipc::call(s.init_ep, op, words, &[]) };
+    m.get(0)
+}
+
+/// Multi-word variant: returns the first `out.len()` reply words (0 when the
+/// bridge has no init endpoint).
+pub fn initctl_call_words(op: u64, words: &[u64], out: &mut [u64]) {
+    for w in out.iter_mut() { *w = 0; }
+    let s = st();
+    if s.init_ep == 0 { if !out.is_empty() { out[0] = (1u64 << 63) | 38; } return; }
+    let m = unsafe { easy_svc::ipc::call(s.init_ep, op, words, &[]) };
+    for i in 0..out.len() { out[i] = m.get(i); }
 }
 
 /// Query displayd through the shared `easy_svc::display::DisplayClient`

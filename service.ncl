@@ -28,5 +28,6 @@ lib.mkService {
     { kind = "untyped", bits = 28 },
     { kind = "untyped", bits = 28 },
     { kind = "interface", kind_id = 21 },
+    { kind = "interface", kind_id = 12 }, # IF_INIT_CTL (initctl bridge)
   ],
 }

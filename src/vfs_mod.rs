@@ -624,7 +624,8 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let v = vfs();
     if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0"
         || path == b"/dev/input/event0" || path == b"/dev/input/event1"
-        || path == b"/dev/dri/card0" || path == b"/dev/dri/renderD128" {
+        || path == b"/dev/dri/card0" || path == b"/dev/dri/renderD128"
+        || path == b"/dev/easyos-reconfig" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }

@@ -1558,7 +1558,7 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
         } else if f.is_dev == 17 { rev = 0; } // inotify: no events
         else if f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER { rev = 0; } // DRM fds have no poll readiness of their own
         else if f.is_dev == 15 { rev = EPOLLOUT; }
-        else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
+        else if f.is_dev == 14 || f.is_dev == 20 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
         else if f.is_dev == 0 { rev = 0; } // regular VFS file: epoll never watches it
@@ -1850,6 +1850,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         if fdinfo.is_dev == 17 { // inotify read: no events
             return -11;
         }
+        if fdinfo.is_dev == 20 { return -22; } // /dev/easyos-reconfig: ioctl only
         if fdinfo.is_dev == 15 { // netlink socket: no kernel uevents
             let fl = p.fds.get(fd).map(|f| f.flags).unwrap_or(0);
             return if fl & 0x800 != 0 { -11 } else { -11 };
@@ -2114,6 +2115,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return done as i64;
         }
         if fdinfo.is_dev == 15 { return len as i64; } // netlink send: discard
+        if fdinfo.is_dev == 20 { return -22; } // /dev/easyos-reconfig: ioctl only
         if fdinfo.is_dev == 7 {
             let sid = fdinfo.file;
             let us = unix_socks();
@@ -2273,6 +2275,98 @@ fn netlink_next() -> usize {
     unsafe { NL_NEXT += 1; NL_NEXT }
 }
 
+
+/// /dev/easyos-reconfig ioctl (P0-reconfig): a guest `reconfigured` process
+/// evaluates configuration.ncl and asks the linuxserver (the only task holding
+/// IF_INIT_CTL) to read VFS files and call initctl on its behalf.
+///   cmd 1 RECONF_READ_FILE: arg = ptr to [u64 path_ptr, u64 path_len,
+///     u64 out_ptr, u64 out_cap] -> copies the VFS file into out, returns len
+///   cmd 2 RECONF_WRITE_FILE: [u64 path_ptr, u64 path_len, u64 data_ptr,
+///     u64 data_len] -> writes (creates/overwrites) the VFS file, returns len
+///   cmd 3 RECONF_INITCTL: [u64 op, u64 nwords, u64 words_ptr, u64 out_ptr]
+///     -> calls initctl op with words, writes the reply word to out, returns 0
+///   cmd 4 RECONF_NOW_NS: -> monotonic nanoseconds (timing)
+fn reconfig_ioctl(p: &mut Proc, req: u64, arg: u64) -> i64 {
+    if req < 1 || req > 5 { return -25; } // ENOTTY
+    let mut ab = [0u8; 32];
+    if arg == 0 || gread(p, arg, &mut ab) != 32 { return -14; } // EFAULT
+    let a = [u64::from_le_bytes(ab[0..8].try_into().unwrap()),
+             u64::from_le_bytes(ab[8..16].try_into().unwrap()),
+             u64::from_le_bytes(ab[16..24].try_into().unwrap()),
+             u64::from_le_bytes(ab[24..32].try_into().unwrap())];
+    match req {
+        1 => {
+            let (pp, pl, op, oc) = (a[0], a[1] as usize, a[2], a[3] as usize);
+            if pp == 0 || pl == 0 || pl > 256 || op == 0 || oc == 0 { return -22; }
+            let mut pb = [0u8; 256];
+            if gread(p, pp, &mut pb[..pl]) != pl { return -14; }
+            let path = norm_path(b"/", &pb[..pl]);
+            let idx = match vfs().resolve(&path, true) {
+                Ok((rp, KIND_FILE, sz, _)) => match vfs().node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => return e },
+                Ok(_) => return -21,
+                Err(e) => return e,
+            };
+            let mut out = alloc::vec![0u8; oc];
+            let mut got = 0usize;
+            while got < oc {
+                let chunk = match vfs().read_at(idx, got, oc - got) { Ok(c) => c, Err(e) => return e };
+                if chunk.is_empty() { break; }
+                let n = core::cmp::min(chunk.len(), oc - got);
+                out[got..got + n].copy_from_slice(&chunk[..n]);
+                got += n;
+            }
+            let w = gwrite(p, op, &out[..got]);
+            w as i64
+        }
+        2 => {
+            let (pp, pl, dp, dl) = (a[0], a[1] as usize, a[2], a[3] as usize);
+            if pp == 0 || pl == 0 || pl > 256 || dl > (4 << 20) { return -22; }
+            let mut pb = [0u8; 256];
+            if gread(p, pp, &mut pb[..pl]) != pl { return -14; }
+            let path = norm_path(b"/", &pb[..pl]);
+            let mut data = alloc::vec![0u8; dl];
+            if dl > 0 && gread(p, dp, &mut data) != dl { return -14; }
+            let v = vfs();
+            let idx = match v.resolve(&path, true) {
+                Ok((rp, KIND_FILE, sz, _)) => match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => return e },
+                Ok(_) => return -21,
+                Err(_) => v.create_upper(&path, KIND_FILE, Vec::new(), 0o100644),
+            };
+            v.set_upper_data(idx, data);
+            dl as i64
+        }
+        3 => {
+            let (op, nw, wp, outp) = (a[0], a[1] as usize, a[2], a[3]);
+            if nw > 16 { return -22; }
+            let mut wb = [0u8; 128];
+            if nw > 0 && gread(p, wp, &mut wb[..nw * 8]) != nw * 8 { return -14; }
+            let mut w = [0u64; 16];
+            for i in 0..nw { w[i] = u64::from_le_bytes(wb[i * 8..i * 8 + 8].try_into().unwrap()); }
+            let r = crate::abi::initctl_call(op, &w[..nw]);
+            if outp != 0 { gwrite(p, outp, &r.to_le_bytes()); }
+            0
+        }
+        4 => mono_ns() as i64,
+        5 => {
+            // Multi-word initctl: [op, nwords, words_ptr, out_ptr] -> writes
+            // up to 3 reply words (24 bytes) at out_ptr, returns 0.
+            let (op, nw, wp, outp) = (a[0], a[1] as usize, a[2], a[3]);
+            if nw > 16 || outp == 0 { return -22; }
+            let mut wb = [0u8; 128];
+            if nw > 0 && gread(p, wp, &mut wb[..nw * 8]) != nw * 8 { return -14; }
+            let mut w = [0u64; 16];
+            for i in 0..nw { w[i] = u64::from_le_bytes(wb[i * 8..i * 8 + 8].try_into().unwrap()); }
+            let mut out = [0u64; 3];
+            crate::abi::initctl_call_words(op, &w[..nw], &mut out);
+            let mut ob = [0u8; 24];
+            for i in 0..3 { ob[i * 8..i * 8 + 8].copy_from_slice(&out[i].to_le_bytes()); }
+            gwrite(p, outp, &ob);
+            0
+        }
+        _ => -25,
+    }
+}
+
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> i64 {
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
@@ -2318,7 +2412,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match fs_open(&path, flags) {
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
-                    let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else if path == b"/dev/dri/card0" { DRM_DEV_CARD } else if path == b"/dev/dri/renderD128" { DRM_DEV_RENDER } else { 0 };
+                    let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else if path == b"/dev/dri/card0" { DRM_DEV_CARD } else if path == b"/dev/dri/renderD128" { DRM_DEV_RENDER } else if path == b"/dev/easyos-reconfig" { 20 } else { 0 };
                     let mut shm_id = 0usize;
                     if path.starts_with(b"/dev/shm/") {
                         let rp = norm_path(b"/", &path);
@@ -3735,6 +3829,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = drm_ioctl(p, dev_fd == DRM_DEV_RENDER, req, a[2]);
             } else if dev_fd == 9 || dev_fd == 10 {
                 ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
+            } else if dev_fd == 20 {
+                ret = reconfig_ioctl(p, req, a[2]);
             } else if is_fb_fd {
                 match req {
                     0x4600 => { // FBIOGET_VSCREENINFO
@@ -4266,6 +4362,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = drm_ioctl(p, dev_fd == DRM_DEV_RENDER, req, a[2]);
             } else if dev_fd == 9 || dev_fd == 10 {
                 ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
+            } else if dev_fd == 20 {
+                ret = reconfig_ioctl(p, req, a[2]);
             } else if is_fb_fd {
                 match req {
                     0x4600 => { // FBIOGET_VSCREENINFO

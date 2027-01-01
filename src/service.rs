@@ -1,5 +1,5 @@
 //! Declarative manifest for linuxserver (seL4 ABI).
-use easy_svc::proto::{IF_DISPLAY_MGR, IF_FS_OPEN, IF_INPUT, IF_MEMMGR, IF_NET_REQ};
+use easy_svc::proto::{IF_DISPLAY_MGR, IF_FS_OPEN, IF_INIT_CTL, IF_INPUT, IF_MEMMGR, IF_NET_REQ};
 use easy_svc::service::{CapDecl, InterfaceDecl, ServiceDecl};
 
 pub const PROVIDES: &[InterfaceDecl] = &[];
@@ -19,6 +19,10 @@ pub const REQUIRES: &[CapDecl] = &[
     CapDecl::Untyped(28),
     // IF_MEMMGR: heap growth via memmgr child untypeds.
     CapDecl::Interface(IF_MEMMGR),
+    // IF_INIT_CTL: init control endpoint, used by the /dev/easyos-reconfig
+    // bridge so a guest's reconfigured can request runtime overrides without
+    // holding the init control capability itself (P0-reconfig).
+    CapDecl::Interface(IF_INIT_CTL),
 ];
 pub const SERVICE: ServiceDecl = ServiceDecl::new(b"linuxserver", PROVIDES, REQUIRES);
 
