@@ -465,6 +465,7 @@ pub fn alloc_huge_frame() -> Option<(usize, u64)> {
         if let Some((slot, objid)) = huge_pool().pop() {
             if let Some(va) = fmap_va(slot) {
                 unsafe { core::ptr::write_bytes(va as *mut u8, 0, 0x20_0000); }
+                huge_objids().insert(objid, true);
                 return Some((slot, objid));
             }
         }
@@ -482,6 +483,9 @@ pub fn alloc_huge_frame() -> Option<(usize, u64)> {
         let slot = e::untyped_retype_frame_sized(uslot, off, e::FRAME_SIZE_2M)?;
         unsafe { HUGE_UNTYPED = Some((uslot, off + 0x20_0000, 4096 * 4096)); }
         let objid = e::cap_objid(slot)?;
+        // Remember this object as a 2 MiB Frame so free_frame_maybe_huge
+        // returns it to the huge pool instead of the 4 KiB pool.
+        huge_objids().insert(objid, true);
         // ensure the server can access the 2 MiB frame (FRAME_MAP supports 2M
         // on kernel bdd0e10+; failure is not fatal: the guest mapping is what
         // matters, server-side reads/writes will just skip).
@@ -503,30 +507,77 @@ pub fn free_frame_maybe_huge(slot: usize, objid: u64) {
 }
 /// Try to map the 2 MiB huge page covering `page` for an anonymous VMA.
 /// Returns true if the whole 2 MiB range is now mapped (via a huge Frame).
+///
+/// seL4 Frame objects come in SmallPage (4 KiB) and LargePage (2 MiB) sizes;
+/// mapping a 2 MiB Frame is one Page_Map instead of 512, so a 2 MiB-aligned
+/// anonymous range that the VMA fully covers gets one huge Frame. The range
+/// must not contain already-materialised 4 KiB pages (a huge leaf cannot
+/// coexist with 4 KiB leaves under it). Huge pages are split into 4 KiB
+/// Frames in user space before fork/COW or partial unmap (see split_huge_page).
 pub fn try_map_huge<P: AsCtx>(p: &mut P, page: u64, vma: &Vma) -> bool {
-    // seL4 has no VSPACE_SPLIT: a 2 MiB huge Frame cannot be split into 4 KiB
-    // leaves for COW/fork, so huge pages stay disabled on this ABI and all
-    // mappings use 4 KiB Frames.
-    let _ = (p, page, vma);
-    false
+    if !matches!(vma.backing, Backing::Anon) { return false; }
+    let hb = page & !(0x20_0000u64 - 1);
+    if hb < vma.start || hb + 0x20_0000 > vma.end { return false; }
+    if p.huge().contains_key(&hb) { return true; }
+    // Do not install a huge leaf if any 4 KiB page is already present in the
+    // range (a later 4 KiB map under a huge leaf would fail / alias).
+    if p.pages().range(hb..hb + 0x20_0000).next().is_some() { return false; }
+    // Only large anonymous mappings benefit: a 2 MiB huge Frame is a scarce
+    // resource (one LargePage retype per 2 MiB of untyped), so use it for
+    // VMAs at least 2 MiB in size (glibc arenas, big heaps, mmap'd buffers).
+    if vma.end - vma.start < 0x20_0000 { return false; }
+    let (slot, objid) = match alloc_huge_frame() { Some(x) => x, None => return false };
+    if !e::vspace_map_rights(p.vspace(), slot, hb, vma.rights) {
+        free_frame_maybe_huge(slot, objid);
+        return false;
+    }
+    p.huge_mut().insert(hb, HugePage { slot, objid, rights: vma.rights, shared: false });
+    true
 }
 
-/// Split a 2 MiB huge page into 512 materialised 4 KiB Pages (keeps the same
-/// Frame object; kernel VSPACE_SPLIT installs the 512 PTEs and bumps the
-/// frame's mapping refs to 512). Returns false if the split failed.
+/// Split a 2 MiB huge page into 512 materialised 4 KiB Pages in user space.
+///
+/// seL4 has no VSPACE_SPLIT invocation, so the 2 MiB Frame cannot be split in
+/// the kernel. Instead: allocate 512 fresh 4 KiB Frames, copy the 2 MiB
+/// content out through the server's FRAME_MAP view, unmap the huge leaf, map
+/// the 512 4 KiB Frames at the same VAs, and return the 2 MiB Frame to the
+/// huge pool. Used before fork/COW, partial unmap and mprotect. Returns false
+/// when the split could not be done (the huge mapping stays intact).
 pub fn split_huge_page<P: AsCtx>(p: &mut P, hb: u64) -> bool {
     let hp = match p.huge().get(&hb).copied() { Some(h) => h, None => return false };
     if hp.shared { return false; }
-    if !e::vspace_split(p.vspace(), hb) { return false; }
+    // Allocate all 512 4 KiB Frames first so a mid-way OOM leaves the huge
+    // mapping untouched.
+    let mut slots = [0usize; 512];
+    let mut n = 0usize;
+    while n < 512 {
+        match alloc_frame_uninit() {
+            Some((s, _)) => { slots[n] = s; n += 1; }
+            None => break,
+        }
+    }
+    if n < 512 {
+        for k in 0..n { free_frame(slots[k], 0); }
+        return false;
+    }
+    let mut tmp = [0u8; 4096];
+    for k in 0..512usize {
+        frame_read(hp.slot, k * 0x1000, &mut tmp);
+        frame_write(slots[k], 0, &tmp);
+    }
+    let _ = e::vspace_unmap_va(p.vspace(), hb);
     p.huge_mut().remove(&hb);
-    // server-side refcount: one mapping ref per 4 KiB leaf now.
-    {
-        let rf = frame_refs();
-        rf.insert(hp.objid, 512);
+    for k in 0..512usize {
+        let va = hb + (k as u64) * 0x1000;
+        if !e::vspace_map_rights(p.vspace(), slots[k], va, hp.rights) {
+            // Cannot restore the huge leaf now; free the unmapped Frames so
+            // they are not leaked.
+            for j in k..512 { free_frame(slots[j], 0); }
+            return false;
+        }
+        p.pages_mut().insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false, fcache: false, patched: false });
     }
-    for k in 0..512u64 {
-        p.pages_mut().insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false, shm: false, fcache: false, patched: false });
-    }
+    free_frame_maybe_huge(hp.slot, hp.objid);
     true
 }
 /// Split every huge page of `p` (used before fork, which COW-shares 4 KiB

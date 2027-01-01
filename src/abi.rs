@@ -117,6 +117,9 @@ struct State {
     vmaps: BTreeMap<(u64, u64), (u64, u64)>,
     // source frame slot -> (server VA, dup cap)
     self_maps: BTreeMap<u64, (u64, u64)>,
+    /// Frame slots that were retyped as 2 MiB LargePage objects (so the
+    /// server's self-map aligns them to 2 MiB and advances by the full size).
+    huge_slots: BTreeMap<u64, bool>,
     self_va_next: u64,
     regions: BTreeMap<u64, RegionRec>,
     region_va_next: u64,
@@ -140,6 +143,7 @@ fn st() -> &'static mut State {
                 tasks: Vec::new(),
                 vmaps: BTreeMap::new(),
                 self_maps: BTreeMap::new(),
+                huge_slots: BTreeMap::new(),
                 self_va_next: SELF_VA_BASE,
                 regions: BTreeMap::new(),
                 region_va_next: REGION_VA_BASE,
@@ -723,7 +727,7 @@ fn frame_map_any(frame: u64, vspace: u64, vaddr: u64, rights: u64, attrs: u64) -
                 match create_any(ty, 12) {
                     Ok(pt) => {
                         let label = pt_map_label(level);
-                        if unsafe { rt::invoke(pt, label, &[vaddr, 0], &[vspace]) }.is_err() {
+                        if let Err(er) = unsafe { rt::invoke(pt, label, &[vaddr, 0], &[vspace]) } {
                             let _ = unsafe { slot_free(pt) };
                         }
                     }
@@ -773,12 +777,27 @@ fn vspace_root_type() -> (u64, u64) {
 /// sequentially (free_index), so the boot untyped slot is the handle.
 pub fn untyped_create(_pages: u64) -> Option<usize> { Some(ut() as usize) }
 
-/// Phase A allocates 4 KiB frames only; 2 MiB huge frames are avoided because
-/// seL4 has no VSPACE_SPLIT to break them on fork/COW (phase B).
+/// Retype one Frame of `size` bytes (4 KiB or 2 MiB) from the granted
+/// untyped. seL4 Frame objects come in SmallPage (4K) and LargePage (2M)
+/// sizes; the 2 MiB object is the native huge-page mechanism (no VSPACE_SPLIT
+/// is needed: huge mappings are unmapped/protected as a whole).
 pub fn untyped_retype_frame_sized(_untyped: usize, _off: u64, size: u64) -> Option<usize> {
-    if size != FRAME_SIZE_4K { return None; }
+    let (ty, bits) = match size {
+        FRAME_SIZE_4K => (ty_4k(), 12),
+        FRAME_SIZE_2M => (ty_2m(), 21),
+        _ => return None,
+    };
     let slot = unsafe { slot_alloc() };
-    if unsafe { retype_n(ty_4k(), 12, slot, 1) } { Some(slot as usize) } else { None }
+    if unsafe { retype_n(ty, bits, slot, 1) } {
+        if size == FRAME_SIZE_2M { st().huge_slots.insert(slot, true); }
+        Some(slot as usize)
+    } else { None }
+}
+
+fn ty_2m() -> u64 {
+    #[cfg(target_arch = "x86_64")] { rt::OT_X86_LARGE_PAGE }
+    #[cfg(target_arch = "aarch64")] { rt::OT_ARM_LARGE_PAGE }
+    #[cfg(target_arch = "riscv64")] { rt::OT_RISCV_MEGA_PAGE }
 }
 
 pub fn untyped_retype_frames(_untyped: usize, _offset: u64, count: u64) -> Option<usize> {
@@ -903,13 +922,25 @@ pub fn map_frame(slot: usize) -> Option<usize> { self_map(slot as u64) }
 fn self_map(frame: u64) -> Option<usize> {
     let s = st();
     if let Some(&(va, _dup)) = s.self_maps.get(&frame) { return Some(va as usize); }
-    let va = s.self_va_next;
+    let is_huge = s.huge_slots.contains_key(&frame);
+    let mut va = s.self_va_next;
+    if is_huge { va = (va + 0x1f_ffff) & !0x1f_ffffu64; }
     let dup = dup_frame_cap(frame)?;
-    if unsafe { frame_map_any(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
-        unsafe { let _ = slot_free(dup); }
-        return None;
+    // A 2 MiB Frame (seL4 LargePage) needs a 2 MiB-aligned VA; the kernel
+    // returns AlignmentError when the server's next free VA is not aligned.
+    if let Err(er) = unsafe { frame_map_any(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) } {
+        if er == rt::Error::AlignmentError {
+            va = (va + 0x1f_ffff) & !0x1f_ffffu64;
+            if unsafe { frame_map_any(dup, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
+                unsafe { let _ = slot_free(dup); }
+                return None;
+            }
+        } else {
+            unsafe { let _ = slot_free(dup); }
+            return None;
+        }
     }
-    s.self_va_next = va + 0x1000;
+    s.self_va_next = va + if is_huge { 0x20_0000 } else { 0x1000 };
     s.self_maps.insert(frame, (va, dup));
     Some(va as usize)
 }
@@ -1334,8 +1365,19 @@ pub fn reply_cap(cap_slot: usize, _word: u64) -> bool {
     true
 }
 
-/// Legacy `reply_recv_regs(ep, word, out, regs)`: write `regs` into the
-/// faulted task, reply to it, then block for the next event.
+/// `reply_recv_regs(ep, word, out, regs)`: reply to the current caller and
+/// block for the next fault-endpoint message in ONE `SysReplyRecv` (seL4
+/// `seL4_ReplyRecv`), instead of a separate `Send` + `Recv` pair.
+///
+/// seL4 MCS semantics: the Reply object passed in the reply register is used
+/// for the reply phase (doReplyTransfer) and then re-armed for the receive
+/// phase, so the same capability stays the server's reply object across
+/// messages (no per-message reply-object recycle on this hot path).
+///
+/// The edited guest register context is still written with
+/// `TCB_WriteRegisters` for the registers the fault reply does not cover
+/// (`UserException` fault replies only restore FaultIP/SP/FLAGS in seL4; the
+/// full 18-word syscall context is the `UnknownSyscall` fault reply).
 pub fn reply_recv_regs(ep: u64, word: u64, out: &mut [u64], regs: &[u64]) -> usize {
     let is_fault = st().cur_is_fault;
     let badge = st().cur_badge;
@@ -1343,13 +1385,17 @@ pub fn reply_recv_regs(ep: u64, word: u64, out: &mut [u64], regs: &[u64]) -> usi
         let _ = write_regs(badge as usize, regs);
     }
     let rc = match finish_reply() { Some(c) => c, None => return usize::MAX };
-    unsafe {
-        if is_fault {
-            rt::reply_send(rc, rt::mi_new(0, 0, 0, 0), &[], &[]);
-        } else {
-            rt::reply_send(rc, rt::mi_new(0, 0, 0, 1), &[word], &[]);
-        }
-    }
-    put_reply(rc);
-    recvv(ep, out)
+    let (info, w, mr0) = if is_fault {
+        (rt::mi_new(0, 0, 0, 0), 0u64, 0u64)
+    } else {
+        (rt::mi_new(0, 0, 0, 1), word, word)
+    };
+    let o = unsafe {
+        rt::ipc_buf_set(rt::IPC_W_TAG, info);
+        rt::ipc_buf_set(rt::IPC_W_MSG, w);
+        rt::syscall_raw(rt::SYS_REPLY_RECV, ep, info, [mr0, 0, 0, 0], rc, 0)
+    };
+    // The reply object is re-armed for the next message by the receive phase.
+    st().cur_reply = rc;
+    unsafe { decode_msg(o.info, o.cap, o.mr, out) }
 }
