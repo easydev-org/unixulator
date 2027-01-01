@@ -11,7 +11,9 @@
 //!   * `/lib/amd64/ld.so.1` interpreter, `/proc` (Solaris flavour), zones.
 //!
 //! Shared Unix semantics (fd table, POSIX signal state, Unix paths) come from
-//! `ux-unix`; ABI-neutral mechanism comes from `easy-abirt`. This crate holds
+//! `ux-unix`; ABI-neutral mechanism comes from `easy-abirt`. The Linux
+//! personality is the `linuxserver` binary itself (src/main.rs + src/abi.rs +
+//! vfs_mod.rs + drm_virt.rs), which is why there is no `ux-linux` crate. This crate holds
 //! only the illumos personality.
 //!
 //! **Status: stub** — no syscall is implemented yet; every syscall returns

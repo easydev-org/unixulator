@@ -25,4 +25,4 @@ panic = "abort"
 opt-level = 2
 
 [workspace]
-members = ["crates/abi-layout", "crates/hostsys", "crates/ux-unix", "crates/ux-linux", "crates/ux-freebsd", "crates/ux-illumos"]
+members = ["crates/abi-layout", "crates/hostsys", "crates/ux-unix", "crates/ux-freebsd", "crates/ux-illumos"]

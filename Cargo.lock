@@ -78,14 +78,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ux-linux"
-version = "0.1.0"
-dependencies = [
- "easy-abirt",
- "ux-unix",
-]
-
-[[package]]
 name = "ux-unix"
 version = "0.1.0"
 dependencies = [
