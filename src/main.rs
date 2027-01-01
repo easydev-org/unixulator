@@ -4757,6 +4757,174 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             fd_put(&mut p.fds, fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 17, flags: 0 });
             ret = fd as i64;
         }
+
+        // ---- P1 batch 3: memory / IO helpers ----
+        25 => { // mremap(old_addr, old_size, new_size, flags, new_addr)
+            let old_addr = a[0] & !0xfff;
+            let old_size = (a[1] + 0xfff) & !0xfff;
+            let new_size = (a[2] + 0xfff) & !0xfff;
+            let flags = a[3] as u32;
+            let fixed = flags & 2 != 0; // MREMAP_FIXED
+            let maymove = flags & 1 != 0; // MREMAP_MAYMOVE
+            if old_size == 0 || new_size == 0 { ret = -22; }
+            else if new_size <= old_size {
+                // Shrink in place: unmap the tail.
+                if new_size < old_size {
+                    let tail = old_addr + new_size; let tlen = old_size - new_size;
+                    let victims: Vec<u64> = p.pages.keys().copied().filter(|&va| va >= tail && va < tail + tlen).collect();
+                    for va in victims { let _ = e::vspace_unmap_va(p.vspace, va); if let Some(pg) = p.pages.remove(&va) { release_page(&pg); } }
+                    remove_vmas(p, tail, tail + tlen);
+                    // shrink the VMA that covered the old range
+                    let mut nv: Vec<Vma> = Vec::new();
+                    for v in p.vmas.iter() {
+                        if v.end == tail && v.start <= old_addr { let mut vv = *v; vv.end = tail; nv.push(vv); }
+                        else if v.start < tail && v.end > tail { let mut vv = *v; vv.end = tail; nv.push(vv); }
+                        else if v.start >= tail && v.end <= tail + tlen { continue; }
+                        else { nv.push(*v); }
+                    }
+                    *p.vmas = nv;
+                }
+                ret = old_addr as i64;
+            } else if maymove {
+                // Enlarge: allocate a new region, copy, unmap the old one.
+                let nbase = if fixed { a[4] & !0xfff } else {
+                    let mut b = *p.mmap_next;
+                    let overlaps = |p: &Proc, s: u64, e: u64| p.vmas.iter().any(|v| v.start < e && v.end > s);
+                    while overlaps(p, b, b + new_size) { b = (b + new_size + 0x1000) & !0xfff; }
+                    b
+                };
+                if !fixed { if nbase + new_size > *p.mmap_next { *p.mmap_next = nbase + new_size; } }
+                // copy old bytes via temporary buffer through gread/gwrite
+                let mut tmp = alloc::vec![0u8; old_size as usize];
+                let got = gread(p, old_addr, &mut tmp);
+                // map the new range as anon (lazy) and copy the content
+                let mut rights = P_READ | P_WRITE | P_USER;
+                if let Some(v) = p.vmas.iter().find(|v| v.start <= old_addr && v.end > old_addr) { rights = v.rights; }
+                push_vma(p, Vma { start: nbase, end: nbase + new_size, rights, backing: Backing::Anon, flags: 0, committed: true });
+                gwrite(p, nbase, &tmp[..got]);
+                // unmap the old range
+                let victims: Vec<u64> = p.pages.keys().copied().filter(|&va| va >= old_addr && va < old_addr + old_size).collect();
+                for va in victims { let _ = e::vspace_unmap_va(p.vspace, va); if let Some(pg) = p.pages.remove(&va) { release_page(&pg); } }
+                remove_vmas(p, old_addr, old_addr + old_size);
+                ret = nbase as i64;
+            } else { ret = -12; } // ENOMEM: cannot move
+        }
+        26 => { // msync(addr, len, flags): anonymous/file pages are always in sync
+            ret = 0;
+        }
+        27 => { // mincore(addr, len, vec): report every page resident
+            let addr = a[0] & !0xfff; let len = (a[1] + 0xfff) & !0xfff; let vecp = a[2];
+            let npages = (len / 0x1000) as usize;
+            if npages > 0 && vecp != 0 {
+                for i in 0..npages { let v = if p.pages.contains_key(&(addr + (i as u64) * 0x1000)) { 1u8 } else { 0u8 }; gwrite(p, vecp + i as u64, &[v]); }
+            }
+            ret = 0;
+        }
+        40 => { // sendfile(out_fd, in_fd, offset*, count)
+            let out_fd = a[0] as i32; let in_fd = a[1] as i32; let offp = a[2]; let count = (a[3] as usize).min(1 << 20);
+            let mut start: usize = if offp != 0 { let mut b = [0u8; 8]; gread(p, offp, &mut b); rd64(&b, 0) as usize } else { p.fds.get(in_fd).map(|f| f.pos).unwrap_or(0) };
+            let mut total = 0usize;
+            let in_file = p.fds.get(in_fd).map(|f| f.file);
+            if let Some(file) = in_file {
+                let size = { let v = vfs(); if file < v.nodes.len() { v.size_of(file) as usize } else { 0 } };
+                if start < size && count > 0 {
+                    let want = core::cmp::min(count, size - start);
+                    if let Ok(data) = vfs().read_at(file, start, want) {
+                        // write directly to the output fd's backing (file or pipe)
+                        total = proc_write_bytes(p, out_fd, &data);
+                        start += total;
+                    }
+                }
+            }
+            if offp != 0 { gwrite(p, offp, &(start as u64).to_le_bytes()); }
+            else if let Some(f) = p.fds.get_mut(in_fd) { f.pos = start; }
+            ret = total as i64;
+        }
+        275 | 276 => { // splice(fd_in, off_in, fd_out, off_out, len, flags) / tee(fd_in, fd_out, len, flags)
+            let (fd_in, fd_out, len) = if nr == 275 { (a[0] as i32, a[2] as i32, a[4] as usize) } else { (a[0] as i32, a[1] as i32, a[2] as usize) };
+            let len = len.min(65536);
+            if len == 0 { ret = 0; }
+            else if let Some((id, is_read)) = p.fds.get(fd_in).cloned().and_then(|f| fd_pipe_end(&f)) {
+                let ps = pipes();
+                if !is_read || id >= ps.len() { ret = -22; }
+                else {
+                    let n = core::cmp::min(len, ps[id].buf.len());
+                    let data = ps[id].buf[..n].to_vec();
+                    let w = proc_write_bytes(p, fd_out, &data);
+                    if nr == 275 && w > 0 { if id < pipes().len() { pipes()[id].buf.drain(..w); } }
+                    ret = w as i64;
+                }
+            } else { ret = -22; }
+        }
+        295 | 296 | 327 | 328 => { // preadv / pwritev (+v2: flags unused)
+            let fd = a[0] as i32; let iov = a[1]; let cnt = (a[2] as usize).min(64); let off = a[3] as usize;
+            let is_write = nr == 296 || nr == 328;
+            let mut total = 0i64;
+            let mut cur = off;
+            for i in 0..cnt {
+                let mut b = [0u8; 16];
+                if gread(p, iov + (i * 16) as u64, &mut b) < 16 { break; }
+                let base = rd64(&b, 0); let len = rd64(&b, 8) as usize;
+                let sub = if is_write { proc_write_at(p, fd, base, len, cur) } else { proc_read_at(p, fd, base, len, cur) };
+                if sub <= 0 { if total == 0 { total = sub; } break; }
+                total += sub; cur += sub as usize;
+                if (sub as usize) < len { break; }
+            }
+            ret = total;
+        }
+        326 => { // copy_file_range(fd_in, off_in*, fd_out, off_out*, len, flags)
+            let fd_in = a[0] as i32; let off_in = a[1]; let fd_out = a[2] as i32; let off_out = a[3]; let len = (a[4] as usize).min(1 << 20);
+            let mut sin: usize = if off_in != 0 { let mut b = [0u8; 8]; gread(p, off_in, &mut b); rd64(&b, 0) as usize } else { p.fds.get(fd_in).map(|f| f.pos).unwrap_or(0) };
+            let mut sout: usize = if off_out != 0 { let mut b = [0u8; 8]; gread(p, off_out, &mut b); rd64(&b, 0) as usize } else { p.fds.get(fd_out).map(|f| f.pos).unwrap_or(0) };
+            let mut total = 0usize;
+            if let Some(fi) = p.fds.get(fd_in).cloned() {
+                let size = { let v = vfs(); if fi.file < v.nodes.len() { v.size_of(fi.file) as usize } else { 0 } };
+                if sin < size && len > 0 {
+                    let want = core::cmp::min(len, size - sin);
+                    if let Ok(data) = vfs().read_at(fi.file, sin, want) {
+                        if let Some(fo) = p.fds.get(fd_out).cloned() {
+                            let v = vfs();
+                            if let Ok(i) = v.upper_materialised(fo.file) {
+                                let d = &mut v.nodes[i].data;
+                                if sout + data.len() > d.len() { d.resize(sout + data.len(), 0); }
+                                d[sout..sout + data.len()].copy_from_slice(&data);
+                                total = data.len(); sin += total; sout += total;
+                            }
+                        }
+                    }
+                }
+            }
+            if off_in != 0 { gwrite(p, off_in, &(sin as u64).to_le_bytes()); }
+            else if let Some(f) = p.fds.get_mut(fd_in) { f.pos = sin; }
+            if off_out != 0 { gwrite(p, off_out, &(sout as u64).to_le_bytes()); }
+            else if let Some(f) = p.fds.get_mut(fd_out) { f.pos = sout; }
+            ret = total as i64;
+        }
+        436 => { // close_range(first, last, flags)
+            let first = a[0] as i32; let last = if a[1] as i32 == -1 { 1024 } else { a[1] as i32 };
+            let unshare = a[2] as u32 & 2 != 0; // CLOSE_RANGE_UNSHARE
+            let _ = unshare;
+            for fd in first..=last {
+                if fd <= 2 { continue; }
+                if let Some(f) = p.fds.close(fd) { close_fd_entry(&f); }
+            }
+            ret = 0;
+        }
+        216 => { // remap_file_pages(addr, size, prot, pgoff, flags): no-op (deprecated)
+            ret = 0;
+        }
+        259 => { // mknodat(dirfd, path, mode, dev)
+            let raw = gread_cstr(p, a[1], 256);
+            let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let mode = a[2] as u32;
+            let v = vfs();
+            if v.lstat(&path).is_ok() { ret = -17; }
+            else if (mode & 0o170000) == 0o140000 { // S_IFSOCK: create like a file (bind needs it)
+                v.create_upper(&path, KIND_FILE, Vec::new(), 0o140777); ret = 0;
+            } else if (mode & 0o170000) == 0o020000 { // char/block device
+                v.create_upper(&path, KIND_FILE, Vec::new(), mode); ret = 0;
+            } else { ret = -22; }
+        }
         _ => { ret = -38; }
     }
     ret
@@ -7294,3 +7462,83 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
 }
 
 e::easy_entry!(main);
+
+// ---- P1 helpers: positional file IO / raw byte writes / pipe buffer append ----
+fn proc_read_at(p: &mut Proc, fd: i32, ptr: u64, len: usize, off: usize) -> i64 {
+    if let Some(f) = p.fds.get(fd).cloned() {
+        let v = vfs();
+        if f.file >= v.nodes.len() { return -9; }
+        let size = v.size_of(f.file);
+        if off as u64 >= size { return 0; }
+        let n = core::cmp::min(len as u64, size - off as u64) as usize;
+        match vfs().read_at(f.file, off, n) {
+            Ok(tmp) => gwrite(p, ptr, &tmp) as i64,
+            Err(_) => 0,
+        }
+    } else { -9 }
+}
+fn proc_write_at(p: &mut Proc, fd: i32, ptr: u64, len: usize, off: usize) -> i64 {
+    if let Some(f) = p.fds.get(fd).cloned() {
+        let mut tmp = alloc::vec![0u8; len];
+        let got = gread(p, ptr, &mut tmp);
+        let v = vfs();
+        let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => return e };
+        let d = &mut v.nodes[i].data;
+        let end = off + got;
+        if end > d.len() { d.resize(end, 0); }
+        d[off..end].copy_from_slice(&tmp[..got]);
+        got as i64
+    } else { -9 }
+}
+/// Write raw bytes to an fd (regular file / shm / pipe write end / stdout).
+fn proc_write_bytes(p: &mut Proc, fd: i32, data: &[u8]) -> usize {
+    if data.is_empty() { return 0; }
+    if (fd == 1 || fd == 2) && p.fds.get(fd).is_none() {
+        for c in data { crate::abi::console_write(&[*c]); }
+        return data.len();
+    }
+    if let Some(f) = p.fds.get(fd).cloned() {
+        if let Some((id, is_write)) = fd_pipe_end(&f) {
+            if !is_write { return 0; }
+            let ps = pipes();
+            if id >= ps.len() || ps[id].readers == 0 { return 0; }
+            let room = PIPE_CAP.saturating_sub(ps[id].buf.len());
+            let n = core::cmp::min(data.len(), room);
+            ps[id].buf.extend_from_slice(&data[..n]);
+            return n;
+        }
+        if f.is_dev == 14 {
+            if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) {
+                let end = f.pos + data.len();
+                if end > sf.size { sf.size = end; }
+                let mut done = 0usize;
+                while done < data.len() {
+                    let off = f.pos + done;
+                    let pg = (off / 4096) as u64;
+                    let poff = off % 4096;
+                    let n = core::cmp::min(data.len() - done, 4096 - poff);
+                    if let Some(&slot) = sf.pages.get(&pg) {
+                        frame_write(slot, poff, &data[done..done + n]);
+                    } else {
+                        break;
+                    }
+                    done += n;
+                }
+                if let Some(ff) = p.fds.get_mut(fd) { ff.pos += done; }
+                return done;
+            }
+            return 0;
+        }
+        // regular file: append at current pos
+        let v = vfs();
+        let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(_) => return 0 };
+        let d = &mut v.nodes[i].data;
+        let pos = f.pos;
+        let end = pos + data.len();
+        if end > d.len() { d.resize(end, 0); }
+        d[pos..end].copy_from_slice(data);
+        if let Some(ff) = p.fds.get_mut(fd) { ff.pos = end; }
+        return data.len();
+    }
+    0
+}
