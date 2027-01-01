@@ -30,6 +30,7 @@ use ux_hostsys as hostsys;
 mod drm_virt;
 pub use drm_virt::{DRM_DEV_CARD, DRM_DEV_RENDER, drm_ioctl};
 mod service;
+mod reconfig_srv;
 pub use easy_abirt::mem::*;
 use easy_abirt::mem;
 
@@ -2286,8 +2287,19 @@ fn netlink_next() -> usize {
 ///   cmd 3 RECONF_INITCTL: [u64 op, u64 nwords, u64 words_ptr, u64 out_ptr]
 ///     -> calls initctl op with words, writes the reply word to out, returns 0
 ///   cmd 4 RECONF_NOW_NS: -> monotonic nanoseconds (timing)
+static mut RECONF_PLAN: Option<reconfig_srv::ReconfPlan> = None;
+static mut RECONF_EP: u64 = 0;
+
+fn reconfig_plan() -> &'static mut reconfig_srv::ReconfPlan {
+    unsafe {
+        let p = &mut *core::ptr::addr_of_mut!(RECONF_PLAN);
+        if p.is_none() { *p = Some(reconfig_srv::ReconfPlan::new()); }
+        p.as_mut().unwrap()
+    }
+}
+
 fn reconfig_ioctl(p: &mut Proc, req: u64, arg: u64) -> i64 {
-    if req < 1 || req > 6 { return -25; } // ENOTTY
+    if req < 1 || req > 7 { return -25; } // ENOTTY
     let mut ab = [0u8; 48];
     if arg == 0 || gread(p, arg, &mut ab[..32]) != 32 { return -14; } // EFAULT
     if req == 6 && gread(p, arg + 32, &mut ab[32..48]) != 16 { return -14; }
@@ -2350,6 +2362,16 @@ fn reconfig_ioctl(p: &mut Proc, req: u64, arg: u64) -> i64 {
             0
         }
         4 => mono_ns() as i64,
+        7 => {
+            // RECONF_PLAN_SET: [ptr, len] -> install the evaluated per-zone
+            // desired-service plan (served over IF_RECONFIG), returns len.
+            let (ptr, len) = (a[0], a[1] as usize);
+            if ptr == 0 || len == 0 || len > 8192 { return -22; }
+            let mut data = alloc::vec![0u8; len];
+            if gread(p, ptr, &mut data) != len { return -14; }
+            reconfig_plan().set(&data);
+            len as i64
+        }
         6 => {
             // initctl with an extra Frame cap: [op, nwords, words_ptr,
             // out_ptr, frame_ptr, frame_len]. The guest Frame is mapped into
@@ -5324,6 +5346,11 @@ fn main() -> ! {
         Some(x) => x, None => { console(b"[lsrv] ep objid fail\n"); e::exit(1) }
     };
     unsafe { HANDLER_EP = ep; HANDLER_EP_ID = ep_id; }
+    // Optional IF_RECONFIG endpoint (P0-2): created here and served from the
+    // event loop non-blockingly alongside guest faults.
+    if let Some(rec_ep) = e::create_endpoint(e::CAP_SEND | e::CAP_RECV) {
+        unsafe { RECONF_EP = rec_ep as u64; }
+    }
     // easyos P1-2: a Notification bound to this server's TCB; the kernel
     // timer (SYS_EXT_NTFN_TIMEOUT) signals it to cancel the blocking receive
     // of the parked-waiter loop (no yield-poll spin while guests sleep).
@@ -5553,6 +5580,16 @@ fn main() -> ! {
         // syscall / fault arrives as a one-shot Call: words [kind, addr, rip,
         // err] (kind 1=VM fault, 2=user exception, 3=delegated syscall) and the
         // faulting task's tid as the message badge (seL4 fault endpoint).
+        // P0-2: drain the optional IF_RECONFIG endpoint (reconfigured plan
+        // queries from zone managers). Non-blocking; replies are sent here.
+        unsafe {
+            if RECONF_EP != 0 {
+                while let Some((rc, label, w0, w1)) = e::poll_call_nb(RECONF_EP) {
+                    let r = reconfig_plan().call(label, w0, w1);
+                    e::reply_server_word(rc, r);
+                }
+            }
+        }
         if !have_msg {
             // Poll only when a parked task has a finite timer deadline or an
             // external input source (evdev/timerfd/signalfd/eventfd) that cannot
@@ -5635,7 +5672,15 @@ fn main() -> ! {
                 if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns().saturating_sub(tw0); } }
             } else {
                 let tw0 = if stats_enabled() { mono_ns() } else { 0 };
-                n = { let mut ev = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }; ev.wait_msg(&mut w[..8], |ep, out| e::recvv(ep, out)) };
+                if unsafe { RECONF_EP != 0 } {
+                    // A secondary server endpoint (IF_RECONFIG) is served by
+                    // this loop: wake periodically to poll it.
+                    let mut ev = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer };
+                    let (nn, twoke) = ev.recv(&mut w[..8], Some(2), |ep, out| e::recvv(ep, out));
+                    n = if twoke { 0 } else { nn };
+                } else {
+                    n = { let mut ev = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }; ev.wait_msg(&mut w[..8], |ep, out| e::recvv(ep, out)) };
+                }
                 if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns().saturating_sub(tw0); } }
             }
         }

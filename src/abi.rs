@@ -1342,6 +1342,28 @@ pub fn recvv_nb(ep: u64, out: &mut [u64]) -> usize {
 
 pub fn msg_badge() -> u64 { st().cur_badge }
 
+/// Non-blocking receive of a Call on a secondary server endpoint (the
+/// optional IF_RECONFIG endpoint served alongside the fault loop). Returns
+/// `Some((reply_cap, label, mr0, mr1))` when a request is pending; the caller
+/// answers with [`reply_server_word`].
+pub fn poll_call_nb(ep: u64) -> Option<(u64, u32, u64, u64)> {
+    let rc = take_reply();
+    if rc == 0 { return None; }
+    let o = unsafe { rt::syscall_raw(rt::SYS_NB_RECV, ep, 0, [0; 4], rc, 0) };
+    if rt::mi_label(o.info) == 0 && rt::mi_length(o.info) == 0 {
+        put_reply(rc);
+        return None;
+    }
+    Some((rc, rt::mi_label(o.info) as u32, o.mr[0], o.mr[1]))
+}
+
+/// Reply one word through a reply cap from [`poll_call_nb`] (normal Call; the
+/// reply cap is returned to the pool afterwards).
+pub fn reply_server_word(rc: u64, word: u64) {
+    unsafe { rt::reply_send(rc, rt::mi_new(0, 0, 0, 1), &[word], &[]); }
+    put_reply(rc);
+}
+
 fn finish_reply() -> Option<u64> {
     let s = st();
     let rc = s.cur_reply;
