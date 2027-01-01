@@ -16,6 +16,7 @@ ux-abi-layout = { path = "crates/abi-layout" }
 ux-hostsys = { path = "crates/hostsys" }
 easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false }
 easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+easy-abirt = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
 easy-alloc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
 yaxpeax-x86 = { version = "2.2.1", default-features = false }
 yaxpeax-arch = { version = "0.3.3", default-features = false }

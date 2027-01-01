@@ -1548,3 +1548,51 @@ pub fn sysctx_to_old(fr: &[u64; 18]) -> [u64; 22] {
     o[18] = 0x23; o[21] = 0x1b;
     o
 }
+
+
+// ---------------------------------------------------------------------------
+// easy-abirt backend: the Linux server's implementation of the ABI-neutral
+// runtime's low-level mechanism trait (Frame/VSpace mapping, untyped retype,
+// capability delete, console, clock). Everything else (slot recycling, fault
+// register context, timer notification) lives in easy-abirt.
+// ---------------------------------------------------------------------------
+struct LsrvBackend;
+
+impl easy_abirt::GuestBackend for LsrvBackend {
+    fn console_write(&self, s: &[u8]) { rt::console_write(s); }
+    fn console_put(&self, c: u8) { rt::console_put(c); }
+    fn clock_ns(&self) -> u64 { rt::clock::now_ns() }
+
+    fn map_frame(&self, slot: usize) -> Option<usize> { self_map(slot as u64) }
+    fn unmap_frame(&self, slot: usize) -> u64 { unmap_frame(slot) }
+    fn map_shared(&self, slot: usize) -> Option<usize> { self_map(slot as u64) }
+
+    fn cap_objid(&self, slot: usize) -> Option<u64> { Some(slot as u64) }
+    fn cap_delete(&self, slot: usize) { let _ = cap_delete(slot); }
+    fn untyped_create(&self, pages: u64) -> Option<usize> { untyped_create(pages) }
+    fn untyped_retype_frame_sized(&self, untyped: usize, off: u64, size: u64) -> Option<usize> {
+        untyped_retype_frame_sized(untyped, off, size)
+    }
+    fn untyped_retype_frames(&self, untyped: usize, offset: u64, count: u64) -> Option<usize> {
+        untyped_retype_frames(untyped, offset, count)
+    }
+    fn frame_create(&self) -> Option<usize> { frame_create() }
+
+    fn vspace_create(&self) -> Option<usize> { vspace_create() }
+    fn vspace_map_rights(&self, vspace: usize, frame: usize, va: u64, rights: u8) -> bool {
+        vspace_map_rights(vspace, frame, va, rights)
+    }
+    fn vspace_map_range(&self, vspace: usize, frames: &[usize], va: u64, rights: u8) -> u64 {
+        vspace_map_range(vspace, frames, va, rights)
+    }
+    fn vspace_unmap_va(&self, vspace: usize, va: u64) -> bool { vspace_unmap_va(vspace, va) }
+    fn vspace_unmap_range(&self, vspace: usize, va: u64, count: u64) -> u64 {
+        vspace_unmap_range(vspace, va, count)
+    }
+    fn vspace_protect(&self, vspace: usize, va: u64, rights: u8) -> bool {
+        vspace_protect(vspace, va, rights)
+    }
+}
+static LSRV_BACKEND: LsrvBackend = LsrvBackend;
+/// Register the Linux server's mechanism backend with easy-abirt.
+pub fn init_abirt_backend() { easy_abirt::set_backend(&LSRV_BACKEND); }

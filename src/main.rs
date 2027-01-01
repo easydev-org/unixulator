@@ -29,10 +29,10 @@ use ux_abi_layout as abi_layout;
 use ux_hostsys as hostsys;
 mod drm_virt;
 pub use drm_virt::{DRM_DEV_CARD, DRM_DEV_RENDER, drm_ioctl};
-mod common;
 mod service;
 mod x86patch;
-pub use common::*;
+pub use easy_abirt::mem::*;
+use easy_abirt::mem;
 
 
 
@@ -5233,6 +5233,7 @@ impl GuestFs for LsrvFs {
         // (and none happens, keeping the file-cache and COW pages untouched).
         false
     }
+    fn drm_page_slot(&self, handle: u32, pg: u64) -> Option<usize> { drm_virt::dumb_page_slot(handle, pg) }
     fn release_shared(&self, pg: &Page) {
         if pg.shm {
             // shm pages are keyed by Frame slot in SHM_FILES; the object id is
@@ -5261,8 +5262,9 @@ impl AsCtx for Proc {
 }
 
 fn main() -> ! {
+    e::init_abirt_backend();
     e::compat_init();
-    common::set_guest_fs(&LSRV_FS);
+    easy_abirt::mem::set_guest_fs(&LSRV_FS);
     console(b"[lsrv] linux server up\n");
     // Fault endpoint: every guest syscall/fault is delivered here as a one-shot
     // Call with the faulting tid as its badge (seL4 TCB_SetFaultEndpoint).
