@@ -821,7 +821,7 @@ pub fn drm_ioctl(p: &mut crate::Proc, is_render: bool, req: u64, arg: u64) -> i6
             let mut b = [0u8; 24];
             if crate::gread(p, arg, &mut b) < 24 { return -14; }
             let mut nfd = 3i32;
-            while p.fds.get(nfd as u64).is_some() { nfd += 1; }
+            while p.fds.get(nfd).is_some() { nfd += 1; }
             // lease fd behaves like the primary card node
             crate::fd_put(&mut p.fds, nfd, crate::Fd { file: 0, pos: 0, is_dir: false, is_dev: crate::DRM_DEV_CARD, flags: 0x80000 });
             // struct drm_mode_create_lease: object_ids u64 @0, object_count u32 @8,
@@ -868,7 +868,7 @@ pub fn drm_ioctl(p: &mut crate::Proc, is_render: bool, req: u64, arg: u64) -> i6
             let mut fd = 3i32;
             // create an eventfd-like dummy fd via memfd-less: use /dev/null style via a timerfd?
             // simplest: create a pipe-less dummy eventfd object in the fd table (is_dev 11 unused by this path)
-            while p.fds.get(fd as u64).is_some() { fd += 1; }
+            while p.fds.get(fd).is_some() { fd += 1; }
             let id = crate::drm_new_eventfd();
             crate::fd_put(&mut p.fds, fd, crate::Fd { file: id, pos: 0, is_dir: false, is_dev: 11, flags: 0x800 });
             put_u32(&mut b, 8, fd as u32);
@@ -908,7 +908,7 @@ pub fn drm_ioctl(p: &mut crate::Proc, is_render: bool, req: u64, arg: u64) -> i6
             let shm_id = match crate::shm_create(size, None) { Some(i) => i, None => return -12 };
             if let Some(sf) = crate::shm_files().get_mut(shm_id).and_then(|x| x.as_mut()) { sf.refs += 1; }
             let mut fd = 3i32;
-            while p.fds.get(fd as u64).is_some() { fd += 1; }
+            while p.fds.get(fd).is_some() { fd += 1; }
             crate::fd_put(&mut p.fds, fd, crate::Fd { file: shm_id, pos: 0, is_dir: false, is_dev: 14, flags: 0x800 });
             put_u32(&mut b, 8, fd as u32);
             crate::gwrite(p, arg, &b);
@@ -918,7 +918,7 @@ pub fn drm_ioctl(p: &mut crate::Proc, is_render: bool, req: u64, arg: u64) -> i6
             let mut b = [0u8; 12];
             if crate::gread(p, arg, &mut b) < 12 { return -14; }
             let fd = get_u32(&b, 8) as i32;
-            let handle = p.fds.get(fd as u64).and_then(|f| {
+            let handle = p.fds.get(fd).and_then(|f| {
                 if f.is_dev == 14 { Some(1u32) } else { None }
             }).unwrap_or(0);
             put_u32(&mut b, 0, handle);

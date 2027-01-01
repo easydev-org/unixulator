@@ -97,24 +97,34 @@ def check_unixulator(vals):
     if vals.get("stat_size") != 144:
         problems.append(f"host oracle stat size changed: {vals.get('stat_size')} != 144")
 
-    # 2. stat_mode() field offsets: out[24..28]=st_mode, out[48..56]=st_size.
-    m = re.search(r"fn stat_mode\(out: &mut \[u8; 144\].*?\n\}", src, re.S)
+    # 2. stat layout: stat_mode() delegates to ux_unix::layout::write_stat with
+    # LINUX_X86_64_STAT; verify those offsets against the host oracle.
+    lay = ""
+    lay_path = os.path.join(ROOT, "crates", "ux-unix", "src", "layout.rs")
+    if os.path.exists(lay_path):
+        lay = open(lay_path, encoding="utf-8").read()
+    m = re.search(r"pub const LINUX_X86_64_STAT: StatLayout = StatLayout \{(.*?)\};", lay, re.S)
     if not m:
-        problems.append("stat_mode() helper not found")
+        problems.append("LINUX_X86_64_STAT layout not found in crates/ux-unix/src/layout.rs")
     else:
-        body = m.group(0)
+        body = m.group(1)
         def off(field, label):
-            mm = re.search(rf"out\[(\d+)\.\.(\d+)\]\.copy_from_slice\(&[^;]*{field}", body)
+            mm = re.search(rf"\b{field}: (\d+)", body)
             if not mm:
-                problems.append(f"stat_mode(): {label} field not found")
+                problems.append(f"LINUX_X86_64_STAT: {label} field not found")
                 return None
             return int(mm.group(1))
-        o = off("mode.to_le_bytes()", "st_mode")
+        o = off("mode_off", "st_mode")
         if o is not None and o != vals.get("st_mode"):
-            problems.append(f"stat_mode st_mode offset {o} != oracle {vals.get('st_mode')}")
-        o = off("size.to_le_bytes()", "st_size")
+            problems.append(f"stat st_mode offset {o} != oracle {vals.get('st_mode')}")
+        o = off("size_off", "st_size")
         if o is not None and o != vals.get("st_size"):
-            problems.append(f"stat_mode st_size offset {o} != oracle {vals.get('st_size')}")
+            problems.append(f"stat st_size offset {o} != oracle {vals.get('st_size')}")
+        o = off("size", "stat size")
+        if o is not None and o != vals.get("stat_size"):
+            problems.append(f"stat size {o} != oracle {vals.get('stat_size')}")
+    if "fn stat_mode(out: &mut [u8; 144]" not in src or "LINUX_X86_64_STAT" not in src:
+        problems.append("stat_mode() must delegate to ux_unix::layout::LINUX_X86_64_STAT")
 
     # 3. statx stx_mtime offset is documented as 112 in main.rs.
     if "stx_mtime@112" in src and vals.get("statx_size") != 256:

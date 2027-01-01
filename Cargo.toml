@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 ux-abi-layout = { path = "crates/abi-layout" }
+ux-unix = { path = "crates/ux-unix" }
 ux-hostsys = { path = "crates/hostsys" }
 easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false }
 easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
@@ -24,4 +25,4 @@ panic = "abort"
 opt-level = 2
 
 [workspace]
-members = ["crates/abi-layout", "crates/hostsys"]
+members = ["crates/abi-layout", "crates/hostsys", "crates/ux-unix"]

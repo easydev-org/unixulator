@@ -175,48 +175,13 @@ pub fn read_cache_put(path: &[u8], chunk: u64, data: Vec<u8>) {
     }
 }
 
-pub fn path_parent(path: &[u8]) -> Vec<u8> {
-    if path.len() <= 1 { return b"/".to_vec(); }
-    match path.iter().rposition(|&c| c == b'/') {
-        Some(0) | None => b"/".to_vec(),
-        Some(i) => path[..i].to_vec(),
-    }
-}
+pub fn path_parent(path: &[u8]) -> Vec<u8> { ux_unix::path::parent(path) }
 
-pub fn path_join(dir: &[u8], name: &[u8]) -> Vec<u8> {
-    let mut v = Vec::with_capacity(dir.len() + 1 + name.len());
-    if dir == b"/" {
-        v.push(b'/');
-    } else {
-        v.extend_from_slice(dir);
-        v.push(b'/');
-    }
-    v.extend_from_slice(name);
-    v
-}
+pub fn path_join(dir: &[u8], name: &[u8]) -> Vec<u8> { ux_unix::path::join(dir, name) }
 
 /// Normalize an absolute path (no symlink resolution): collapse `//`, `.`, `..`.
-pub fn norm_path(cwd: &[u8], p: &[u8]) -> Vec<u8> {
-    let mut comps: Vec<&[u8]> = Vec::new();
-    let start: &[u8] = if !p.is_empty() && p[0] == b'/' { p } else {
-        // join cwd + p in a temp buffer is avoided by iterating twice
-        p
-    };
-    if p.is_empty() || p[0] != b'/' {
-        for c in cwd.split(|&c| c == b'/') {
-            if !c.is_empty() && c != b"." { comps.push(c); }
-        }
-    }
-    for c in start.split(|&c| c == b'/') {
-        if c.is_empty() || c == b"." { continue; }
-        if c == b".." { comps.pop(); continue; }
-        comps.push(c);
-    }
-    let mut out = Vec::new();
-    if comps.is_empty() { out.push(b'/'); return out; }
-    for c in comps { out.push(b'/'); out.extend_from_slice(c); }
-    out
-}
+/// Unix path normalization (shared in `ux_unix::path`).
+pub fn norm_path(cwd: &[u8], p: &[u8]) -> Vec<u8> { ux_unix::path::norm_path(cwd, p) }
 
 impl Vfs {
     pub fn new(lower: Lower, embedded_files: &[(&[u8], &[u8])], embedded_dirs: &[&[u8]]) -> Vfs {

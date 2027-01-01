@@ -1,0 +1,12 @@
+[package]
+name = "ux-unix"
+version = "0.1.0"
+edition = "2021"
+description = "Unix/POSIX semantics shared by Unix-family lators (fd table rules, POSIX signals, Unix path namespace, Unix struct layout helpers). Composable modules; Linux-only policy stays in linuxserver."
+license = "Apache-2.0"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+easy-abirt = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }

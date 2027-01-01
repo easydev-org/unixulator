@@ -50,6 +50,7 @@ dependencies = [
  "easyrt",
  "ux-abi-layout",
  "ux-hostsys",
+ "ux-unix",
 ]
 
 [[package]]
@@ -59,3 +60,10 @@ version = "0.1.0"
 [[package]]
 name = "ux-hostsys"
 version = "0.1.0"
+
+[[package]]
+name = "ux-unix"
+version = "0.1.0"
+dependencies = [
+ "easy-abirt",
+]
