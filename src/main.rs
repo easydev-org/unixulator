@@ -5350,6 +5350,8 @@ fn main() -> ! {
     // event loop non-blockingly alongside guest faults.
     if let Some(rec_ep) = e::create_endpoint(e::CAP_SEND | e::CAP_RECV) {
         unsafe { RECONF_EP = rec_ep as u64; }
+        let ok = e::publish_interface(easy_svc::reconfig::IF_RECONFIG, rec_ep);
+        console(b"[lsrv] IF_RECONFIG publish="); putn(ok as u64); console(b"\n");
     }
     // easyos P1-2: a Notification bound to this server's TCB; the kernel
     // timer (SYS_EXT_NTFN_TIMEOUT) signals it to cancel the blocking receive
@@ -5596,7 +5598,10 @@ fn main() -> ! {
             // wake us through a guest syscall. Infinite-timeout waiters are
             // woken by wake_* after each guest syscall, so with none of those we
             // can block in recvv (no kernel-trap polling while the guest runs).
-            let has_epoll = procs.iter().any(|p| !p.exited && (
+            // With the optional IF_RECONFIG endpoint attached, poll the fault
+            // loop periodically (as with parked timers) so zone managers'
+            // plan queries are drained while the guest is idle.
+            let has_epoll = unsafe { RECONF_EP != 0 } || procs.iter().any(|p| !p.exited && (
                 sleep_parked(p.tid)
                 || p.itimer_next != 0
                 || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
@@ -5650,6 +5655,7 @@ fn main() -> ! {
                         if twoke {
                             let woke = <LinuxPersonality as easy_abirt::Personality>::on_timer(&mut procs);
                             last_chk_ms = if woke { u64::MAX } else { mono_ms() };
+                            if unsafe { RECONF_EP != 0 } { n = 0; break; }
                             continue;
                         }
                         // A real fault-endpoint message with n == 0 (empty
@@ -6570,6 +6576,12 @@ fn main() -> ! {
                         let _ = e::reply(0);
                     }
                 }
+                if unsafe { RECONF_EP != 0 } && procs[pi].pending_pipe.is_none() {
+                    // Reply and return to the poll loop so IF_RECONFIG is served.
+                    tf_store(&procs[pi], &wregs);
+                    let _ = e::reply(0);
+                    continue;
+                }
                 if procs.iter().any(|p| !p.exited) && procs[pi].pending_pipe.is_none() {
                     let nrx = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &wregs[..TF_WORDS], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
                     if nrx == usize::MAX { continue; }
@@ -6616,7 +6628,7 @@ fn main() -> ! {
         });
         let parked_any = has_parked(&procs);
         if tsc0 != 0 { unsafe { ST_SCAN_NS += mono_ns().saturating_sub(tsc0); } }
-        if has_evdev_waiter || parked_any {
+        if has_evdev_waiter || parked_any || unsafe { RECONF_EP != 0 } {
             // At least one task is parked in epoll_wait/nanosleep/evdev read:
             // reply and return to the poll loop so readiness/timers are
             // re-checked (a blocking reply_recv_regs would never reach wakers).

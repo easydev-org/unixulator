@@ -2,11 +2,7 @@
 use easy_svc::proto::{IF_DISPLAY_MGR, IF_FS_OPEN, IF_INIT_CTL, IF_INPUT, IF_MEMMGR, IF_NET_REQ};
 use easy_svc::service::{CapDecl, InterfaceDecl, ServiceDecl};
 
-pub const PROVIDES: &[InterfaceDecl] = &[
-    // P0-2: the evaluated per-zone service plan is published on this endpoint
-    // for zone managers (zoned OP_RECONFIG); optional for consumers.
-    InterfaceDecl { kind: easy_svc::reconfig::IF_RECONFIG, name: b"reconfig" },
-];
+pub const PROVIDES: &[InterfaceDecl] = &[];
 pub const REQUIRES: &[CapDecl] = &[
     CapDecl::OwnEndpoint,
     CapDecl::OwnReply,

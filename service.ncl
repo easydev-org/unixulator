@@ -16,10 +16,7 @@ lib.mkService {
   name = "linuxserver",
   version = "0.1.0",
   kind = "server",
-  # P0-2: IF_RECONFIG endpoint publishes the evaluated per-zone service plan
-  # (served by linuxserver from reconfigured's RECONF_PLAN_SET) so zone
-  # managers can reconcile their dynamic instances.
-  provides = [ { kind = 27, name = "reconfig" } ],
+  provides = [],
   requires_of = fun _opts => [
     { kind = "own_ep" },
     { kind = "own_reply" },

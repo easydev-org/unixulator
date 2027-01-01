@@ -454,6 +454,18 @@ pub fn cap_delete(slot: usize) -> u64 {
 pub fn create_endpoint(_rights: u8) -> Option<usize> {
     unsafe { create_any(rt::OT_ENDPOINT, 4).ok().map(|s| s as usize) }
 }
+
+/// Publish a capability (endpoint) to init so it can mint provider endpoints
+/// for services that require this interface: copies the cap (with badge 0)
+/// into init's CSpace using the `IF_INIT_CTL` bootstrap protocol `OP_PUBLISH_IF`
+/// (op 23) — init stores it in its interface table under `kind`.
+pub fn publish_interface(kind: u16, slot: usize) -> bool {
+    let s = st();
+    if s.init_ep == 0 { return false; }
+    let m = unsafe { easy_svc::ipc::call(s.init_ep, 23, &[kind as u64], &[slot as u64]) };
+    let r = easy_svc::session::Reply(m.get(0));
+    !r.is_err() && r.value() == 1
+}
 pub fn create_shared_page(_rights: u8) -> Option<usize> {
     unsafe { create_frame_any().ok().map(|s| s as usize) }
 }
