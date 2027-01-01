@@ -5273,6 +5273,10 @@ fn main() -> ! {
         Some(x) => x, None => { console(b"[lsrv] ep objid fail\n"); e::exit(1) }
     };
     unsafe { HANDLER_EP = ep; HANDLER_EP_ID = ep_id; }
+    // easyos P1-2: a Notification bound to this server's TCB; the kernel
+    // timer (SYS_EXT_NTFN_TIMEOUT) signals it to cancel the blocking receive
+    // of the parked-waiter loop (no yield-poll spin while guests sleep).
+    let have_timer = e::timer_notification_init().is_some();
 
     // ---- VFS backend selection: easyos fs server (FsSession) or embedded ----
     let mut fs_ep: Option<u64> = None;
@@ -5530,40 +5534,52 @@ fn main() -> ! {
                         console(b"\n");
                     } }
                 }
-                let mut idle = 0u32;
                 let mut last_chk_ms = u64::MAX;
                 let tw0 = if stats_enabled() { mono_ns() } else { 0 };
                 loop {
-                    n = e::recvv_nb(ep_id, &mut w[..8]);
-                    if n != 0 && n != usize::MAX { break; }
-                    if procs.iter().all(|p| p.exited) { break; }
-                    // A parked task can only become woken by a timer deadline or
-                    // an fd becoming ready. Timers tick at 10 ms (clock page
-                    // resolution), so re-scanning every spin just burns CPU and
-                    // allocates per-waiter epoll snapshots; check once per ms.
+                    // Timers/fd readiness may have already expired.
                     let now = mono_ms();
-                    // Re-scan at most every 4 ms (the guest timer tick is 10 ms).
-                    // With a long nanosleep parked, a 1 ms cadence spun the
-                    // server millions of times (measured: 6.8M yields / 200 s on
-                    // an i3 session), stealing CPU from the guest vCPUs.
                     if now >= last_chk_ms.wrapping_add(4) || last_chk_ms == u64::MAX {
                         last_chk_ms = now;
                         let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
                         if woke { continue; }
                     }
-                    // No guest message pending: yield immediately so the guest
-                    // tasks (same CPU as the server) get the CPU instead of
-                    // competing with a server spin loop. The next guest syscall
-                    // wakes us via the fault endpoint.
-                    // Do NOT call e::sleep(1) here: it busy-yields for a full
-                    // 10 ms without polling the endpoint, so every guest
-                    // syscall arriving during that window waits up to 10 ms
-                    // before the server sees it. A single yield lets runnable
-                    // guest tasks run and re-polls the fault endpoint on the
-                    // next iteration; the once-per-ms deadline check above
-                    // still wakes epoll/poll/select/sleepers on time.
-                    idle += 1;
-                    let _ = idle;
+                    if have_timer {
+                        // easyos P1-2: arm the bound notification for the next
+                        // parked deadline (clamped to a 4 ms poll slice for
+                        // non-timer sources: evdev pump / timerfd / itimer) and
+                        // block in SYS_RECV. A guest fault-endpoint message or
+                        // the timer signal (which cancels the receive) wakes us.
+                        let wait_ms = match next_parked_deadline_ms(&procs) {
+                            Some(d) => d.saturating_sub(now).clamp(1, 4),
+                            None => 4,
+                        };
+                        let _ = e::timer_arm_us(wait_ms * 1000);
+                        n = e::recvv(ep_id, &mut w[..8]);
+                        if n != 0 && n != usize::MAX {
+                            let _ = e::timer_arm_us(0);
+                            break;
+                        }
+                        if procs.iter().all(|p| p.exited) { let _ = e::timer_arm_us(0); break; }
+                        if e::take_timer_woke() {
+                            let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
+                            last_chk_ms = if woke { u64::MAX } else { mono_ms() };
+                            continue;
+                        }
+                        // A real fault-endpoint message with n == 0 (empty
+                        // notify): loop back to wait again.
+                        continue;
+                    }
+                    // Fallback without the notification timer (strict kernel):
+                    // non-blocking poll + yield.
+                    n = e::recvv_nb(ep_id, &mut w[..8]);
+                    if n != 0 && n != usize::MAX { break; }
+                    if procs.iter().all(|p| p.exited) { break; }
+                    if now >= last_chk_ms.wrapping_add(4) || last_chk_ms == u64::MAX {
+                        last_chk_ms = now;
+                        let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
+                        if woke { continue; }
+                    }
                     unsafe { ST_SPIN += 1; ST_YIELD += 1; }
                     e::yield_now();
                 }
@@ -6649,6 +6665,28 @@ fn clear_child_tid_and_wake(procs: &mut Vec<Proc>, idx: usize) {
             }
         }
     }
+}
+
+/// Earliest finite timer deadline (mono_ms) among parked tasks: nanosleep,
+/// itimer, epoll/poll/select timeouts and armed timerfds. None when every
+/// parked waiter has an infinite timeout (only external input can wake it).
+fn next_parked_deadline_ms(procs: &[Proc]) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let mut consider = |d: u64| {
+        if d != u64::MAX { best = Some(match best { Some(b) => b.min(d), None => d }); }
+    };
+    for p in procs.iter() {
+        if p.exited { continue; }
+        if let Some((dl, _)) = p.pending_sleep { consider(dl); }
+        if p.itimer_next != 0 { consider(p.itimer_next); }
+        if let Some((_, _, _, to, dl, _)) = p.pending_epoll { if to >= 0 { consider(dl); } }
+        if let Some((_, _, _, dl, _)) = p.pending_poll { consider(dl); }
+        if let Some((_, _, _, _, dl, _)) = p.pending_select { consider(dl); }
+    }
+    for tf in timerfds().iter().flatten() {
+        if tf.armed && tf.next_ns != 0 { consider(tf.next_ns / 1_000_000); }
+    }
+    best
 }
 
 /// True when some guest task is parked (epoll/poll/nanosleep/evdev read) and

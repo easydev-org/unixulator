@@ -135,6 +135,13 @@ struct State {
     /// it back through the fault reply instead of TCB_WriteRegisters.
     fault_regs: [u64; 18],
     has_fault_regs: bool,
+    /// easyos P1-2: Notification cap slot bound to this server's TCB for the
+    /// notification timer (0 = none/unavailable). Armed with the next parked
+    /// deadline so the server blocks in SYS_RECV instead of polling.
+    timer_ntfn: u64,
+    /// Set when the last blocking recv was woken by the timer notification
+    /// (badge == TIMER_BADGE) rather than by a fault-endpoint message.
+    timer_woke: bool,
 }
 
 static mut STATE: Option<State> = None;
@@ -158,6 +165,7 @@ fn st() -> &'static mut State {
                 reply_pool: Vec::new(),
                 cur_reply: 0, cur_badge: 0, cur_is_fault: false,
                 fault_regs: [0; 18], has_fault_regs: false,
+                timer_ntfn: 0, timer_woke: false,
             });
         }
         STATE.as_mut().unwrap()
@@ -488,6 +496,45 @@ pub fn create_endpoint(_rights: u8) -> Option<usize> {
 }
 pub fn create_shared_page(_rights: u8) -> Option<usize> {
     unsafe { create_frame_any().ok().map(|s| s as usize) }
+}
+
+/// easyos P1-2: create a Notification, mint it with the fixed timer badge and
+/// bind it to this server's TCB (`TCB_BindNotification`). The kernel timer
+/// (`SYS_EXT_NTFN_TIMEOUT`) then signals it with that badge, and a blocking
+/// receive on any endpoint is cancelled and woken by the signal (seL4
+/// sendSignal Idle + bound TCB BlockedOnReceive). Returns the cap slot.
+pub const TIMER_BADGE: u64 = 0x5449_4d45_52; // "TIMER"
+pub fn timer_notification_init() -> Option<usize> {
+    unsafe {
+        let slot = create_any(rt::OT_NOTIFICATION, 6).ok()?;
+        // Give the cap all rights + the fixed timer badge so arm() (send
+        // right) and bind (receive right) both succeed and the signal carries
+        // TIMER_BADGE; cnode_mutate replaces the cap at the same slot.
+        if rt::cnode_mutate(slot, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, slot,
+                            rt::ROOT_DEPTH as u64, TIMER_BADGE, rt::SELF_CNODE).is_err() {
+            let _ = slot_free(slot);
+            return None;
+        }
+        if rt::tcb_bind_notification(rt::SELF_TCB, slot).is_err() {
+            let _ = slot_free(slot);
+            return None;
+        }
+        st().timer_ntfn = slot;
+        Some(slot as usize)
+    }
+}
+/// Arm the bound timer notification for `timeout_us` microseconds (0 = cancel).
+pub fn timer_arm_us(timeout_us: u64) -> bool {
+    let slot = st().timer_ntfn;
+    if slot == 0 { return false; }
+    unsafe { rt::ntfn_set_timeout(slot, timeout_us) == 0 }
+}
+/// True when the last blocking recvv() call was woken by the timer.
+pub fn take_timer_woke() -> bool {
+    let s = st();
+    let v = s.timer_woke;
+    s.timer_woke = false;
+    v
 }
 
 // ---- coreland service clients (displayd / virtio-input / netstack) ----
@@ -1323,6 +1370,17 @@ pub fn recvv(ep: u64, out: &mut [u64]) -> usize {
     if rc == 0 { return usize::MAX; }
     let o = unsafe { rt::syscall_raw(rt::SYS_RECV, ep, 0, [0; 4], rc, 0) };
     st().cur_reply = rc;
+    // A bound-notification signal cancels the blocking receive and returns
+    // with the notification's badge (and an empty message): the timer woke us.
+    if o.cap == TIMER_BADGE && rt::mi_length(o.info) == 0 {
+        // The bound notification cancelled the blocking receive: the reply
+        // object was unlinked by the kernel, return it to the pool so the
+        // next receive takes it again.
+        put_reply(rc);
+        st().cur_reply = 0;
+        st().timer_woke = true;
+        return 0;
+    }
     unsafe { decode_msg(o.info, o.cap, o.mr, out) }
 }
 
