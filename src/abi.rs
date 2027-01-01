@@ -561,24 +561,27 @@ pub fn adopt_recv_cap() -> Option<u64> {
     }
 }
 
-/// Query displayd (IF_DISPLAY_MGR, coreland issue #9 for a typed client):
-/// geometry, acquire a scanout buffer and obtain the arena Frame caps (one or
-/// more 2 MiB Frames, mapped contiguously at ARENA_VA + i*2MiB). Returns false
-/// when no displayd endpoint was granted.
+/// Query displayd through the shared `easy_svc::display::DisplayClient`
+/// (typed IF_DISPLAY_MGR protocol): geometry, head selection (DISPLAY_HEAD
+/// env), acquire a scanout buffer and obtain the arena Frame caps (one or
+/// more 2 MiB Frames, mapped contiguously at ARENA_VA + i*2MiB). Returns
+/// false when no displayd endpoint was granted.
+///
+/// displayd's protocol is per-head only (`OP_INFO`/`OP_HEAD_COUNT`/
+/// `OP_FRAME_COUNT`/`OP_ACQUIRE_HEAD`/`OP_GET_FRAME`/`OP_PRESENT_HEAD`);
+/// head 0 uses the same ops with head = 0.
 pub fn display_init() -> bool {
     let s = st();
     if s.display_ep == 0 { return false; }
-    let (info, _) = svc_call(s.display_ep, 1 /* OP_INFO */, &[], &[]);
-    if info & (1u64 << 63) != 0 { return false; }
-    s.fb_w = (info & 0xffff) as u32;
-    s.fb_h = ((info >> 16) & 0xffff) as u32;
-    s.fb_bpp = ((info >> 32) & 0xff) as u32;
+    let dc = match easy_svc::display::DisplayClient::from_slot(s.display_ep) { Ok(d) => d, Err(_) => return false };
+    let info = match dc.info() { Ok(i) => i, Err(_) => return false };
+    s.fb_w = info.width;
+    s.fb_h = info.height;
+    s.fb_bpp = info.bpp;
     if s.fb_w == 0 || s.fb_h == 0 { s.fb_w = 64; s.fb_h = 48; }
     if s.fb_bpp == 0 { s.fb_bpp = 32; }
-    // Multi-head support (issue #2): read DISPLAY_HEAD=<n> from the startup
-    // env (zone config `display = { kind = "head", head = N }`).  head 0 keeps
-    // the classic OP_ACQUIRE / OP_GET_FRAME path; head N>0 uses
-    // OP_HEAD_COUNT(12) / OP_ACQUIRE_HEAD(13) / OP_GET_FRAME_HEAD(18).
+    // Multi-head: DISPLAY_HEAD=<n> in the startup env (zone config
+    // `display = { kind = "head", head = N }`).
     let mut head: usize = 0;
     {
         let mut i = 0usize;
@@ -596,29 +599,26 @@ pub fn display_init() -> bool {
             i += 1;
         }
     }
-    let (hc, _) = svc_call(s.display_ep, 12 /* OP_HEAD_COUNT */, &[], &[]);
-    let heads = if hc & (1u64 << 63) == 0 && hc >= 1 && hc <= 4 { hc as usize } else { 1 };
+    let heads = dc.head_count().map(|v| v as usize).unwrap_or(1).clamp(1, 4);
     if head >= heads { head = 0; }
     s.fb_head = head;
-    // OP_FRAME_COUNT reports the number of 2 MiB arena Frames. Older displayd
-    // replies with an error (bit63) -> single legacy arena Frame.
-    let (fc, _) = svc_call(s.display_ep, 11 /* OP_FRAME_COUNT */, &[], &[]);
-    let nframes = if fc & (1u64 << 63) == 0 && fc >= 1 && fc <= 32 { fc as usize } else { 1 };
-    let (acq, _) = if head == 0 {
-        svc_call(s.display_ep, 2 /* OP_ACQUIRE */, &[0], &[])
-    } else {
-        svc_call(s.display_ep, 13 /* OP_ACQUIRE_HEAD */, &[head as u64], &[])
-    };
-    s.fb_buf = if acq & (1u64 << 63) != 0 { 0 } else { (acq & 0xff) as u8 };
+    let nframes = dc.frame_count().map(|v| v as usize).unwrap_or(1).clamp(1, 32);
+    let acq = match dc.acquire_head(head as u64) { Ok(v) => v, Err(_) => return false };
+    s.fb_buf = acq;
     s.fb_arena_slots.clear();
     for i in 0..nframes {
-        let (fr, cap) = if head == 0 {
-            svc_call(s.display_ep, 10 /* OP_GET_FRAME */, &[i as u64], &[])
-        } else {
-            svc_call(s.display_ep, 18 /* OP_GET_FRAME_HEAD */, &[head as u64, i as u64], &[])
+        let frame = match dc.get_frame(i as u64) { Ok(f) => f, Err(_) => return false };
+        // The typed client returns the transferred Frame in the safe layer's
+        // receive slot (4095). Move it to a dynamic slot and clear the receive
+        // slot so the next OP_GET_FRAME can install its Frame there too.
+        let recv = frame.into_raw();
+        let arena = slot_alloc();
+        let moved = unsafe {
+            rt::cnode_copy(arena, rt::ROOT_DEPTH as u64, rt::SELF_CNODE, recv,
+                           rt::ROOT_DEPTH as u64, rt::CAP_ALL_RIGHTS, rt::SELF_CNODE).is_ok()
         };
-        if fr & (1u64 << 63) != 0 || cap == 0 { return false; }
-        let arena = match adopt_recv_cap() { Some(c) => c, None => return false };
+        unsafe { let _ = rt::cnode_delete(recv, rt::ROOT_DEPTH as u64); }
+        if !moved { unsafe { let _ = slot_free(arena); } return false; }
         let va = ARENA_VA + (i as u64) * FRAME_SIZE_2M;
         if unsafe { frame_map_any(arena, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }.is_err() {
             unsafe { let _ = slot_free(arena); }
@@ -646,14 +646,8 @@ pub fn fb_arena() -> Option<(Vec<u64>, u64, u64, u8)> {
 pub fn fb_present() -> bool {
     let s = st();
     if s.display_ep == 0 || !s.fb_ready { return false; }
-    // displayd: OP_PRESENT_HEAD takes the GLOBAL buffer id as its only word
-    // (arg = word0; the head is id / MAX_BUFFERS).  Head 0 keeps OP_PRESENT.
-    let (r, _) = if s.fb_head == 0 {
-        svc_call(s.display_ep, 4 /* OP_PRESENT */, &[s.fb_buf as u64], &[])
-    } else {
-        svc_call(s.display_ep, 15 /* OP_PRESENT_HEAD */, &[s.fb_buf as u64], &[])
-    };
-    r & (1u64 << 63) == 0
+    let dc = match easy_svc::display::DisplayClient::from_slot(s.display_ep) { Ok(d) => d, Err(_) => return false };
+    dc.present_head(s.fb_head as u64, s.fb_buf).is_ok()
 }
 
 /// Poll virtio-input for one event word (0 = none). Word layout:
@@ -663,21 +657,23 @@ pub fn has_net() -> bool { st().net_ep != 0 }
 pub fn input_poll() -> Option<u64> {
     let ep = st().input_ep;
     if ep == 0 { return None; }
-    let (r, _) = svc_call(ep, 0x31 /* OP_READ */, &[], &[]);
-    if r & (1u64 << 63) != 0 || r == 0 { None } else { Some(r) }
+    // easy_svc has no typed input client yet; use the typed Endpoint path
+    // (the virtio-inputd OP_READ=0x31 protocol) instead of raw svc_call.
+    let e = easyrt::safe::Endpoint::borrow_slot(ep).ok()?;
+    let m = e.call(0x31 /* OP_READ */, &[]);
+    let r = easy_svc::session::Reply(m.word(0));
+    if r.is_err() || r.value() == 0 { None } else { Some(r.value()) }
 }
 
-/// netstack Call with an optional data Frame cap. Returns the reply word.
+/// netstack Call with an optional data Frame cap (typed `NetClient` protocol;
+/// returns the raw reply word, `u64::MAX` when no netstack endpoint).
 pub fn net_call(op: u64, words: &[u64], frame_cap: u64) -> u64 {
     let ep = st().net_ep;
     if ep == 0 { return u64::MAX; }
-    if frame_cap != 0 {
-        let (r, _) = svc_call(ep, op, words, &[frame_cap]);
-        r
-    } else {
-        let (r, _) = svc_call(ep, op, words, &[]);
-        r
-    }
+    let e = match easyrt::safe::Endpoint::borrow_slot(ep) { Ok(x) => x, Err(_) => return u64::MAX };
+    let m = if frame_cap != 0 { e.call_with_caps(op, words, &[frame_cap]) } else { e.call(op, words) };
+    let r = easy_svc::session::Reply(m.word(0));
+    r.word()
 }
 
 /// Shared 4 KiB scratch Frame for netstack bulk transfers (mapped at
