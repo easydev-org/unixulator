@@ -128,6 +128,13 @@ struct State {
     cur_reply: u64,
     cur_badge: u64,
     cur_is_fault: bool,
+    /// easyos P0-1: full register context from the last UnknownSyscall fault
+    /// (seL4 SYSCALL_MSG_CTX order: RAX,RBX,RCX,RDX,RSI,RDI,RBP,R8..R15,
+    /// FaultIP,SP,FLAGS on x86_64). Valid while `has_fault_regs` is set: the
+    /// delegated syscall path reads it instead of TCB_ReadRegisters and writes
+    /// it back through the fault reply instead of TCB_WriteRegisters.
+    fault_regs: [u64; 18],
+    has_fault_regs: bool,
 }
 
 static mut STATE: Option<State> = None;
@@ -150,6 +157,7 @@ fn st() -> &'static mut State {
                 region_tok_next: 1,
                 reply_pool: Vec::new(),
                 cur_reply: 0, cur_badge: 0, cur_is_fault: false,
+                fault_regs: [0; 18], has_fault_regs: false,
             });
         }
         STATE.as_mut().unwrap()
@@ -1123,7 +1131,14 @@ pub fn set_fault_endpoint(child: usize, ep_slot: Option<usize>) -> bool {
     true
 }
 
-pub fn set_delegate(_tid: usize, _on: bool) -> bool { true }
+/// easyos P0-1 extension: enable/disable syscall delegation on a guest TCB
+/// (`TCB_FLAG_SYSCALL_DELEGATE` via TCB_SetFlags). With it, every guest
+/// `syscall` arrives as a seL4 UnknownSyscall fault carrying the 18-register
+/// context (no ud2/`#UD` rewrite, no TCB_Read/WriteRegisters).
+pub fn set_delegate(tid: usize, on: bool) -> bool {
+    let rec = match find_task(tid as u64) { Some(r) => r, None => return false };
+    unsafe { rt::tcb_set_syscall_delegate(rec.tcb, on).is_ok() }
+}
 
 pub fn start_task(tid: usize) -> bool {
     match find_task(tid as u64) {
@@ -1258,12 +1273,17 @@ unsafe fn decode_msg(info: u64, badge: u64, mr: [u64; 4], out: &mut [u64]) -> us
     s.cur_badge = badge;
     if label == rt::FAULT_UNKNOWN_SYSCALL && n >= 19 {
         s.cur_is_fault = true;
+        // easyos P0-1: keep the full SYSCALL_MSG_CTX register context so the
+        // syscall path does not need TCB_ReadRegisters / TCB_WriteRegisters.
+        s.fault_regs.copy_from_slice(&w[..18]);
+        s.has_fault_regs = true;
         out[0] = FAULT_SYSCALL;
         out[1] = 0;
         out[2] = w[15]; // saved RIP
         out[3] = 0;
         return 4.min(out.len());
     }
+    s.has_fault_regs = false;
     if label == rt::FAULT_VM && n >= 4 {
         s.cur_is_fault = true;
         out[0] = FAULT_VM;
@@ -1331,6 +1351,7 @@ fn finish_reply() -> Option<u64> {
 /// Legacy `reply(word)`: resume the faulted task (fault reply label 0) or
 /// answer a normal Call (one-word reply).
 pub fn reply(word: u64) -> bool {
+    st().has_fault_regs = false;
     let rc = match finish_reply() { Some(c) => c, None => return false };
     let is_fault = st().cur_is_fault;
     unsafe {
@@ -1348,7 +1369,10 @@ pub fn reply(word: u64) -> bool {
 pub fn save_caller() -> Option<usize> {
     // seL4: a Reply object is one-shot and reused only after the reply. Keep
     // the current Reply object for the deferred reply; a fresh Reply object is
-    // taken from the pool by the next recvv().
+    // taken from the pool by the next recvv(). A parked delegated syscall has
+    // its registers written with TCB_WriteRegisters before the deferred
+    // reply, so the captured fault context is no longer used.
+    st().has_fault_regs = false;
     let rc = finish_reply()?;
     Some(rc as usize)
 }
@@ -1378,24 +1402,91 @@ pub fn reply_cap(cap_slot: usize, _word: u64) -> bool {
 /// `TCB_WriteRegisters` for the registers the fault reply does not cover
 /// (`UserException` fault replies only restore FaultIP/SP/FLAGS in seL4; the
 /// full 18-word syscall context is the `UnknownSyscall` fault reply).
+/// easyos P0-1: the reply MRs carry the full 18-register syscall context
+/// (`SYSCALL_MSG_CTX` order) back to the faulted guest; seL4
+/// `handleFaultReply` writes them into the thread's registers and restarts it
+/// (label 0). This is the fault-reply path, not a normal IPC reply.
 pub fn reply_recv_regs(ep: u64, word: u64, out: &mut [u64], regs: &[u64]) -> usize {
-    let is_fault = st().cur_is_fault;
-    let badge = st().cur_badge;
-    if is_fault && !regs.is_empty() {
+    let s = st();
+    let is_fault = s.cur_is_fault;
+    let has_sysctx = is_fault && s.has_fault_regs && !regs.is_empty();
+    let badge = s.cur_badge;
+    if is_fault && !has_sysctx && !regs.is_empty() {
+        // VM / UserException fault replies only cover the arch fault context
+        // (3 words on x86_64), so the edited registers still go through
+        // TCB_WriteRegisters.
         let _ = write_regs(badge as usize, regs);
     }
+    s.has_fault_regs = false;
     let rc = match finish_reply() { Some(c) => c, None => return usize::MAX };
-    let (info, w, mr0) = if is_fault {
-        (rt::mi_new(0, 0, 0, 0), 0u64, 0u64)
+    let o = if has_sysctx {
+        // 18 register words: MR0..3 in registers, msg[4..18] in the IPC buffer.
+        let mut w = [0u64; 18];
+        old_to_sysctx(regs, &mut w);
+        let info = rt::mi_new(0, 0, 0, 18);
+        unsafe {
+            rt::ipc_buf_set(rt::IPC_W_TAG, info);
+            for i in 0..18 { rt::ipc_buf_set(rt::IPC_W_MSG + i, w[i]); }
+            rt::syscall_raw(rt::SYS_REPLY_RECV, ep, info, [w[0], w[1], w[2], w[3]], rc, 0)
+        }
+    } else if is_fault {
+        let info = rt::mi_new(0, 0, 0, 0);
+        unsafe {
+            rt::ipc_buf_set(rt::IPC_W_TAG, info);
+            rt::syscall_raw(rt::SYS_REPLY_RECV, ep, info, [0; 4], rc, 0)
+        }
     } else {
-        (rt::mi_new(0, 0, 0, 1), word, word)
-    };
-    let o = unsafe {
-        rt::ipc_buf_set(rt::IPC_W_TAG, info);
-        rt::ipc_buf_set(rt::IPC_W_MSG, w);
-        rt::syscall_raw(rt::SYS_REPLY_RECV, ep, info, [mr0, 0, 0, 0], rc, 0)
+        let info = rt::mi_new(0, 0, 0, 1);
+        unsafe {
+            rt::ipc_buf_set(rt::IPC_W_TAG, info);
+            rt::ipc_buf_set(rt::IPC_W_MSG, word);
+            rt::syscall_raw(rt::SYS_REPLY_RECV, ep, info, [word, 0, 0, 0], rc, 0)
+        }
     };
     // The reply object is re-armed for the next message by the receive phase.
     st().cur_reply = rc;
     unsafe { decode_msg(o.info, o.cap, o.mr, out) }
+}
+
+/// Take the register context captured from the last UnknownSyscall fault
+/// (SYSCALL_MSG_CTX order). Returns None when the current event is not a
+/// delegated syscall (caller falls back to TCB_ReadRegisters).
+pub fn take_fault_regs() -> Option<[u64; 18]> {
+    let s = st();
+    if !s.has_fault_regs { return None; }
+    Some(s.fault_regs)
+}
+
+/// Drop the captured fault context (after the event was handled another way).
+pub fn clear_fault_regs() { st().has_fault_regs = false; }
+
+#[cfg(target_arch = "x86_64")]
+fn old_to_sysctx(old: &[u64], w: &mut [u64; 18]) {
+    let g = |i: usize| if i < old.len() { old[i] } else { 0 };
+    // old: 0=r15 1=r14 2=r13 3=r12 4=r11 5=r10 6=r9 7=r8 8=rbp 9=rdi 10=rsi
+    //      11=rdx 12=rcx 13=rbx 14=rax 15=vector 16=err 17=rip 18=cs
+    //      19=rflags 20=rsp 21=ss
+    // SYSCALL_MSG_CTX: RAX,RBX,RCX,RDX,RSI,RDI,RBP,R8,R9,R10,R11,R12,R13,R14,
+    //                  R15,FaultIP,SP,FLAGS
+    w[0] = g(14); w[1] = g(13); w[2] = g(12); w[3] = g(11);
+    w[4] = g(10); w[5] = g(9); w[6] = g(8); w[7] = g(7);
+    w[8] = g(6); w[9] = g(5); w[10] = g(4); w[11] = g(3);
+    w[12] = g(2); w[13] = g(1); w[14] = g(0);
+    w[15] = g(17); w[16] = g(20); w[17] = g(19);
+}
+/// Build the old-order TrapFrame register set from a delegated syscall's
+/// SYSCALL_MSG_CTX context (no TCB_ReadRegisters). Linux `syscall` leaves
+/// RCX = return RIP and R11 = RFLAGS, so reconstruct those from the saved
+/// FaultIP/FLAGS (the kernel entry stores 0 in RCX/R11).
+#[cfg(target_arch = "x86_64")]
+pub fn sysctx_to_old(fr: &[u64; 18]) -> [u64; 22] {
+    let mut o = [0u64; 22];
+    let g = |i: usize| if i < fr.len() { fr[i] } else { 0 };
+    o[14] = g(0); o[13] = g(1); o[12] = 0; o[11] = g(3);
+    o[10] = g(4); o[9] = g(5); o[8] = g(6); o[7] = g(7);
+    o[6] = g(8); o[5] = g(9); o[4] = 0; o[3] = g(11);
+    o[2] = g(12); o[1] = g(13); o[0] = g(14);
+    o[17] = g(15); o[20] = g(16); o[19] = g(17);
+    o[18] = 0x23; o[21] = 0x1b;
+    o
 }

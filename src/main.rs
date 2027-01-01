@@ -5226,30 +5226,12 @@ impl GuestFs for LsrvFs {
         copy_node_chunk_to_frame(idx, fpos, want, slot, dst_off);
     }
     fn fallback_size(&self) -> u64 { INIT_GUEST_ELF.len() as u64 }
-    fn patch_exec_page(&self, buf: &mut [u8], idx: Option<usize>, fpos: i64) -> bool {
-        let has_cand = buf.windows(2).any(|w| w[0] == 0x0f && w[1] == 0x05);
-        if !has_cand { return false; }
-        if let Some(i) = idx {
-            if let Some(info) = eh_info(i) {
-                // The ELF carries unwind metadata: only rewrite candidates that
-                // are proven instruction starts of a real syscall. An
-                // unclassifiable candidate is left alone (better a missed
-                // rewrite than corrupting an instruction to jump to garbage).
-                let mut patched = false;
-                for q in 0..buf.len().saturating_sub(1) {
-                    if buf[q] != 0x0f || buf[q + 1] != 0x05 { continue; }
-                    let fo = fpos + q as i64;
-                    if fo < 0 { continue; }
-                    if eh_is_syscall(info, i, fo as u64) == Some(true) {
-                        buf[q] = 0x0f; buf[q + 1] = 0x0b; patched = true;
-                    }
-                }
-                return patched;
-            }
-        }
-        // No ELF unwind metadata (e.g. hand-written fastlib, static images):
-        // fall back to the page-local linear-sweep heuristic.
-        x86patch::patch_syscalls_in_page(buf)
+    fn patch_exec_page(&self, _buf: &mut [u8], _idx: Option<usize>, _fpos: i64) -> bool {
+        // easyos P0-1: guest TCBs run with TCB_FLAG_SYSCALL_DELEGATE, so the
+        // `syscall` instruction traps to the fault endpoint as a seL4
+        // UnknownSyscall fault; no ud2 rewrite of executable pages is needed
+        // (and none happens, keeping the file-cache and COW pages untouched).
+        false
     }
     fn release_shared(&self, pg: &Page) {
         if pg.shm {
@@ -5882,7 +5864,18 @@ fn main() -> ! {
             continue;
         }
         let ttf0 = if stats_enabled() { mono_ns() } else { 0 };
-        let mut wregs = tf_load(&procs[pi]);
+        // easyos P0-1: a delegated syscall arrives as an UnknownSyscall fault
+        // carrying the full 18-register SYSCALL_MSG_CTX context; use it
+        // directly instead of TCB_ReadRegisters (and the fault reply writes
+        // the registers back instead of TCB_WriteRegisters).
+        let mut wregs: [u64; 52] = match if kind == e::FAULT_SYSCALL { e::take_fault_regs() } else { None } {
+            Some(fr) => {
+                let mut t = [0u64; 52];
+                t[..22].copy_from_slice(&e::sysctx_to_old(&fr));
+                t
+            }
+            None => tf_load(&procs[pi]),
+        };
         if stats_enabled() && procs[pi].pid == 7 {
             static mut N10: u32 = 0;
             unsafe { if N10 < 30 { N10 += 1;
