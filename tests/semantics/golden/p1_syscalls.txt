@@ -1,0 +1,22 @@
+creat=1
+stat=1 size=0
+renameat=1
+symlinkat=1
+readlink=p1_t2.txt
+linkat=1
+getdents=1
+sysinfo=1 mem_unit=0
+getrusage=1
+times>=0=1
+getpriority=0
+setpriority=1
+getrlimit=1
+clock_getres=1 nsec=0
+dup3=1
+pwritev=1 preadv=1 data=XYZ
+sendfile=1 off=5
+mincore=1
+mremap=1
+mremap_data=1
+pidfd_open=1
+pidfd_send_signal0=1

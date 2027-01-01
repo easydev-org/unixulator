@@ -1,0 +1,7 @@
+probes/p1_syscalls.c: In function 'main':
+probes/p1_syscalls.c:40:5: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   40 |     write(fd, "hello", 5);
+      |     ^~~~~~~~~~~~~~~~~~~~~
+probes/p1_syscalls.c:77:17: warning: ignoring return value of 'pipe' declared with attribute 'warn_unused_result' [-Wunused-result]
+   77 |     int pfd[2]; pipe(pfd);
+      |                 ^~~~~~~~~

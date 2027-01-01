@@ -2287,7 +2287,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = proc_write(p, fd, ptr, len);
         }
         2 | 257 | 437 => { // open / openat / openat2
-            let (dirfd, ptr, flags) = if nr == 2 { (0xffff_ffffi64, a[0], a[1] as i32) }
+            let (dirfd, ptr, flags) = if nr == 2 { (-100i64, a[0], a[1] as i32) }
                 else if nr == 257 { (a[0] as i32 as i64, a[1], a[2] as i32) }
                 else {
                     // openat2(dirfd, path, how, size): open_how { u64 flags; u64 mode; u64 resolve; }
@@ -2523,7 +2523,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
         }
         89 | 267 => { // readlink / readlinkat(path, buf, bufsiz)
-            let (dirfd, ptr, outptr, len) = if nr == 267 { (a[0] as i32 as i64, a[1], a[2], a[3] as usize) } else { (0xffff_ffffi64, a[0], a[1], a[2] as usize) };
+            let (dirfd, ptr, outptr, len) = if nr == 267 { (a[0] as i32 as i64, a[1], a[2], a[3] as usize) } else { (-100i64, a[0], a[1], a[2] as usize) };
             let raw = gread_cstr(p, ptr, 256);
             // readlinkat(fd, "", ...) refers to the opened file itself.
             if raw.is_empty() && nr == 267 && dirfd >= 3 {
@@ -2828,7 +2828,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
         }
         21 | 269 | 439 => { // access / faccessat / faccessat2
-            let (dirfd, ptr) = if nr == 21 { (0xffff_ffffi64, a[0]) } else { (a[0] as i32 as i64, a[1]) };
+            let (dirfd, ptr) = if nr == 21 { (-100i64, a[0]) } else { (a[0] as i32 as i64, a[1]) };
             let raw = gread_cstr(p, ptr, 256);
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let mut st = [0u8; 144];
@@ -3083,7 +3083,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         80 => { // chdir
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, true) {
                 Ok((rp, KIND_DIR, _, _)) => { p.cwd = rp; ret = 0; }
@@ -3101,7 +3101,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else { ret = -9; }
         }
         83 | 258 => { // mkdir / mkdirat
-            let (dirfd, ptr) = if nr == 258 { (a[0] as i32 as i64, a[1]) } else { (0xffff_ffffi64, a[0]) };
+            let (dirfd, ptr) = if nr == 258 { (a[0] as i32 as i64, a[1]) } else { (-100i64, a[0]) };
             let raw = gread_cstr(p, ptr, 256);
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
@@ -3118,7 +3118,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         84 => { // rmdir
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, false) {
                 Ok((rp, KIND_DIR, _, _)) => {
@@ -3131,7 +3131,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
         }
         87 | 263 => { // unlink / unlinkat
-            let (dirfd, ptr, flags) = if nr == 263 { (a[0] as i32 as i64, a[1], a[2] as i32) } else { (0xffff_ffffi64, a[0], 0) };
+            let (dirfd, ptr, flags) = if nr == 263 { (a[0] as i32 as i64, a[1], a[2] as i32) } else { (-100i64, a[0], 0) };
             let raw = gread_cstr(p, ptr, 256);
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
@@ -3158,8 +3158,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         82 => { // rename
             let a_raw = gread_cstr(p, a[0], 256);
             let b_raw = gread_cstr(p, a[1], 256);
-            let ap = match resolve_at(p, 0xffff_ffff, &a_raw) { Some(x) => x, None => { ret = -2; return ret; } };
-            let bp = match resolve_at(p, 0xffff_ffff, &b_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let ap = match resolve_at(p, -100, &a_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let bp = match resolve_at(p, -100, &b_raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&ap, false) {
                 Ok((arp, kind, sz, mode)) => {
@@ -3183,7 +3183,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         88 => { // symlink(target, linkpath)
             let target = gread_cstr(p, a[0], 512);
             let raw = gread_cstr(p, a[1], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             if v.lstat(&path).is_ok() { ret = -17; }
             else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
@@ -3193,7 +3193,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         76 => { // truncate(path, len)
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, true) {
                 Ok((rp, KIND_FILE, sz, _)) => {
@@ -4386,7 +4386,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         95 => { ret = 0o022; } // umask
         86 => { // link(oldpath, newpath)
             let oldraw = gread_cstr(p, a[0], 256); let newraw = gread_cstr(p, a[1], 256);
-            let op = resolve_at(p, 0xffff_ffff, &oldraw); let np = resolve_at(p, 0xffff_ffff, &newraw);
+            let op = resolve_at(p, -100, &oldraw); let np = resolve_at(p, -100, &newraw);
             match (op, np) {
                 (Some(op), Some(np)) => {
                     let v = vfs();
@@ -4408,7 +4408,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         90 | 91 | 93 | 268 => { // chmod / fchmod / fchown / fchmodat: record the mode
             let v = vfs();
             if nr == 90 || nr == 268 {
-                let (dirfd, ptr) = if nr == 268 { (a[0] as i32 as i64, a[1]) } else { (0xffff_ffffi64, a[0]) };
+                let (dirfd, ptr) = if nr == 268 { (a[0] as i32 as i64, a[1]) } else { (-100i64, a[0]) };
                 let raw = gread_cstr(p, ptr, 256);
                 if let Some(path) = resolve_at(p, dirfd, &raw) {
                     if let Ok((rp, kind, sz, _)) = v.resolve(&path, true) {
@@ -4485,7 +4485,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         85 => { // creat(path, mode) == open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             match fs_open(&path, (0o01101) | 0x40) { // O_WRONLY|O_CREAT|O_TRUNC
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
@@ -4498,7 +4498,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
         }
         92 | 94 | 260 => { // chown / lchown / fchownat
-            let (dirfd, ptr, flags) = if nr == 260 { (a[0] as i32 as i64, a[1], a[4] as i32) } else { (0xffff_ffffi64, a[0], if nr == 94 { 0x100 } else { 0 }) };
+            let (dirfd, ptr, flags) = if nr == 260 { (a[0] as i32 as i64, a[1], a[4] as i32) } else { (-100i64, a[0], if nr == 94 { 0x100 } else { 0 }) };
             let raw = gread_cstr(p, ptr, 256);
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let follow = flags & 0x100 == 0; // AT_SYMLINK_NOFOLLOW
@@ -4509,7 +4509,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let (dirfd, ptr) = match nr {
                 280 => (a[0] as i32 as i64, a[1]),
                 261 => (a[0] as i32 as i64, a[1]),
-                _ => (0xffff_ffffi64, a[0]),
+                _ => (-100i64, a[0]),
             };
             let raw = gread_cstr(p, ptr, 256);
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
