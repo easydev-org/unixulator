@@ -4812,13 +4812,37 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         26 => { // msync(addr, len, flags): anonymous/file pages are always in sync
             ret = 0;
         }
-        27 => { // mincore(addr, len, vec): report every page resident
-            let addr = a[0] & !0xfff; let len = (a[1] + 0xfff) & !0xfff; let vecp = a[2];
-            let npages = (len / 0x1000) as usize;
-            if npages > 0 && vecp != 0 {
-                for i in 0..npages { let v = if p.pages.contains_key(&(addr + (i as u64) * 0x1000)) { 1u8 } else { 0u8 }; gwrite(p, vecp + i as u64, &[v]); }
+        27 => { // mincore(addr, len, vec): resident-page vector (glibc malloc probes with it)
+            // Linux semantics: the whole [addr, addr+len) must be mapped, else
+            // -ENOMEM (-12). glibc's allocator calls mincore() while probing a
+            // candidate range: success means "go on", ENOMEM means "stop", so
+            // returning 0 unconditionally makes e.g. grep loop forever.
+            let addr = a[0]; let len = a[1]; let vecp = a[2];
+            if len == 0 { ret = -22; } // EINVAL (Linux: len must be > 0)
+            else if addr & 0xfff != 0 { ret = -22; }
+            else {
+                let end = addr.saturating_add(len);
+                let first = addr & !0xfff;
+                let last = (end - 1) & !0xfff;
+                let mut mapped_ok = true;
+                let mut va = first;
+                loop {
+                    let have = p.pages.contains_key(&va)
+                        || p.vmas.iter().any(|v| v.start <= va && va < v.end)
+                        || p.huge.keys().any(|&hb| hb <= va && va < hb + 0x20_0000);
+                    if !have { mapped_ok = false; break; }
+                    if va == last { break; }
+                    va = va.saturating_add(0x1000);
+                    if va == 0 { mapped_ok = false; break; }
+                }
+                if !mapped_ok { ret = -12; } // ENOMEM
+                else if vecp != 0 {
+                    let npages = ((len + 0xfff) / 0x1000) as usize;
+                    let mut v = alloc::vec![1u8; npages.min(1 << 16)];
+                    gwrite(p, vecp, &v);
+                    ret = 0;
+                } else { ret = 0; }
             }
-            ret = 0;
         }
         40 => { // sendfile(out_fd, in_fd, offset*, count)
             let out_fd = a[0] as i32; let in_fd = a[1] as i32; let offp = a[2]; let count = (a[3] as usize).min(1 << 20);
