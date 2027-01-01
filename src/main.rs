@@ -2289,7 +2289,7 @@ fn netlink_next() -> usize {
     unsafe { NL_NEXT += 1; NL_NEXT }
 }
 
-fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> Option<i64> {
+fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> i64 {
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
     let mut ret: i64 = -38; // -ENOSYS
@@ -2314,10 +2314,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 };
             let raw = gread_cstr(p, ptr, 256);
             let path = resolve_at(p, dirfd, &raw);
-            let path = match path { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match path { Some(x) => x, None => { ret = -2; return ret; } };
             if let Some(oldfd) = proc_fd_path(&path) {
                 // /proc/<pid>/fd/<n>: reopen the underlying open file description.
-                let src = match p.fds.get(oldfd as u64).cloned() { Some(f) => f, None => { ret = -9; return Some(ret); } };
+                let src = match p.fds.get(oldfd as u64).cloned() { Some(f) => f, None => { ret = -9; return ret; } };
                 let mut fd = 3i32;
                 while p.fds.get(fd as u64).is_some() { fd += 1; }
                 let mut nf = src;
@@ -2329,7 +2329,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if fd_pipe_end(&src).is_some() { inc_pipe_end(&src); }
                 fd_put(&mut p.fds, fd, nf);
                 ret = fd as i64;
-                return Some(ret);
+                return ret;
             }
             match fs_open(&path, flags) {
                 Ok(file) => {
@@ -2381,7 +2381,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if f.is_dev == 6 {
                     if let Some(fd2) = p.fds.get_mut(fd as u64) { fd2.pos = off; }
                     ret = proc_read(p, fd, ptr, len);
-                    return Some(ret);
+                    return ret;
                 }
                 let v = vfs();
                 if f.file >= v.nodes.len() { ret = -9; }
@@ -2402,12 +2402,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if f.is_dev == 6 {
                     if let Some(fd2) = p.fds.get_mut(fd as u64) { fd2.pos = off; }
                     ret = proc_write(p, fd, ptr, len);
-                    return Some(ret);
+                    return ret;
                 }
                 let mut tmp = alloc::vec![0u8; len];
                 let got = gread(p, ptr, &mut tmp);
                 let v = vfs();
-                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
+                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
                 let d = &mut v.nodes[i].data;
                 let end = off + got;
                 if end > d.len() { d.resize(end, 0); }
@@ -2475,7 +2475,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if r.is_ok() { gwrite(p, a[2], &st); }
                     r
                 } else {
-                    let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+                    let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
                     let follow = flags & 0x100 == 0; // AT_SYMLINK_NOFOLLOW=0x100
                     let r = if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) };
                     match r { Ok(()) => { gwrite(p, a[2], &st); Ok(()) } Err(e) => Err(e) }
@@ -2501,7 +2501,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     } else { fs_fstat(f.file, &mut st) }
                 } else { Err(-9) }
             } else {
-                let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+                let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
                 let follow = flags & 0x100 == 0;
                 if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) }
             };
@@ -2552,9 +2552,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         ret = n as i64;
                     } else { ret = -2; }
                 } else { ret = -9; }
-                return Some(ret);
+                return ret;
             }
-            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             if let Some(ofd) = proc_fd_path(&path) {
                 if let Some(f) = p.fds.get(ofd as u64).cloned() {
                     let v = vfs();
@@ -2564,7 +2564,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if n > 0 { gwrite(p, outptr, &target[..n]); }
                     ret = n as i64;
                 } else { ret = -9; }
-                return Some(ret);
+                return ret;
             }
             if hostsys::is_proc_self_exe(&path) {
                 let val = p.argv0.clone();
@@ -2600,14 +2600,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             };
             if fixed_noreplace && addr != 0 && overlaps(p, addr & !0xfff, (addr & !0xfff) + len) {
                 ret = -17; // EEXIST
-                return Some(ret);
+                return ret;
             }
             // A non-zero hint must be a canonical user address; glibc passes
             // garbage/high hints (e.g. 0x98968de4...) that produce non-canonical
             // mappings and #GP when touched. Ignore such hints (Linux treats
             // addr as a hint only when not MAP_FIXED).
             let hint_ok = addr >= 0x10000 && addr < 0x0000_8000_0000_0000 && addr & 0xfff == 0;
-            if (fixed || fixed_noreplace) && addr >= 0x0000_8000_0000_0000 { ret = -22; return Some(ret); }
+            if (fixed || fixed_noreplace) && addr >= 0x0000_8000_0000_0000 { ret = -22; return ret; }
             let base = if (fixed || fixed_noreplace) && addr != 0 { addr & !0xfff } else {
                 // Non-fixed: honour a free page-aligned in-range hint, else
                 // allocate from mmap_next, skipping over any existing mapping.
@@ -2633,7 +2633,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if let Some(id) = shm_id {
                 // Shared memory object (memfd / /dev/shm): map the object's own
                 // Frames so writes are visible to every process mapping it.
-                let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(f) => f.size, None => { ret = -9; return Some(ret); } };
+                let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(f) => f.size, None => { ret = -9; return ret; } };
                 let map_len = core::cmp::min(len as usize, size.saturating_sub(off as usize));
                 let map_len = (map_len + 0xfff) & !0xfff;
                 if map_len == 0 { ret = -22; }
@@ -2670,7 +2670,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 // (handle << 32). Pages are materialised from the dumb
                 // buffer's backing frames (Backing::External, DRM tag).
                 let handle = (off >> 32) as u32;
-                if drm_virt::dumb_meta(handle).is_none() { ret = -22; return Some(ret); }
+                if drm_virt::dumb_meta(handle).is_none() { ret = -22; return ret; }
                 push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::External { tag: drm_tag(handle) }, flags: 0, committed: true });
                 ret = base as i64;
             } else if anon {
@@ -2715,7 +2715,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     }
                 }
             } else {
-                let file = match p.fds.get(fd as u64).cloned() { Some(f) => f.file, None => { ret = -9; return Some(ret); } };
+                let file = match p.fds.get(fd as u64).cloned() { Some(f) => f.file, None => { ret = -9; return ret; } };
                 let filesz = vfs().size_of(file).saturating_sub(off).min(len);
                 push_vma(p, Vma {
                     start: base, end: base + len, rights, flags: 0, committed: true,
@@ -2846,7 +2846,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         21 | 269 | 439 => { // access / faccessat / faccessat2
             let (dirfd, ptr) = if nr == 21 { (0xffff_ffffi64, a[0]) } else { (a[0] as i32 as i64, a[1]) };
             let raw = gread_cstr(p, ptr, 256);
-            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let mut st = [0u8; 144];
             ret = match fs_stat(&path, &mut st) { Ok(()) => 0, Err(e) => e };
         }
@@ -3099,7 +3099,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         80 => { // chdir
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, true) {
                 Ok((rp, KIND_DIR, _, _)) => { p.cwd = rp; ret = 0; }
@@ -3119,7 +3119,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         83 | 258 => { // mkdir / mkdirat
             let (dirfd, ptr) = if nr == 258 { (a[0] as i32 as i64, a[1]) } else { (0xffff_ffffi64, a[0]) };
             let raw = gread_cstr(p, ptr, 256);
-            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.lstat(&path) {
                 Ok(_) => ret = -17,
@@ -3134,7 +3134,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         84 => { // rmdir
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, false) {
                 Ok((rp, KIND_DIR, _, _)) => {
@@ -3149,7 +3149,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         87 | 263 => { // unlink / unlinkat
             let (dirfd, ptr, flags) = if nr == 263 { (a[0] as i32 as i64, a[1], a[2] as i32) } else { (0xffff_ffffi64, a[0], 0) };
             let raw = gread_cstr(p, ptr, 256);
-            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             let r = v.resolve(&path, false);
             match r {
@@ -3160,7 +3160,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         }
                         v.remove_tree(&rp);
                         ret = 0;
-                        return Some(ret);
+                        return ret;
                     }
                     if flags & 0x200 != 0 { // AT_REMOVEDIR
                         if kind != KIND_DIR { ret = -20; }
@@ -3174,12 +3174,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         82 => { // rename
             let a_raw = gread_cstr(p, a[0], 256);
             let b_raw = gread_cstr(p, a[1], 256);
-            let ap = match resolve_at(p, 0xffff_ffff, &a_raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
-            let bp = match resolve_at(p, 0xffff_ffff, &b_raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let ap = match resolve_at(p, 0xffff_ffff, &a_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let bp = match resolve_at(p, 0xffff_ffff, &b_raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&ap, false) {
                 Ok((arp, kind, sz, mode)) => {
-                    let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } } };
+                    let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } } };
                     let _ = v.materialise(i);
                     v.ensure_upper(i);
                     let data = v.nodes[i].data.clone();
@@ -3199,7 +3199,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         88 => { // symlink(target, linkpath)
             let target = gread_cstr(p, a[0], 512);
             let raw = gread_cstr(p, a[1], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             if v.lstat(&path).is_ok() { ret = -17; }
             else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
@@ -3209,12 +3209,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         76 => { // truncate(path, len)
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, true) {
                 Ok((rp, KIND_FILE, sz, _)) => {
-                    let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
-                    let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
+                    let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
+                    let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
                     let n = a[1] as usize;
                     v.nodes[i].data.resize(n, 0);
                     ret = 0;
@@ -3235,7 +3235,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     }
                 } else {
                     let v = vfs();
-                    let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
+                    let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
                     if n > (8 << 20) { ret = -27; }
                     else { v.nodes[i].data.resize(n, 0); ret = 0; }
                 }
@@ -3404,10 +3404,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let id = (a[0] as i64) - 1;
             let want_addr = a[1];
             let shmflg = a[2];
-            if id < 0 || shm_files().get(id as usize).and_then(|x| x.as_ref()).is_none() { ret = -22; return Some(ret); }
-            let size = match shm_files().get(id as usize).and_then(|x| x.as_ref()) { Some(f) => f.size, None => { ret = -22; return Some(ret); } };
+            if id < 0 || shm_files().get(id as usize).and_then(|x| x.as_ref()).is_none() { ret = -22; return ret; }
+            let size = match shm_files().get(id as usize).and_then(|x| x.as_ref()) { Some(f) => f.size, None => { ret = -22; return ret; } };
             let npages = (size + 0xfff) / 0x1000;
-            if npages == 0 { ret = -22; return Some(ret); }
+            if npages == 0 { ret = -22; return ret; }
             let len = (npages as u64) * 0x1000;
             let overlaps = |p: &Proc, s: u64, e: u64| -> bool {
                 if e <= s { return false; }
@@ -3424,7 +3424,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
                 b
             };
-            if base >= 0x0000_8000_0000_0000 { ret = -22; return Some(ret); }
+            if base >= 0x0000_8000_0000_0000 { ret = -22; return ret; }
             let rights = P_READ | P_WRITE | P_USER;
             let mut k = 0usize;
             while k < npages as usize {
@@ -3486,7 +3486,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else { ret = 0; } // IPC_SET and others: accept
         }
         319 => { // memfd_create(name, flags): anonymous shm object fd
-            let id = match shm_create(0, None) { Some(i) => i, None => { ret = -12; return Some(ret); } };
+            let id = match shm_create(0, None) { Some(i) => i, None => { ret = -12; return ret; } };
             let mut fd = 3i32;
             while p.fds.get(fd as u64).is_some() { fd += 1; }
             let flags = if a[1] & 1 != 0 { 0x80000u32 } else { 0 }; // MFD_CLOEXEC
@@ -3941,7 +3941,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         80 => { // chdir
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, true) {
                 Ok((rp, KIND_DIR, _, _)) => { p.cwd = rp; ret = 0; }
@@ -3961,7 +3961,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         83 | 258 => { // mkdir / mkdirat
             let (dirfd, ptr) = if nr == 258 { (a[0] as i32 as i64, a[1]) } else { (0xffff_ffffi64, a[0]) };
             let raw = gread_cstr(p, ptr, 256);
-            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.lstat(&path) {
                 Ok(_) => ret = -17,
@@ -3975,7 +3975,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         84 => { // rmdir
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, false) {
                 Ok((rp, KIND_DIR, _, _)) => {
@@ -3990,7 +3990,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         87 | 263 => { // unlink / unlinkat
             let (dirfd, ptr, flags) = if nr == 263 { (a[0] as i32 as i64, a[1], a[2] as i32) } else { (0xffff_ffffi64, a[0], 0) };
             let raw = gread_cstr(p, ptr, 256);
-            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             let r = v.resolve(&path, false);
             match r {
@@ -4007,12 +4007,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         82 => { // rename
             let a_raw = gread_cstr(p, a[0], 256);
             let b_raw = gread_cstr(p, a[1], 256);
-            let ap = match resolve_at(p, 0xffff_ffff, &a_raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
-            let bp = match resolve_at(p, 0xffff_ffff, &b_raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let ap = match resolve_at(p, 0xffff_ffff, &a_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let bp = match resolve_at(p, 0xffff_ffff, &b_raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&ap, false) {
                 Ok((arp, kind, sz, mode)) => {
-                    let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } } };
+                    let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } } };
                     let _ = v.materialise(i);
                     v.ensure_upper(i);
                     let data = v.nodes[i].data.clone();
@@ -4032,19 +4032,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         88 => { // symlink(target, linkpath)
             let target = gread_cstr(p, a[0], 512);
             let raw = gread_cstr(p, a[1], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             if v.lstat(&path).is_ok() { ret = -17; }
             else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
         }
         76 => { // truncate(path, len)
             let raw = gread_cstr(p, a[0], 256);
-            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             match v.resolve(&path, true) {
                 Ok((rp, KIND_FILE, sz, _)) => {
-                    let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
-                    let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
+                    let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
+                    let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
                     let n = a[1] as usize;
                     v.nodes[i].data.resize(n, 0);
                     ret = 0;
@@ -4057,7 +4057,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let fd = a[0] as i32;
             if let Some(f) = p.fds.get(fd as u64).cloned() {
                 let v = vfs();
-                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
+                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
                 let n = a[1] as usize;
                 if n > (8 << 20) { ret = -27; }
                 else { v.nodes[i].data.resize(n, 0); ret = 0; }
@@ -4515,7 +4515,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         43 | 288 => { // accept / accept4(fd, addr, addrlen[, flags])
             let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
-            let (sid, _) = match unix_sock_fd(p, fd) { Some(x) => x, None => { ret = -88; return Some(ret); } };
+            let (sid, _) = match unix_sock_fd(p, fd) { Some(x) => x, None => { ret = -88; return ret; } };
             if unsafe { SOCKDBG } {
                 let np = unix_socks().get(sid).and_then(|x| x.as_ref()).map(|l| l.pending.len()).unwrap_or(0);
                 console(b"[lsrv] acc t="); putn(mono_ms()); console(b" pid="); putn(p.pid); console(b" sid="); putn(sid as u64); console(b" pend="); putn(np as u64); console(b"\n");
@@ -4975,7 +4975,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         _ => { ret = -38; }
     }
-    Some(ret)
+    ret
 }
 
 /// execve into an existing Proc: unmap all pages, load the ELF, build stack.
@@ -5490,15 +5490,13 @@ fn main() -> ! {
                             Some(d) => d.saturating_sub(now).clamp(1, 4),
                             None => 4,
                         };
-                        let _ = e::timer_arm_us(wait_ms * 1000);
-                        n = e::recvv(ep_id, &mut w[..8]);
-                        if n != 0 && n != usize::MAX {
-                            let _ = e::timer_arm_us(0);
-                            break;
-                        }
-                        if procs.iter().all(|p| p.exited) { let _ = e::timer_arm_us(0); break; }
-                        if e::take_timer_woke() {
-                            let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
+                        let mut evl = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer };
+                        let (nn, twoke) = evl.recv(&mut w[..8], Some(wait_ms), |ep, out| e::recvv(ep, out));
+                        n = nn;
+                        if n != 0 && n != usize::MAX { break; }
+                        if procs.iter().all(|p| p.exited) { break; }
+                        if twoke {
+                            let woke = <LinuxPersonality as easy_abirt::Personality>::on_timer(&mut procs);
                             last_chk_ms = if woke { u64::MAX } else { mono_ms() };
                             continue;
                         }
@@ -5522,7 +5520,7 @@ fn main() -> ! {
                 if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns().saturating_sub(tw0); } }
             } else {
                 let tw0 = if stats_enabled() { mono_ns() } else { 0 };
-                n = e::recvv(ep_id, &mut w[..8]);
+                n = { let mut ev = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }; ev.wait_msg(&mut w[..8], |ep, out| e::recvv(ep, out)) };
                 if stats_enabled() { unsafe { ST_WAIT_NS += mono_ns().saturating_sub(tw0); } }
             }
         }
@@ -5802,7 +5800,7 @@ fn main() -> ! {
             }
             if procs.iter().any(|p| !p.exited) {
                 if has_parked(&procs) { let _ = e::reply(0); continue; }
-                let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                let k = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &[], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
                 if k != usize::MAX { n = k; have_msg = true; }
             } else { let _ = e::reply(0); }
             continue;
@@ -5810,7 +5808,7 @@ fn main() -> ! {
         if kind != e::FAULT_SYSCALL && !is_ud2_syscall {
             if procs.iter().any(|p| !p.exited) {
                 if has_parked(&procs) { let _ = e::reply(0); continue; }
-                let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                let k = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &[], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
                 if k != usize::MAX { n = k; have_msg = true; }
             } else { let _ = e::reply(0); }
             continue;
@@ -5909,7 +5907,7 @@ fn main() -> ! {
                 let _ = e::task_kill(procs[pi].tid);
                 if procs.iter().any(|p| !p.exited) {
                     if has_parked(&procs) { let _ = e::reply(0); continue; }
-                    let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                    let k = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &[], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
                     if k != usize::MAX { n = k; have_msg = true; }
                 } else { let _ = e::reply(0); }
                 continue;
@@ -5933,7 +5931,7 @@ fn main() -> ! {
             reap_waiters(&mut procs);
             if procs.iter().any(|p| !p.exited) {
                 if has_parked(&procs) { let _ = e::reply(0); continue; }
-                let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                let k = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &[], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
                 if k != usize::MAX { n = k; have_msg = true; }
             } else { let _ = e::reply(0); }
             continue;
@@ -6293,7 +6291,8 @@ fn main() -> ! {
                 }
             }
         }
-        if let Some(v) = ret {
+        {
+            let v = ret;
             if v == i64::MIN && (nr == 35 || nr == 230) {
                 let ms = if nr == 35 { a[0] } else { a[2] };
                 let mut b = [0u8; 16];
@@ -6412,7 +6411,7 @@ fn main() -> ! {
                     }
                 }
                 if procs.iter().any(|p| !p.exited) && procs[pi].pending_pipe.is_none() {
-                    let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
+                    let nrx = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &wregs[..TF_WORDS], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
                     if nrx == usize::MAX { continue; }
                     n = nrx; have_msg = true;
                 } else if procs[pi].pending_pipe.is_none() {
@@ -6468,7 +6467,7 @@ fn main() -> ! {
             continue;
         }
         let tr0 = if stats_enabled() { mono_ns() } else { 0 };
-        let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
+        let nrx = easy_abirt::EventLoop { ep: 0, ep_id: ep_id as u64, have_timer }.reply_recv(&mut w, &wregs[..TF_WORDS], |ep, r, out, regs| e::reply_recv_regs(ep, r, out, regs));
         if stats_enabled() { unsafe { ST_REPLY_NS += mono_ns().saturating_sub(tr0); } }
 
         if nrx == usize::MAX { continue; }
@@ -6860,7 +6859,7 @@ fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
             let pnr = procs[i].pending_pipe_nr;
             let pargs = procs[i].pending_pipe_args;
             let mut dummy = [0u64; 52];
-            let res = match do_syscall(procs, i, pnr, pargs, &mut dummy) { Some(r) => r, None => -38 };
+            let res = do_syscall(procs, i, pnr, pargs, &mut dummy);
             if res == i64::MIN { continue; }
             procs[i].pending_pipe = None;
             let cap = procs[i].pending_pipe_reply.take();
@@ -6969,6 +6968,41 @@ impl easy_abirt::fault::FaultPolicy for LinuxFaultPolicy {
     fn on_fault(&self, ev: easy_abirt::fault::FaultEvent) -> easy_abirt::fault::FaultAction {
         let _ = ev;
         easy_abirt::fault::FaultAction::Resolved
+    }
+}
+
+/// easy-abirt personality for the Linux ABI: the lator's guest state is the
+/// `Vec<Proc>` table, so the trait's associated functions take it directly.
+struct LinuxPersonality;
+
+impl easy_abirt::Personality for LinuxPersonality {
+    type State = Vec<Proc>;
+
+    fn syscall(state: &mut Vec<Proc>, tid: u64, nr: u64, args: &[u64; 6]) -> easy_abirt::Outcome {
+        let pi = match state.iter().position(|p| p.tid as u64 == tid && !p.exited) {
+            Some(i) => i,
+            None => return easy_abirt::Outcome::Exited(0),
+        };
+        let mut w = tf_load(&state[pi]);
+        let v = do_syscall(state, pi, nr, *args, &mut w);
+        tf_store(&state[pi], &w);
+        easy_abirt::Outcome::Done(v)
+    }
+
+    fn fault(state: &mut Vec<Proc>, ev: easy_abirt::FaultEvent) -> easy_abirt::FaultAction {
+        if let Some(vma) = state.iter().find_map(|p| if !p.exited { vma_for(p, ev.addr & !0xfff) } else { None }) {
+            return easy_abirt::fault::vma_fault_action(vma.flags, vma.committed, ev.is_write);
+        }
+        easy_abirt::FaultAction::Signal
+    }
+
+    fn has_parked(state: &mut Vec<Proc>) -> bool { has_parked(state) }
+    fn parked_deadline_ms(state: &mut Vec<Proc>) -> Option<u64> { next_parked_deadline_ms(state) }
+    fn on_timer(state: &mut Vec<Proc>) -> bool {
+        wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state)
+    }
+    fn poll_waiters(state: &mut Vec<Proc>) -> bool {
+        wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state)
     }
 }
 
