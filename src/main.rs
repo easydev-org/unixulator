@@ -4925,6 +4925,121 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 v.create_upper(&path, KIND_FILE, Vec::new(), mode); ret = 0;
             } else { ret = -22; }
         }
+
+        // ---- P1 batch 4: process / signal / capabilities ----
+        322 => { // execveat(dirfd, path, argv, envp, flags)
+            let raw = gread_cstr(p, a[1], 256);
+            let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let mut argv: Vec<Vec<u8>> = Vec::new();
+            if a[2] != 0 {
+                for i in 0..64u64 {
+                    let mut pb = [0u8; 8];
+                    if gread(p, a[2] + i * 8, &mut pb) < 8 { break; }
+                    let pp = rd64(&pb, 0); if pp == 0 { break; }
+                    argv.push(gread_cstr(p, pp, 8192));
+                }
+            }
+            let mut envp_g: Vec<Vec<u8>> = Vec::new();
+            if a[3] != 0 {
+                for i in 0..128u64 {
+                    let mut pb = [0u8; 8];
+                    if gread(p, a[3] + i * 8, &mut pb) < 8 { break; }
+                    let pp = rd64(&pb, 0); if pp == 0 { break; }
+                    envp_g.push(gread_cstr(p, pp, 8192));
+                }
+            }
+            match exec_into_env(p, &path, &argv, &envp_g) {
+                Ok((entry, rsp)) => {
+                    let cloexec_fds: Vec<i32> = p.fds.iter().filter(|(_, f)| f.flags & 0x80000 != 0).map(|(fd, _)| fd as i32).collect();
+                    for fd in cloexec_fds { if let Some(f) = p.fds.close(fd) { close_fd_entry(&f); } }
+                    w[R_RAX] = 0; w[R_RIP] = entry; w[R_RSP] = rsp;
+                    for i in 0..16 { if i != R_RAX { w[i] = 0; } }
+                    ret = 0;
+                }
+                Err(e) => ret = e,
+            }
+        }
+        434 => { // pidfd_open(pid, flags): return a pidfd-like device fd
+            let pid = a[0] as u64;
+            if pid == 0 { ret = -22; }
+            else {
+                let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
+                fd_put(&mut p.fds, fd, Fd { file: pid as usize, pos: 0, is_dir: false, is_dev: 18, flags: 0 });
+                ret = fd as i64;
+            }
+        }
+        424 => { // pidfd_send_signal(pidfd, sig, info, flags)
+            let fd = a[0] as i32; let sig = a[1] as u32;
+            if let Some(f) = p.fds.get(fd).cloned() {
+                if f.is_dev != 18 { ret = -22; }
+                else if f.file as u64 == p.pid { if sig != 0 { p.sig.pending.push(sig); } ret = 0; }
+                else { ret = -3; }
+            } else { ret = -9; }
+        }
+        127 => { // rt_sigpending(set*, sigsetsize)
+            if a[0] != 0 {
+                let mut bits: u64 = 0;
+                for &s in p.sig.pending.iter() { if s < 64 { bits |= 1u64 << s; } }
+                gwrite(p, a[0], &bits.to_le_bytes());
+            }
+            ret = 0;
+        }
+        128 => { // rt_sigtimedwait(set*, info, timeout, sigsetsize)
+            let mut m = [0u8; 8];
+            if a[0] != 0 { gread(p, a[0], &mut m); }
+            let set = u64::from_le_bytes(m);
+            let pos = p.sig.pending.iter().position(|&s| s < 64 && (set >> s) & 1 != 0);
+            match pos {
+                Some(i) => {
+                    let sig = p.sig.pending.remove(i);
+                    if a[1] != 0 {
+                        let mut info = [0u8; 128];
+                        info[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+                        gwrite(p, a[1], &info);
+                    }
+                    ret = sig as i64;
+                }
+                None => ret = -11, // EAGAIN (non-blocking approximated)
+            }
+        }
+        129 | 297 => { // rt_sigqueueinfo / rt_tgsigqueueinfo: self only, queue
+            let (sig, info) = if nr == 129 { (a[1] as u32, a[2]) } else { (a[2] as u32, a[3]) };
+            if sig == 0 { ret = 0; } else {
+                let _ = info;
+                p.sig.pending.push(sig);
+                ret = 0;
+            }
+        }
+        125 => { // capget(hdrp, datap): report an empty capability set
+            if a[0] != 0 { let mut h = [0u8; 8]; h[0..4].copy_from_slice(&(0x20080522u32).to_le_bytes()); gwrite(p, a[0], &h); }
+            if a[1] != 0 { gwrite(p, a[1], &[0u8; 24]); }
+            ret = 0;
+        }
+        126 => { // capset: accept (no-op, no capability restrictions)
+            let _ = (a[0], a[1]);
+            ret = 0;
+        }
+        170 => { // sethostname: accept
+            let _ = (a[0], a[1]);
+            ret = 0;
+        }
+        171 => { // setdomainname: accept
+            let _ = (a[0], a[1]);
+            ret = 0;
+        }
+        135 => { // personality(persona): accept PER_LINUX etc.
+            ret = 0;
+        }
+        251 => { // ioprio_set
+            let _ = (a[0], a[1], a[2]);
+            ret = 0;
+        }
+        252 => { // ioprio_get(which, who): return the default class/data
+            ret = (2 << 13) as i64; // IOPRIO_CLASS_BE, level 0
+        }
+        312 => { // kcmp(pid1, pid2, type, idx1, idx2): same process -> 0
+            if a[0] == a[1] || a[0] == p.pid || a[1] == p.pid { ret = 0; } else { ret = -3; }
+        }
         _ => { ret = -38; }
     }
     ret
