@@ -501,6 +501,26 @@ pub fn initctl_call(op: u64, words: &[u64]) -> u64 {
     m.get(0)
 }
 
+/// Create a fresh 4 KiB Frame cap slot (for the reconfig bridge).
+pub fn bridge_create_frame() -> Result<u64, rt::Error> { unsafe { create_frame_any() } }
+/// Create a fresh 2 MiB LargePage Frame cap slot (for the reconfig bridge,
+/// manifest frames can exceed 4 KiB).
+pub fn bridge_create_frame_2m() -> Result<u64, rt::Error> { unsafe { create_any(ty_2m(), 21) } }
+/// Map a Frame into this server's VSpace at `va` (creating page tables).
+pub fn bridge_frame_map(frame: u64, va: u64) -> Result<(), rt::Error> {
+    unsafe { frame_map_any(frame, rt::SELF_VSPACE, va, rt::CAP_READ_WRITE, 0) }
+}
+
+/// initctl with one extra Frame capability (OP_APPLY_MANIFEST /
+/// OP_MANIFEST_READ): the Frame is transferred to init as the receive-slot
+/// extra cap. Returns the reply envelope word.
+pub fn initctl_call_cap(op: u64, words: &[u64], frame: u64) -> u64 {
+    let s = st();
+    if s.init_ep == 0 { return (1u64 << 63) | 38; }
+    let m = unsafe { easy_svc::ipc::call(s.init_ep, op, words, &[frame]) };
+    m.get(0)
+}
+
 /// Multi-word variant: returns the first `out.len()` reply words (0 when the
 /// bridge has no init endpoint).
 pub fn initctl_call_words(op: u64, words: &[u64], out: &mut [u64]) {

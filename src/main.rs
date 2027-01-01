@@ -2287,13 +2287,16 @@ fn netlink_next() -> usize {
 ///     -> calls initctl op with words, writes the reply word to out, returns 0
 ///   cmd 4 RECONF_NOW_NS: -> monotonic nanoseconds (timing)
 fn reconfig_ioctl(p: &mut Proc, req: u64, arg: u64) -> i64 {
-    if req < 1 || req > 5 { return -25; } // ENOTTY
-    let mut ab = [0u8; 32];
-    if arg == 0 || gread(p, arg, &mut ab) != 32 { return -14; } // EFAULT
+    if req < 1 || req > 6 { return -25; } // ENOTTY
+    let mut ab = [0u8; 48];
+    if arg == 0 || gread(p, arg, &mut ab[..32]) != 32 { return -14; } // EFAULT
+    if req == 6 && gread(p, arg + 32, &mut ab[32..48]) != 16 { return -14; }
     let a = [u64::from_le_bytes(ab[0..8].try_into().unwrap()),
              u64::from_le_bytes(ab[8..16].try_into().unwrap()),
              u64::from_le_bytes(ab[16..24].try_into().unwrap()),
-             u64::from_le_bytes(ab[24..32].try_into().unwrap())];
+             u64::from_le_bytes(ab[24..32].try_into().unwrap()),
+             u64::from_le_bytes(ab[32..40].try_into().unwrap()),
+             u64::from_le_bytes(ab[40..48].try_into().unwrap())];
     match req {
         1 => {
             let (pp, pl, op, oc) = (a[0], a[1] as usize, a[2], a[3] as usize);
@@ -2347,6 +2350,36 @@ fn reconfig_ioctl(p: &mut Proc, req: u64, arg: u64) -> i64 {
             0
         }
         4 => mono_ns() as i64,
+        6 => {
+            // initctl with an extra Frame cap: [op, nwords, words_ptr,
+            // out_ptr, frame_ptr, frame_len]. The guest Frame is mapped into
+            // the server's own VSpace for the call (receive-slot transfer),
+            // so init can read/write it. Returns 0, reply word at out_ptr.
+            let (op, nw, wp, outp, fp, fl) = (a[0], a[1] as usize, a[2], a[3], a[4], a[5] as usize);
+            if nw > 16 || outp == 0 || fp == 0 { return -22; }
+            let mut wb = [0u8; 128];
+            if nw > 0 && gread(p, wp, &mut wb[..nw * 8]) != nw * 8 { return -14; }
+            let mut w = [0u64; 16];
+            for i in 0..nw { w[i] = u64::from_le_bytes(wb[i * 8..i * 8 + 8].try_into().unwrap()); }
+            // Create a 4 KiB server Frame, copy the guest bytes into it, pass
+            // its cap as the extra cap to init, then copy the reply back.
+            let slot = match crate::abi::bridge_create_frame_2m() { Ok(s) => s, Err(_) => return -12 };
+            let va = 0x7000_B000_0000u64;
+            if crate::abi::bridge_frame_map(slot, va).is_err() {
+                unsafe { e::slot_free(slot); }
+                return -12;
+            }
+            let n = fl.min(2 << 20);
+            let mut tmp = alloc::vec![0u8; n];
+            if n > 0 && gread(p, fp, &mut tmp) != n { unsafe { e::slot_free(slot); } return -14; }
+            unsafe { for i in 0..n { *((va as *mut u8).add(i)) = tmp[i]; } }
+            let r = crate::abi::initctl_call_cap(op, &w[..nw], slot);
+            unsafe { for i in 0..n { tmp[i] = *((va as *const u8).add(i)); } }
+            if n > 0 { gwrite(p, fp, &tmp); }
+            unsafe { let _ = e::unmap_frame(slot as usize); e::slot_free(slot); }
+            gwrite(p, outp, &r.to_le_bytes());
+            0
+        }
         5 => {
             // Multi-word initctl: [op, nwords, words_ptr, out_ptr] -> writes
             // up to 3 reply words (24 bytes) at out_ptr, returns 0.
