@@ -15,8 +15,14 @@
 //! vfs_mod.rs + drm_virt.rs), which is why there is no `ux-linux` crate. This crate holds
 //! only the FreeBSD personality.
 //!
-//! **Status: stub** — no syscall is implemented yet; every syscall returns
-//! `ENOSYS` (FreeBSD errno 78) and every fault is reported as `Signal`.
+//! **Status: stub placeholder** — no syscall is implemented yet; every syscall
+//! returns `ENOSYS` (FreeBSD errno 78) and every fault is reported as `Signal`.
+//!
+//! Note: a lator is deployed as a **server binary** (like `linuxserver`), not
+//! as a library. If/when FreeBSD becomes a real lator it should become its own
+//! server binary (e.g. `freebsdserver` in its own repository, depending on
+//! `easy-abirt` + `ux-unix`), not a crate exported for others to link. This
+//! crate is only a placeholder for the personality module layout.
 
 #![no_std]
 #![allow(unsafe_code, dead_code)]

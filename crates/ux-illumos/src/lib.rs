@@ -16,8 +16,14 @@
 //! vfs_mod.rs + drm_virt.rs), which is why there is no `ux-linux` crate. This crate holds
 //! only the illumos personality.
 //!
-//! **Status: stub** — no syscall is implemented yet; every syscall returns
-//! `ENOSYS` (illumos errno 90) and every fault is reported as `Signal`.
+//! **Status: stub placeholder** — no syscall is implemented yet; every syscall
+//! returns `ENOSYS` (illumos errno 90) and every fault is reported as `Signal`.
+//!
+//! Note: a lator is deployed as a **server binary** (like `linuxserver`), not
+//! as a library. If/when illumos becomes a real lator it should become its own
+//! server binary (e.g. `illumosserver` in its own repository, depending on
+//! `easy-abirt` + `ux-unix`), not a crate exported for others to link. This
+//! crate is only a placeholder for the personality module layout.
 
 #![no_std]
 #![allow(unsafe_code, dead_code)]
