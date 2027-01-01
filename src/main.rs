@@ -4449,6 +4449,144 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
             ret = 0;
         }
+
+        // ---- P1: common Linux syscalls previously returning ENOSYS ----
+        78 => { // getdents(fd, dirp, count) — legacy dirent (no d_type, name at 18)
+            let fd = a[0] as i32; let dirp = a[1]; let count = (a[2] as usize).min(1 << 20);
+            if let Some(f) = p.fds.get(fd).cloned() {
+                let v = vfs();
+                if !f.is_dir { ret = -20; }
+                else {
+                    let ents = v.readdir(&v.nodes[f.file].path.clone()).unwrap_or_default();
+                    let mut buf = alloc::vec![0u8; count];
+                    let mut off = f.pos;
+                    let mut o = 0usize;
+                    while off < ents.len() + 2 {
+                        let name: Vec<u8> = if off == 0 { b".".to_vec() }
+                            else if off == 1 { b"..".to_vec() }
+                            else if off - 2 < ents.len() { ents[off - 2].1.clone() }
+                            else { break; };
+                        let reclen = (18 + name.len() + 1 + 7) & !7;
+                        if o + reclen > count { break; }
+                        let e = &mut buf[o..o + reclen];
+                        e[0..8].copy_from_slice(&((off + 1) as u64).to_le_bytes());
+                        e[8..16].copy_from_slice(&((off + 1) as i64).to_le_bytes());
+                        e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+                        e[18..18 + name.len()].copy_from_slice(&name);
+                        e[18 + name.len()] = 0;
+                        o += reclen;
+                        off += 1;
+                    }
+                    if o > 0 { gwrite(p, dirp, &buf[..o]); }
+                    if let Some(ff) = p.fds.get_mut(fd) { ff.pos = off; }
+                    ret = o as i64;
+                }
+            } else { ret = -9; }
+        }
+        85 => { // creat(path, mode) == open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)
+            let raw = gread_cstr(p, a[0], 256);
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            match fs_open(&path, (0o01101) | 0x40) { // O_WRONLY|O_CREAT|O_TRUNC
+                Ok(file) => {
+                    let is_dir = vfs().kind_of(file) == KIND_DIR;
+                    let mut fd = 3i32;
+                    while p.fds.get(fd).is_some() { fd += 1; }
+                    fd_put(&mut p.fds, fd, Fd { file, pos: 0, is_dir, is_dev: 0, flags: 0 });
+                    ret = fd as i64;
+                }
+                Err(e) => ret = e,
+            }
+        }
+        92 | 94 | 260 => { // chown / lchown / fchownat
+            let (dirfd, ptr, flags) = if nr == 260 { (a[0] as i32 as i64, a[1], a[4] as i32) } else { (0xffff_ffffi64, a[0], if nr == 94 { 0x100 } else { 0 }) };
+            let raw = gread_cstr(p, ptr, 256);
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let follow = flags & 0x100 == 0; // AT_SYMLINK_NOFOLLOW
+            let r = if follow { fs_stat(&path, &mut [0u8; 144]) } else { fs_lstat(&path, &mut [0u8; 144]) };
+            ret = match r { Ok(()) => 0, Err(e) => e };
+        }
+        132 | 235 | 261 | 280 => { // utime / utimes / futimesat / utimensat: accept for existing paths
+            let (dirfd, ptr) = match nr {
+                280 => (a[0] as i32 as i64, a[1]),
+                261 => (a[0] as i32 as i64, a[1]),
+                _ => (0xffff_ffffi64, a[0]),
+            };
+            let raw = gread_cstr(p, ptr, 256);
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let follow = !(nr == 280 && (a[3] as i32 & 0x100) != 0);
+            let r = if follow { fs_stat(&path, &mut [0u8; 144]) } else { fs_lstat(&path, &mut [0u8; 144]) };
+            ret = match r { Ok(()) => 0, Err(e) => e };
+        }
+        264 | 316 => { // renameat / renameat2(olddirfd, old, newdirfd, new, flags)
+            let a_raw = gread_cstr(p, a[1], 256);
+            let b_raw = gread_cstr(p, a[3], 256);
+            let ap = match resolve_at(p, a[0] as i32 as i64, &a_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let bp = match resolve_at(p, a[2] as i32 as i64, &b_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let flags = if nr == 316 { a[4] as u32 } else { 0 };
+            let v = vfs();
+            if flags & 2 != 0 { ret = -22; } // RENAME_EXCHANGE unsupported
+            else if flags & 1 != 0 && v.lstat(&bp).is_ok() { ret = -17; } // RENAME_NOREPLACE
+            else {
+                match v.resolve(&ap, false) {
+                    Ok((arp, kind, sz, mode)) => {
+                        let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } } };
+                        let _ = v.materialise(i);
+                        v.ensure_upper(i);
+                        let data = v.nodes[i].data.clone();
+                        v.remove_tree(&arp);
+                        let ni = v.create_upper(&bp, kind, data, mode);
+                        v.nodes[ni].path = bp.clone();
+                        v.idx.insert(bp.clone(), ni);
+                        ret = 0;
+                    }
+                    Err(e) => ret = e,
+                }
+            }
+        }
+        265 => { // linkat(olddirfd, old, newdirfd, new, flags)
+            let a_raw = gread_cstr(p, a[1], 256);
+            let b_raw = gread_cstr(p, a[3], 256);
+            let ap = match resolve_at(p, a[0] as i32 as i64, &a_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let bp = match resolve_at(p, a[2] as i32 as i64, &b_raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let v = vfs();
+            if v.lstat(&bp).is_ok() { ret = -17; }
+            else {
+                match v.resolve(&ap, false) {
+                    Ok((arp, kind, sz, mode)) => {
+                        let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } } };
+                        let _ = v.materialise(i);
+                        let data = v.nodes[i].data.clone();
+                        v.create_upper(&bp, kind, data, mode);
+                        ret = 0;
+                    }
+                    Err(e) => ret = e,
+                }
+            }
+        }
+        266 => { // symlinkat(target, newdirfd, linkpath)
+            let target = gread_cstr(p, a[0], 512);
+            let raw = gread_cstr(p, a[2], 256);
+            let path = match resolve_at(p, a[1] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let v = vfs();
+            if v.lstat(&path).is_ok() { ret = -17; }
+            else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
+        }
+        274 => { // get_robust_list(pid, head_ptr, len_ptr): report a 24-byte head
+            if a[1] != 0 { gwrite(p, a[1], &0u64.to_le_bytes()); }
+            if a[2] != 0 { gwrite(p, a[2], &24u64.to_le_bytes()); }
+            ret = 0;
+        }
+        187 | 277 => { ret = 0; } // readahead / sync_file_range: in-memory VFS, accept
+        188 | 189 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 => { ret = -95; } // xattr: ENOTSUP (no xattr storage)
+        452 => { // fchmodat2(dirfd, path, mode, flags)
+            let raw = gread_cstr(p, a[1], 256);
+            let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let v = vfs();
+            if let Ok((rp, kind, sz, _)) = v.resolve(&path, false) {
+                let i = if let Some(&i) = v.idx.get(&rp) { i } else if let Ok(i) = v.node_for_lower(&rp, kind, sz) { i } else { usize::MAX };
+                if i != usize::MAX { v.nodes[i].mode = (v.nodes[i].mode & 0o170000) | ((a[2] as u32) & 0o7777); ret = 0; } else { ret = -2; }
+            } else { ret = -2; }
+        }
         _ => { ret = -38; }
     }
     ret

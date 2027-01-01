@@ -1,6 +1,6 @@
 {
-  "enosys_literals": 10,
-  "enotty_literals": 6,
-  "explicit_noop_arms": 27,
-  "unknown_syscalls": 226
+  "enosys_literals": 7,
+  "enotty_literals": 4,
+  "explicit_noop_arms": 18,
+  "unknown_syscalls": 197
 }
