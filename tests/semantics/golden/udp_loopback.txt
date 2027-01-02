@@ -1,0 +1,7 @@
+sock=1,1
+bind_a=1
+port_a=1
+bind_b=1
+sendto=9
+recvfrom=9 data=hello-udp
+from_port_ok=1

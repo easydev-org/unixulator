@@ -1751,6 +1751,9 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
                 if st == 1 { rev = EPOLLOUT; }
                 if st == 0 { rev |= EPOLLHUP; }
             }
+        } else if f.is_dev == 19 { // UDP: readable when datagrams queued, always writable
+            rev = EPOLLOUT;
+            if udp_socks().get(f.file).and_then(|x| x.as_ref()).map(|u| !u.rx.is_empty()).unwrap_or(false) { rev |= EPOLLIN; }
         } else if f.is_dev == 17 { // inotify: readable when events are queued
             if inotifys().get(f.file).and_then(|x| x.as_ref()).map(|i| !i.events.is_empty()).unwrap_or(false) { rev = EPOLLIN; }
         }
@@ -1972,6 +1975,10 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
 }
 fn close_fd_entry(f: &Fd) {
     if f.is_dev == 7 || fd_pipe_end(f).is_some() { mark_io_dirty(); }
+    if f.is_dev == 19 {
+        if let Some(slot) = udp_socks().get_mut(f.file) { *slot = None; }
+        return;
+    }
     if f.is_dev == 17 {
         if let Some(slot) = inotifys().get_mut(f.file) { *slot = None; }
         return;
@@ -2487,6 +2494,39 @@ fn net_sock_read(h: u64, out: &mut [u8]) -> usize {
     out[..n].copy_from_slice(src);
     n
 }
+// ---- P0.9 UDP + loopback (127.0.0.1) -------------------------------------
+// UDP sockets are implemented locally in linuxserver for loopback (no netd
+// needed): each bound UDP socket has a port and an rx queue. sendto to
+// 127.0.0.1 delivers to the bound socket (or is dropped); sends to other IPs
+// go through netd OP_UDP_BIND/OP_UDP_SEND if a net interface is present.
+struct UdpSock { port: u16, rx: Vec<(Vec<u8>, [u8; 4], u16)>, bound: bool }
+static mut UDP_SOCKS: Option<Vec<Option<UdpSock>>> = None;
+fn udp_socks() -> &'static mut Vec<Option<UdpSock>> {
+    unsafe { if UDP_SOCKS.is_none() { UDP_SOCKS = Some(Vec::new()); } UDP_SOCKS.as_mut().unwrap() }
+}
+fn udp_new() -> usize { let t = udp_socks(); let id = t.len(); t.push(Some(UdpSock { port: 0, rx: Vec::new(), bound: false })); id }
+fn udp_bind(id: usize, port: u16) -> bool {
+    if port == 0 {
+        // ephemeral
+        let mut p = 40000u16;
+        while udp_socks().iter().any(|x| x.as_ref().map(|u| u.port == p).unwrap_or(false)) { p += 1; }
+        if let Some(u) = udp_socks().get_mut(id).and_then(|x| x.as_mut()) { u.port = p; u.bound = true; }
+        return true;
+    }
+    if udp_socks().iter().enumerate().any(|(i, x)| i != id && x.as_ref().map(|u| u.port == port && u.bound).unwrap_or(false)) { return false; }
+    if let Some(u) = udp_socks().get_mut(id).and_then(|x| x.as_mut()) { u.port = port; u.bound = true; }
+    true
+}
+/// Deliver a datagram to the loopback UDP socket bound to `port`.
+fn udp_deliver(port: u16, data: &[u8], src_ip: [u8; 4], src_port: u16) -> bool {
+    for u in udp_socks().iter_mut() {
+        if let Some(u) = u.as_mut() {
+            if u.bound && u.port == port { u.rx.push((data.to_vec(), src_ip, src_port)); mark_io_dirty(); return true; }
+        }
+    }
+    false
+}
+
 fn net_sock_write(h: u64, data: &[u8]) -> usize {
     if h == 0 || data.is_empty() { return 0; }
     let (cap, va) = match e::net_frame() { Some(x) => x, None => return 0 };
@@ -4346,7 +4386,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let nonblock = ty & 0x800 != 0;
                 let cloexec = ty & 0x80000 != 0;
                 let base_ty = ty & 0xf;
-                if base_ty != 1 { ret = -94; }
+                if base_ty == 2 { // SOCK_DGRAM: local UDP socket (loopback) + netd when available
+                    let id = udp_new();
+                    let mut fd = 3i32;
+                    while p.fds.get(fd).is_some() { fd += 1; }
+                    fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 19, flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
+                    ret = fd as i64;
+                } else if base_ty != 1 { ret = -94; }
                 else if !e::has_net() { ret = -97; }
                 else {
                     let mut fd = 3i32;
@@ -4370,7 +4416,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         42 => { // connect(fd, addr, len)
             let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
-            if p.fds.get(fd).map(|f| f.is_dev == 16).unwrap_or(false) {
+            if p.fds.get(fd).map(|f| f.is_dev == 19).unwrap_or(false) {
+                ret = 0; // UDP connect: accept (peer ignored; sendto supplies addr)
+            } else if p.fds.get(fd).map(|f| f.is_dev == 16).unwrap_or(false) {
                 if alen < 16 { ret = -22; }
                 else {
                     let mut sb = [0u8; 16];
@@ -4480,11 +4528,53 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         44 => { // sendto(fd, buf, len, flags, addr, addrlen) -> same as write/send
             let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize;
-            ret = proc_write(p, fd, ptr, len);
+            if p.fds.get(fd).map(|f| f.is_dev == 19).unwrap_or(false) {
+                // UDP sendto: loopback 127.0.0.1 delivers to the bound socket.
+                if a[4] == 0 || a[5] < 16 { ret = -22; }
+                else {
+                    let mut sb = [0u8; 16]; gread(p, a[4], &mut sb);
+                    let port = u16::from_be_bytes([sb[2], sb[3]]);
+                    let ip = [sb[4], sb[5], sb[6], sb[7]];
+                    let mut data = alloc::vec![0u8; len.min(65536)];
+                    let got = gread(p, ptr, &mut data);
+                    let id = p.fds.get(fd).map(|f| f.file).unwrap_or(0);
+                    let src_port = udp_socks().get(id).and_then(|x| x.as_ref()).map(|u| u.port).unwrap_or(0);
+                    if ip == [127, 0, 0, 1] || ip == [0, 0, 0, 0] {
+                        udp_deliver(port, &data[..got], ip, src_port);
+                        ret = got as i64;
+                    } else { ret = -101; } // ENETUNREACH: no external route in this build
+                }
+            } else {
+                ret = proc_write(p, fd, ptr, len);
+            }
         }
         45 => { // recvfrom(fd, buf, len, flags, addr, addrlen)
             let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize;
-            ret = proc_read(p, fd, ptr, len);
+            if p.fds.get(fd).map(|f| f.is_dev == 19).unwrap_or(false) {
+                let id = p.fds.get(fd).map(|f| f.file).unwrap_or(0);
+                let dg = udp_socks().get_mut(id).and_then(|x| x.as_mut()).and_then(|u| if u.rx.is_empty() { None } else { Some(u.rx.remove(0)) });
+                match dg {
+                    Some((data, sip, sport)) => {
+                        let n = data.len().min(len);
+                        gwrite(p, ptr, &data[..n]);
+                        if a[4] != 0 && a[5] != 0 {
+                            let mut sb = [0u8; 16];
+                            sb[0..2].copy_from_slice(&2u16.to_le_bytes());
+                            sb[2..4].copy_from_slice(&sport.to_be_bytes());
+                            sb[4..8].copy_from_slice(&sip);
+                            gwrite(p, a[4], &sb);
+                            let al = a[5]; gwrite(p, al, &16u32.to_le_bytes());
+                        }
+                        ret = n as i64;
+                    }
+                    None => {
+                        let nonblock = p.fds.get(fd).map(|f| f.flags & 0x800 != 0).unwrap_or(false);
+                        ret = if nonblock { -11 } else { -11 }; // EAGAIN (blocking recv not parked yet)
+                    }
+                }
+            } else {
+                ret = proc_read(p, fd, ptr, len);
+            }
         }
         46 => { // sendmsg(fd, msg, flags) — data + SCM_RIGHTS fd passing
             let fd = a[0] as i32; let msgp = a[1];
@@ -4608,7 +4698,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         49 => { // bind(fd, addr, len)
             let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
-            if p.fds.get(fd).map(|f| f.is_dev == 16).unwrap_or(false) {
+            if p.fds.get(fd).map(|f| f.is_dev == 19).unwrap_or(false) {
+                if alen < 16 { ret = -22; }
+                else {
+                    let mut sb = [0u8; 16]; gread(p, addr, &mut sb);
+                    let fam = u16::from_le_bytes([sb[0], sb[1]]);
+                    let port = u16::from_be_bytes([sb[2], sb[3]]);
+                    if fam != 2 { ret = -97; }
+                    else if let Some(id) = p.fds.get(fd).map(|f| f.file) {
+                        if udp_bind(id, port) { ret = 0; } else { ret = -98; } // EADDRINUSE
+                    } else { ret = -9; }
+                }
+            } else if p.fds.get(fd).map(|f| f.is_dev == 16).unwrap_or(false) {
                 ret = -98; // AF_INET bind/listen not wired to netstack yet
             } else if p.fds.get(fd).map(|f| f.is_dev == 15).unwrap_or(false) {
                 ret = 0; // netlink bind: accept (no uevents will arrive)
@@ -4670,6 +4771,17 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         51 => { // getsockname(fd, addr, alen)
             let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
+            if p.fds.get(fd).map(|f| f.is_dev == 19).unwrap_or(false) {
+                let id = p.fds.get(fd).map(|f| f.file).unwrap_or(0);
+                let port = udp_socks().get(id).and_then(|x| x.as_ref()).map(|u| u.port).unwrap_or(0);
+                let mut sb = [0u8; 16];
+                sb[0..2].copy_from_slice(&2u16.to_le_bytes());
+                sb[2..4].copy_from_slice(&port.to_be_bytes());
+                sb[4..8].copy_from_slice(&[127, 0, 0, 1]);
+                gwrite(p, addr, &sb);
+                if alenp != 0 { gwrite(p, alenp, &16u32.to_le_bytes()); }
+                ret = 0;
+            } else
             if unsafe { SOCKDBG } { console(b"[lsrv] gsn pid="); putn(p.pid); console(b" fd="); putn(fd as u32 as u64); console(b"\n"); }
             if p.fds.get(fd).map(|f| f.is_dev == 15).unwrap_or(false) {
                 // sockaddr_nl { family=AF_NETLINK, pad, pid, groups }
