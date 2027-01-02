@@ -2097,7 +2097,7 @@ fn pipe_make(p: &mut Proc) -> (i32, i32) {
     let mut rfd = 3i32; while p.fds.get(rfd).is_some() { rfd += 1; }
     let mut wfd = rfd + 1; while p.fds.get(wfd).is_some() { wfd += 1; }
     fd_put(&mut p.fds, rfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 4, flags: 0 });
-    fd_put(&mut p.fds, wfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 5, flags: 0 });
+    fd_put(&mut p.fds, wfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 5, flags: 1 });
     (rfd, wfd)
 }
 fn fd_pipe_end(f: &Fd) -> Option<(usize, bool)> {
@@ -2190,7 +2190,7 @@ fn unix_find_listener(path: &[u8]) -> Option<usize> { unix_find_listener_ns(path
 /// Add a connected fd to `p` with lowest free fd >= 3.
 fn add_sock_fd(p: &mut Proc, sid: usize, flags: u32) -> i32 {
     let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
-    fd_put(&mut p.fds, fd, Fd { file: sid, pos: 0, is_dir: false, is_dev: 7, flags });
+    fd_put(&mut p.fds, fd, Fd { file: sid, pos: 0, is_dir: false, is_dev: 7, flags: flags | 2 });
     fd
 }
 fn unix_sock_fd(p: &Proc, fd: i32) -> Option<(usize, Fd)> {
@@ -3085,7 +3085,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 while p.fds.get(fd).is_some() { fd += 1; }
                 let mut nf = src;
                 nf.pos = 0;
-                nf.flags = (flags as u32) & 0x80800;
+                nf.flags = (flags as u32) & (0x3 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x80000 | 0x200000);
                 if nf.is_dev == 14 {
                     if let Some(sf) = shm_files().get_mut(nf.file).and_then(|x| x.as_mut()) { sf.refs += 1; }
                 }
@@ -3118,7 +3118,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let mut fd = 3i32;
                     while p.fds.get(fd).is_some() { fd += 1; }
                     let file_field = if is_dev == 14 { shm_id } else { file };
-                    fd_put(&mut p.fds, fd, Fd { file: file_field, pos: 0, is_dir, is_dev, flags: (flags as u32) & 0x80800 });
+                    fd_put(&mut p.fds, fd, Fd { file: file_field, pos: 0, is_dir, is_dev, flags: (flags as u32) & (0x3 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x80000 | 0x200000) });
                     ret = fd as i64;
                 }
                 Err(e) => ret = e,
@@ -3654,7 +3654,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             es.push(Some(Epoll { fds: Vec::new() }));
             let mut fd = 3i32;
             while p.fds.get(fd).is_some() { fd += 1; }
-            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 8, flags: 0 });
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 8, flags: 2 });
             ret = fd as i64;
         }
         291 => { // epoll_create1(flags) -> an fd (is_dev 8) referring to an Epoll
@@ -3663,7 +3663,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             es.push(Some(Epoll { fds: Vec::new() }));
             let mut fd = 3i32;
             while p.fds.get(fd).is_some() { fd += 1; }
-            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 8, flags: 0 });
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 8, flags: 2 });
             ret = fd as i64;
         }
         233 => { // epoll_ctl(epfd, op, fd, event)
@@ -3818,6 +3818,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
                 inc_pipe_end(&f);
                 fd_put(&mut p.fds, fd, f); ret = fd as i64;
+            } else if old >= 0 && old <= 2 {
+                let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
+                fd_put(&mut p.fds, fd, Fd { file: old as usize, pos: 0, is_dir: false, is_dev: 23, flags: 0 });
+                ret = fd as i64;
             } else { ret = -9; }
         }
         33 => { // dup2 / dup3
@@ -3834,11 +3838,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 p.open_key.insert(new, ok);
                 fd_put(&mut p.fds, new, f); ret = new as i64;
             } else if old <= 2 {
-                // Restore a console fd over a previously redirected target (e.g.
-                // the shell saving stdout in `echo x > file` and putting it back):
-                // console fds are "absent" from the fd map, so drop the entry
-                // (releasing the object it referenced: socket refs, pipe ends...).
+                // dup2 of a console fd (0/1/2 are implicit, absent from the fd
+                // map): save a console copy at `new` (is_dev 23, file=old) so a
+                // later dup2(new, old) restores the console. The shell uses
+                // dup2(1, 10) ... dup2(10, 1) around redirections.
                 if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); p.open_key.remove(&new); }
+                fd_put(&mut p.fds, new, Fd { file: old as usize, pos: 0, is_dir: false, is_dev: 23, flags: 0 });
                 ret = new as i64;
             } else { ret = -9; }
         }
@@ -4350,7 +4355,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let flags = if a[1] & 1 != 0 { 0x80000u32 } else { 0 }; // MFD_CLOEXEC
             let allow_sealing = a[1] & 2 != 0; // MFD_ALLOW_SEALING
             if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; sf.allow_sealing = allow_sealing; }
-            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 14, flags });
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 14, flags: flags | 2 });
             ret = fd as i64;
         }
         294 => { // inotify_init1(flags)
@@ -4404,7 +4409,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut fl = 0u32;
             if a[1] & 0x800 != 0 { fl |= 0x800; }     // EFD_NONBLOCK
             if a[1] & 0x80000 != 0 { fl |= 0x80000; } // EFD_CLOEXEC
-            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 11, flags: fl });
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 11, flags: fl | 2 });
             ret = fd as i64;
         }
         283 => { // timerfd_create(clockid, flags)
@@ -4415,7 +4420,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut fl = 0u32;
             if a[1] & 0x800 != 0 { fl |= 0x800; }
             if a[1] & 0x80000 != 0 { fl |= 0x80000; }
-            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 12, flags: fl });
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 12, flags: fl | 2 });
             ret = fd as i64;
         }
         285 => { // fallocate(fd, mode, offset, len)
@@ -4495,7 +4500,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let mut fl = 0u32;
                 if a[3] & 0x800 != 0 { fl |= 0x800; }
                 if a[3] & 0x80000 != 0 { fl |= 0x80000; }
-                fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 13, flags: fl });
+                fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 13, flags: fl | 2 });
                 ret = fd as i64;
             }
         }
@@ -4774,16 +4779,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         ret = 0;
                     } else if fd >= 0 && fd <= 2 { ret = 0; } else { ret = -9; }
                 }
-                3 => { // F_GETFL
+                3 => { // F_GETFL: O_ACCMODE (0/1/2) + status flags as opened
                     ret = match p.fds.get(fd) {
-                        Some(f) => (f.flags as i64) | 2,
+                        Some(f) => f.flags as i64,
                         None if fd >= 0 && fd <= 2 => 2,
                         None => -9,
                     };
                 }
-                4 => { // F_SETFL
-                    if let Some(f) = p.fds.get_mut(fd) { f.flags = (a[2] as u32) & 0x80800; ret = 0; }
-                    else if fd >= 0 && fd <= 2 { ret = 0; } else { ret = -9; }
+                4 => { // F_SETFL: replace status flags, keep O_ACCMODE
+                    if let Some(f) = p.fds.get_mut(fd) {
+                        f.flags = (f.flags & 0x3) | ((a[2] as u32) & (0x800 | 0x400 | 0x1000 | 0x4000 | 0x40000));
+                        ret = 0;
+                    } else if fd >= 0 && fd <= 2 { ret = 0; } else { ret = -9; }
                 }
                 0 | 1030 => { // F_DUPFD / F_DUPFD_CLOEXEC
                     if let Some(f) = p.fds.get(fd).cloned() {
@@ -4799,7 +4806,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         p.open_key.insert(nfd, ok);
                         fd_put(&mut p.fds, nfd, nf);
                         ret = nfd as i64;
-                    } else if fd <= 2 && cmd == 0 {
+                    } else if fd >= 0 && fd <= 2 && (cmd == 0 || cmd == 1030) {
                         // dup a console fd (absent from the table): give a fresh
                         // entry referring to the console.
                         let mut nfd = if a[2] < 3 { 3 } else { a[2] as i32 };
@@ -5071,7 +5078,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let fds_nl = netlink_next();
                 let fd = 3i32; let mut fd = fd;
                 while p.fds.get(fd).is_some() { fd += 1; }
-                fd_put(&mut p.fds, fd, Fd { file: fds_nl, pos: 0, is_dir: false, is_dev: 15, flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
+                fd_put(&mut p.fds, fd, Fd { file: fds_nl, pos: 0, is_dir: false, is_dev: 15, flags: 2 | (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
                 ret = fd as i64;
             } else if domain == 2 { // AF_INET: TCP via coreland netstack (if granted)
                 let nonblock = ty & 0x800 != 0;
@@ -5081,14 +5088,14 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let id = udp_new();
                     let mut fd = 3i32;
                     while p.fds.get(fd).is_some() { fd += 1; }
-                    fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 19, flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
+                    fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 19, flags: 2 | (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
                     ret = fd as i64;
                 } else if base_ty != 1 { ret = -94; }
                 else if !e::has_net() { ret = -97; }
                 else {
                     let mut fd = 3i32;
                     while p.fds.get(fd).is_some() { fd += 1; }
-                    fd_put(&mut p.fds, fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 16, flags: (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
+                    fd_put(&mut p.fds, fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 16, flags: 2 | (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }) });
                     ret = fd as i64;
                 }
             } else if domain != 1 { ret = -97; } // AF_UNIX only -> EAFNOSUPPORT
@@ -6051,7 +6058,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else {
                 let mut fd = 3i32;
                 while p.fds.get(fd).is_some() { fd += 1; }
-                fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 13, flags: 0 });
+                fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 13, flags: 2 });
                 ret = fd as i64;
             }
         }
@@ -6098,6 +6105,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 fd_put(&mut p.fds, new, f); ret = new as i64;
             } else if old <= 2 {
                 if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); p.open_key.remove(&new); }
+                fd_put(&mut p.fds, new, Fd { file: old as usize, pos: 0, is_dir: false, is_dev: 23, flags: if flags & 0x80000 != 0 { 0x80000 } else { 0 } });
                 ret = new as i64;
             } else { ret = -9; }
         }
@@ -7270,6 +7278,9 @@ fn main() -> ! {
             console(b" vec="); putn(vector); console(b" fip="); hex(fip); console(b" rip="); hex(fpc);
             console(b" rsp="); hex(frsp);
             unsafe { if let Some(r) = ST_LAST_NRS.as_ref().and_then(|m| m.get(&procs[pi].pid)) { console(b" ring="); for &x in r { console(b" "); putn(x); } } }
+            { let mut cb = [0u8; 12]; let n = gread(&mut procs[pi], fpc, &mut cb); console(b" code="); for k in 0..n { hex(cb[k] as u64); console(b" "); }
+              if let Some(vm) = vma_for(&procs[pi], fpc & !0xfff) { console(b" rights="); hex(vm.rights as u64); console(b" vstart="); hex(vm.start); console(b" vend="); hex(vm.end); }
+              console(b" rdi="); hex(rw[R_RDI]); console(b" rsi="); hex(rw[R_RSI]); console(b" rbp="); hex(rw[R_RBP]); console(b" rsp16="); hex(frsp & 0xf); }
             if let Some(vma) = vma_for(&procs[pi], fpc & !0xfff) {
                 if let Backing::File { idx, vaddr, off, .. } = vma.backing {
                     if let Some(i) = idx {
@@ -9460,10 +9471,16 @@ fn proc_write_at(p: &mut Proc, fd: i32, ptr: u64, len: usize, off: usize) -> i64
 fn proc_write_bytes(p: &mut Proc, fd: i32, data: &[u8]) -> usize {
     if data.is_empty() { return 0; }
     if (fd == 1 || fd == 2) && p.fds.get(fd).is_none() {
-        for c in data { crate::abi::console_write(&[*c]); }
+        crate::abi::console_write(data);
         return data.len();
     }
     if let Some(f) = p.fds.get(fd).cloned() {
+        // Console copy (dup'ed 0/1/2): write through to the console.
+        if f.is_dev == 23 {
+            crate::abi::console_write(data);
+            return data.len();
+        }
+        if f.is_dev == 1 || f.is_dev == 22 { return data.len(); } // /dev/null, /dev/kmsg
         if let Some((id, is_write)) = fd_pipe_end(&f) {
             if !is_write { return 0; }
             let ps = pipes();

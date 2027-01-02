@@ -82,6 +82,8 @@ pub extern "C" fn __vdso_clock_gettime(clk_id: i32, ts: *mut Timespec) -> i32 {
         || clk_id == CLOCK_MONOTONIC_RAW
         || clk_id == CLOCK_MONOTONIC_COARSE
         || clk_id == CLOCK_BOOTTIME
+        || clk_id == 2 // CLOCK_PROCESS_CPUTIME_ID: no per-process CPU clock; report mono time
+        || clk_id == 3 // CLOCK_THREAD_CPUTIME_ID: ditto
     {
         false
     } else {
@@ -132,6 +134,9 @@ pub extern "C" fn __vdso_clock_getres(clk_id: i32, res: *mut Timespec) -> i32 {
         && clk_id != CLOCK_MONOTONIC_RAW
         && clk_id != CLOCK_REALTIME_COARSE
         && clk_id != CLOCK_MONOTONIC_COARSE
+        && clk_id != CLOCK_BOOTTIME
+        && clk_id != 2
+        && clk_id != 3
     {
         return -22;
     }
