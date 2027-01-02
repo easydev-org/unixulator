@@ -27,24 +27,61 @@ import stat
 import struct
 import sys
 import tarfile
+import time
 import urllib.request
 
 
 # ---------------------------------------------------------------- registry ---
 def _get(url, headers=None, timeout=120):
-    req = urllib.request.Request(url, headers=headers or {})
-    return urllib.request.urlopen(req, timeout=timeout)
+    # The zone proxy occasionally drops a TLS connection mid-handshake; retry.
+    last = None
+    for attempt in range(20):
+        try:
+            req = urllib.request.Request(url, headers=headers or {})
+            # fresh opener per attempt: a reused pooled connection through the
+            # zone proxy may be dead and fail the TLS handshake.
+            op = urllib.request.build_opener()
+            return op.open(req, timeout=timeout)
+        except Exception as e:
+            last = e
+            time.sleep(0.5 + (attempt % 4))
+    raise last
 
 
 def _blob_to_file(url, headers, path, expected_sha=None):
+    # Blobs are large and the proxy sometimes drops the connection mid-stream:
+    # resume with an HTTP Range request until the expected size/digest matches.
     h = hashlib.sha256()
-    with _get(url, headers) as r, open(path, "wb") as f:
-        while True:
-            b = r.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-            f.write(b)
+    part = path + ".part"
+    pos = 0
+    if os.path.exists(part):
+        pos = os.path.getsize(part)
+        with open(part, "rb") as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                h.update(b)
+    for attempt in range(60):
+        hdr = dict(headers or {})
+        if pos > 0:
+            hdr["Range"] = f"bytes={pos}-"
+        try:
+            with _get(url, hdr) as r, open(part, "ab" if pos > 0 else "wb") as f:
+                while True:
+                    b = r.read(1 << 20)
+                    if not b:
+                        break
+                    h.update(b)
+                    f.write(b)
+                    pos += len(b)
+            break
+        except Exception as e:
+            # connection dropped: retry from the current offset
+            if attempt == 59:
+                raise
+            time.sleep(1)
+    os.replace(part, path)
     got = "sha256:" + h.hexdigest()
     if expected_sha and got != expected_sha:
         raise SystemExit(f"digest mismatch for {path}: got {got}, want {expected_sha}")

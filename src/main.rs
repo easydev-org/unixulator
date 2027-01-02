@@ -135,7 +135,6 @@ fn dump_procs(procs: &[Proc]) {
             console(b" last="); putn(ST_LAST_NR.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(999));
             console(b" ring=");
             if let Some(r) = ST_LAST_NRS.as_ref().and_then(|m| m.get(&p.pid)) { for &x in r { console(b" "); putn(x); } }
-
             if p.pending_epoll.is_some() { console(b" epoll"); }
             if p.pending_select.is_some() { console(b" select"); }
             if let Some((fds_ptr, nfds, to, dl, _)) = p.pending_poll {
@@ -2199,6 +2198,7 @@ fn unix_sock_fd(p: &Proc, fd: i32) -> Option<(usize, Fd)> {
     if f.is_dev == 7 { Some((f.file, f)) } else { None }
 }
 fn sock_close(sid: usize) {
+    if stats_enabled() { let r = unix_socks().get(sid).and_then(|x| x.as_ref()).map(|u| u.refs).unwrap_or(0); console(b"[lsrv] sock_close sid="); putn(sid as u64); console(b" refs="); putn(r as u64); console(b"\n"); }
     mark_io_dirty();
     let us = unix_socks();
     if sid >= us.len() { return; }
@@ -2303,7 +2303,7 @@ fn inc_pipe_end(f: &Fd) {
         return;
     }
     if f.is_dev == 7 {
-        if let Some(Some(u)) = unix_socks().get_mut(f.file) { u.refs += 1; }
+        if let Some(Some(u)) = unix_socks().get_mut(f.file) { u.refs += 1; if stats_enabled() { console(b"[lsrv] sock_inc sid="); putn(f.file as u64); console(b" refs="); putn(u.refs as u64); console(b"\n"); } }
         return;
     }
     if f.is_dev == 20 || f.is_dev == 21 {
@@ -3836,8 +3836,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else if old <= 2 {
                 // Restore a console fd over a previously redirected target (e.g.
                 // the shell saving stdout in `echo x > file` and putting it back):
-                // console fds are "absent" from the fd map, so drop the entry.
-                p.fds.close(new);
+                // console fds are "absent" from the fd map, so drop the entry
+                // (releasing the object it referenced: socket refs, pipe ends...).
+                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); p.open_key.remove(&new); }
                 ret = new as i64;
             } else { ret = -9; }
         }
@@ -4194,6 +4195,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         13 => { // rt_sigaction(sig, act, oldact, sigsetsize)
             let sig = a[0] as u32; let act = a[1]; let old = a[2];
+            if sig == 0 || sig >= 65 { ret = -22; return ret; } // Linux: invalid signal -> EINVAL
             if old != 0 {
                 let mut b = [0u8; 32];
                 let h = *p.sig.handlers.get(&sig).unwrap_or(&0);
@@ -5521,7 +5523,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         53 => { // socketpair(domain, type, protocol, sv)
             let domain = a[0] as i32; let ty = a[1] as i32; let svp = a[3];
             if domain != 1 { ret = -97; }
-            else if (ty & 0xf) != 1 { ret = -94; }
+            else if (ty & 0xf) != 1 && (ty & 0xf) != 5 && (ty & 0xf) != 2 { ret = -94; } // STREAM / SEQPACKET / DGRAM
             else {
                 let a_id = unix_new(1); let b_id = unix_new(1);
                 {
@@ -6095,7 +6097,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 // (dup3 always replaces the new fd's cloexec with the flag)
                 fd_put(&mut p.fds, new, f); ret = new as i64;
             } else if old <= 2 {
-                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
+                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); p.open_key.remove(&new); }
                 ret = new as i64;
             } else { ret = -9; }
         }
@@ -7265,7 +7267,7 @@ fn main() -> ! {
             let frsp = rw[R_RSP];
             console(b"[lsrv] user-exception pid="); putn(procs[pi].pid);
             console(b" prog="); console(&procs[pi].argv0);
-            console(b" vec="); putn(vector); console(b" rip="); hex(fpc);
+            console(b" vec="); putn(vector); console(b" fip="); hex(fip); console(b" rip="); hex(fpc);
             console(b" rsp="); hex(frsp);
             if let Some(vma) = vma_for(&procs[pi], fpc & !0xfff) {
                 if let Backing::File { idx, vaddr, off, .. } = vma.backing {
