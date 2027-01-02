@@ -1,0 +1,3 @@
+root_status_pid_positive=1
+child_getpid_1=0
+child_status_pid_1=0

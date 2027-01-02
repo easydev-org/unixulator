@@ -720,6 +720,8 @@ pub fn set_proc_ns_ids(mnt: u32, pid: u32, net: u32, uts: u32, ipc: u32, user: u
     }
 }
 pub static mut PROC_NS_PID: u64 = 0;
+/// When set, /proc/<self>/status etc. report this visible pid (pid-namespace view).
+pub fn set_proc_pid_visible(v: u64) { unsafe { if v != 0 { PROC_PID = v; } } }
 pub fn set_proc_nspid(p: u64) { unsafe { PROC_NS_PID = p; } }
 pub static mut PROC_CAP_PERMITTED: u64 = 0x0000_01ff_ffff_ffff;
 pub static mut PROC_CAP_EFFECTIVE: u64 = 0x0000_01ff_ffff_ffff;

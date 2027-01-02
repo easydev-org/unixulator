@@ -2955,6 +2955,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
     set_proc_caps(p.cap_permitted, p.cap_effective, p.seccomp_mode, p.seccomp_filters);
     set_proc_nspid(if p.pid_ns != 0 { pid_ns_visible(p.pid_ns, p.pid) } else { 0 });
+    if p.pid_ns != 0 { set_proc_pid_visible(pid_ns_visible(p.pid_ns, p.pid)); }
     set_proc_ns_ids(0, p.pid_ns, p.net_ns, if p.ns_flags & 0x4000000 != 0 { 1 } else { 0 }, if p.ns_flags & 0x8000000 != 0 { 1 } else { 0 }, if p.ns_flags & 0x10000000 != 0 { 1 } else { 0 }, if p.ns_flags & 0x20000000 != 0 { 1 } else { 0 });
     // /proc/self/mountinfo reflects the process's mount table (P1.1).
     {
