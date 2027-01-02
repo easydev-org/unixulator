@@ -1174,7 +1174,10 @@ pub fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<()
     // (0o140000) in its mode; glibc/ecore_con checks S_ISSOCK(st_mode) before
     // connecting to a local IPC server (efreetd), so keep the socket type.
     let mut ifmt = match kind { KIND_DIR => 0o040000, KIND_SYMLINK => 0o120000, _ => 0o100000 };
-    if (mode & 0o170000) == 0o140000 { ifmt = 0o140000; }
+    // Preserve special file types stored in the upper node's mode: socket
+    // (bind), fifo, and char/block device (mknod).
+    let stored = mode & 0o170000;
+    if stored == 0o140000 || stored == 0o010000 || stored == 0o020000 || stored == 0o060000 { ifmt = stored; }
     mode = ifmt | (mode & 0o7777);
     let ino = path_ino(&rp);
     fill_stat_from(out, kind, sz, ino, Some(mode));
@@ -1186,6 +1189,10 @@ pub fn fs_fstat(idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
     let n = &v.nodes[idx];
     let ino = path_ino(&n.path);
     let sz = if n.kind == KIND_FILE { if n.lazy_size != 0 { n.lazy_size } else { n.data.len() as u64 } } else { n.data.len() as u64 };
-    fill_stat_from(out, n.kind, sz, ino, Some(n.mode));
+    let mut mode = n.mode;
+    let stored = mode & 0o170000;
+    if n.kind == KIND_FILE && (stored == 0o140000 || stored == 0o010000 || stored == 0o020000 || stored == 0o060000) { /* keep */ }
+    else if n.kind == KIND_FILE { mode = 0o100000 | (mode & 0o7777); }
+    fill_stat_from(out, n.kind, sz, ino, Some(mode));
     Ok(())
 }

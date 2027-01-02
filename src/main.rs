@@ -6118,16 +6118,17 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         216 => { // remap_file_pages(addr, size, prot, pgoff, flags): no-op (deprecated)
             ret = 0;
         }
-        259 => { // mknodat(dirfd, path, mode, dev)
-            let raw = gread_cstr(p, a[1], 256);
-            let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
-            let mode = a[2] as u32;
+        133 | 259 => { // mknod(path, mode, dev) / mknodat(dirfd, path, mode, dev)
+            let (dirfd, ptr, modew) = if nr == 259 { (a[0] as i32 as i64, a[1], a[2] as u32) } else { (-100i64, a[0], a[1] as u32) };
+            let raw = gread_cstr(p, ptr, 256);
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let ftype = modew & 0o170000;
             let v = vfs();
             if v.lstat(&path).is_ok() { ret = -17; }
-            else if (mode & 0o170000) == 0o140000 { // S_IFSOCK: create like a file (bind needs it)
-                v.create_upper(&path, KIND_FILE, Vec::new(), 0o140777); ret = 0;
-            } else if (mode & 0o170000) == 0o020000 { // char/block device
-                v.create_upper(&path, KIND_FILE, Vec::new(), mode); ret = 0;
+            else if ftype == 0o140000 { // S_IFSOCK
+                v.create_upper(&path, KIND_FILE, Vec::new(), 0o140777 | (modew & 0o777)); ret = 0;
+            } else if ftype == 0o020000 || ftype == 0o060000 || ftype == 0o010000 { // chr/blk/fifo
+                v.create_upper(&path, KIND_FILE, Vec::new(), ftype | (modew & 0o777)); ret = 0;
             } else { ret = -22; }
         }
 
