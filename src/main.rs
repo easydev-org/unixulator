@@ -574,6 +574,107 @@ struct Fd {
 }
 
 
+/// POSIX record locks (fcntl F_SETLK/F_GETLK/F_OFD_*) and BSD flock(2).
+///
+/// One table for the whole server, keyed by a lock identity: the inode of the
+/// file for OFD/POSIX locks, or the open-file-description (fd slot) for flock.
+/// Linux semantics: same-process locks never conflict (the caller's own lock
+/// is replaced), a conflicting lock owned by another process blocks F_SETLKW /
+/// flock (we park the caller) or makes F_SETLK / LOCK_NB return EAGAIN.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockKind { Read, Write }
+#[derive(Clone)]
+struct LockEntry {
+    owner_pid: u64,      // process that owns the lock (for conflict checks)
+    owner_ident: u64,    // unique per lock owner (pid or fd slot) so a re-lock replaces
+    kind: LockKind,
+    start: u64,          // byte range start
+    len: u64,            // 0 = to EOF
+    ofd: bool,           // true = OFD lock (released on last close), false = POSIX
+    flock: bool,         // true = flock(2) entry
+}
+static mut LOCKS: Option<Vec<(u64, LockEntry)>> = None;
+fn lock_table() -> &'static mut Vec<(u64, LockEntry)> {
+    unsafe { if LOCKS.is_none() { LOCKS = Some(Vec::new()); } LOCKS.as_mut().unwrap() }
+}
+/// Lock identity for a file-backed fd: the VFS node index (or device id).
+fn fd_lock_key(f: &Fd) -> u64 {
+    if f.is_dev == 0 { (f.file as u64) << 4 | 1 } else { (f.is_dev as u64) << 40 | (f.file as u64) << 4 | 2 }
+}
+/// Stable per-open-file-description id (same for dup'd fds and fork copies, a
+/// new one on every open). Used for flock ownership (Linux: flock is tied to
+/// the open file description, not the fd number or pid) and OFD locks.
+static mut OFD_NEXT: u64 = 1;
+fn proc_open_key(p: &Proc, fd: i32) -> Option<u64> {
+    p.open_key.get(&fd).copied()
+}
+/// Ensure `fd` has an open-file-description key (allocate on first use).
+fn ensure_open_key(p: &mut Proc, fd: i32) -> u64 {
+    if let Some(&k) = p.open_key.get(&fd) { return k; }
+    let k = new_open_key();
+    p.open_key.insert(fd, k);
+    k
+}
+fn new_open_key() -> u64 {
+    unsafe { let k = OFD_NEXT; OFD_NEXT += 1; k }
+}
+/// True when [start,end) overlaps a lock of the same owner identity.
+fn same_owner_overlap(key: u64, ident: u64, flock: bool, start: u64, end: u64) -> bool {
+    lock_table().iter().any(|(k, e)| *k == key && e.flock == flock && e.owner_ident == ident
+        && e.start < end && start < (if e.len == 0 { u64::MAX } else { e.start.saturating_add(e.len) }))
+}
+fn drop_owner_range(key: u64, ident: u64, flock: bool, start: u64, end: u64) {
+    lock_table().retain(|(k, e)| !(*k == key && e.flock == flock && e.owner_ident == ident
+        && e.start < end && start < (if e.len == 0 { u64::MAX } else { e.start.saturating_add(e.len) })));
+}
+/// Remove the byte range [start,end) from this owner's locks, splitting any
+/// overlapping lock into left/right pieces (Linux POSIX lock semantics: a new
+/// lock or an unlock only replaces the overlapping part, not the whole lock).
+fn trim_owner_locks(key: u64, ident: u64, flock: bool, start: u64, end: u64) {
+    let t = lock_table();
+    let mut out: Vec<(u64, LockEntry)> = Vec::new();
+    for (k, e) in t.drain(..) {
+        if k != key || e.flock != flock || e.owner_ident != ident { out.push((k, e)); continue; }
+        let e_start = e.start;
+        let e_end = if e.len == 0 { u64::MAX } else { e.start.saturating_add(e.len) };
+        if e_start >= end || start >= e_end { out.push((k, e)); continue; }
+        if e_start < start {
+            let mut left = e.clone(); left.start = e_start; left.len = start - e_start;
+            out.push((k, left));
+        }
+        if end < e_end {
+            let mut right = e.clone(); right.start = end;
+            right.len = if e_end == u64::MAX { 0 } else { e_end - end };
+            out.push((k, right));
+        }
+    }
+    *t = out;
+}
+/// True when a lock held by another owner conflicts with [start, end) and kind.
+fn lock_conflicts(caller_pid: u64, caller_ident: u64, key: u64, kind: LockKind, start: u64, end: u64, flock: bool) -> Option<(u64, LockEntry)> {
+    for (k, e) in lock_table().iter() {
+        if *k != key || e.flock != flock { continue; }
+        if e.owner_ident == caller_ident || e.owner_pid == caller_pid { continue; }
+        let e_end = if e.len == 0 { u64::MAX } else { e.start.saturating_add(e.len) };
+        if e.start < end && start < e_end {
+            if kind == LockKind::Write || e.kind == LockKind::Write {
+                return Some((*k, e.clone()));
+            }
+        }
+    }
+    None
+}
+fn lock_put(key: u64, e: LockEntry) {
+    let t = lock_table();
+    t.retain(|(k, x)| !(*k == key && x.owner_ident == e.owner_ident && x.flock == e.flock && x.start == e.start && x.len == e.len));
+    t.push((key, e));
+}
+/// Release all locks owned by a process (process exit) or one lock identity.
+fn lock_release_owner(pid: u64, ident: Option<u64>) {
+    let t = lock_table();
+    t.retain(|(_, e)| !(e.owner_pid == pid && ident.map_or(true, |i| e.owner_ident == i)));
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -606,6 +707,8 @@ struct Proc {
     vdso_base: u64,
     /// current working directory (absolute, normalized)
     cwd: Vec<u8>,
+    /// per-fd open-file-description identity (flock/OFD locks): fd -> key
+    open_key: BTreeMap<i32, u64>,
     /// blocked syscall on a pipe: (fd, guest buf/ptr, len) + saved Reply cap
     pending_pipe: Option<(i32, u64, usize, bool)>, // (fd, ptr, len, is_write)
     pending_pipe_nr: u64,                          // syscall nr for re-dispatch (recvmsg/sendmsg)
@@ -619,6 +722,8 @@ struct Proc {
     pending_select: Option<(usize, u64, u64, u64, u64, usize)>,
     /// blocked in futex(FUTEX_WAIT): (uaddr, expected, saved Reply cap)
     futex_wait: Option<(u64, u32, usize)>,
+    /// blocked in flock/fcntl lock: (fd, kind, saved Reply cap)
+    flock_wait: Option<(i32, u32, usize)>,
     /// POSIX signal state (pending set, handler table, restorer, saved frame),
     /// shared Unix semantics in `ux_unix::signal`.
     sig: ux_unix::signal::SignalState,
@@ -1338,10 +1443,10 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
+        wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
-        futex_wait: None, sig: ux_unix::signal::SignalState::new(),
+        futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
         threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
         uid: 0, euid: 0, gid: 0, egid: 0,
@@ -1759,6 +1864,7 @@ fn sock_ready(u: &UnixSock, is_listen_or_conn: bool, want: u32) -> u32 {
 fn close_fd(p: &mut Proc, fd: i32) -> bool {
     let f = match p.fds.close(fd) { Some(f) => f, None => return false };
     close_fd_entry(&f);
+    p.open_key.remove(&fd);
     true
 }
 fn close_fd_entry(f: &Fd) {
@@ -2992,9 +3098,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if new < 0 { ret = -9; }
             else if old == new { ret = if old <= 2 || p.fds.get(old).is_some() { new as i64 } else { -9 }; }
             else if let Some(mut f) = p.fds.get(old).cloned() {
-                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
+                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); p.open_key.remove(&new); }
                 f.flags &= !0x80000;
                 inc_pipe_end(&f);
+                let ok = ensure_open_key(p, old);
+                p.open_key.insert(new, ok);
                 fd_put(&mut p.fds, new, f); ret = new as i64;
             } else if old <= 2 {
                 // Restore a console fd over a previously redirected target (e.g.
@@ -3601,7 +3709,35 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = fd as i64;
             }
         }
-        73 => { ret = 0; } // flock: single-process file locks are trivially granted
+        73 => { // flock(fd, op)
+            let fd = a[0] as i32; let op = a[1] as u32;
+            let op_typ = op & 3; // LOCK_SH=1 LOCK_EX=2 LOCK_UN=8 (mask 3 gives 1/2/0 for UN)
+            if op_typ != 1 && op_typ != 2 {
+                if (op & 8) != 0 { // LOCK_UN
+                    if p.fds.get(fd).is_some() {
+                        if let Some(ident) = proc_open_key(p, fd) {
+                            lock_table().retain(|(_, e)| !(e.flock && e.owner_ident == ident));
+                        }
+                        mark_io_dirty();
+                        ret = 0;
+                    } else { ret = -9; }
+                } else { ret = -22; }
+            } else if let Some(f) = p.fds.get(fd).cloned() {
+                let key = fd_lock_key(&f);
+                let ident = ensure_open_key(p, fd);
+                let kind = if op_typ == 1 { LockKind::Read } else { LockKind::Write };
+                let conflict = lock_conflicts(p.pid, ident, key, kind, 0, u64::MAX, true);
+                if conflict.is_some() {
+                    if op & 4 != 0 { ret = -11; } // LOCK_NB -> EAGAIN
+                    else { ret = i64::MIN; } // park (outer loop saves the caller)
+                } else {
+                    // Replace this fd's own flock entry.
+                    lock_table().retain(|(_, e)| !(e.flock && e.owner_ident == ident));
+                    lock_table().push((key, LockEntry { owner_pid: p.pid, owner_ident: ident, kind, start: 0, len: 0, ofd: true, flock: true }));
+                    ret = 0;
+                }
+            } else { ret = -9; }
+        }
         221 => { ret = 0; } // fadvise64: no-op
         143 => { // sched_getparam(pid, param)
             if a[1] != 0 { gwrite(p, a[1], &0i32.to_le_bytes()); }
@@ -3798,6 +3934,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         nf.flags &= !0x80000;
                         if cmd == 1030 { nf.flags |= 0x80000; }
                         inc_pipe_end(&nf);
+                        let ok = ensure_open_key(p, fd);
+                        p.open_key.insert(nfd, ok);
                         fd_put(&mut p.fds, nfd, nf);
                         ret = nfd as i64;
                     } else if fd <= 2 && cmd == 0 {
@@ -3807,6 +3945,56 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         while p.fds.get(nfd).is_some() { nfd += 1; }
                         fd_put(&mut p.fds, nfd, Fd { file: fd as usize, pos: 0, is_dir: false, is_dev: 1, flags: if cmd == 1030 { 0x80000 } else { 0 } });
                         ret = nfd as i64;
+                    } else { ret = -9; }
+                }
+                5 | 6 | 7 | 36 | 37 | 38 => { // F_GETLK / F_SETLK / F_SETLKW (+ OFD variants)
+                    // struct flock (x86_64): l_type u16 @0, l_whence u16 @2, l_start i64 @8,
+                    // l_len i64 @16, l_pid i32 @24.
+                    let ofd = cmd == 36 || cmd == 37 || cmd == 38;
+                    let get = cmd == 5 || cmd == 36;
+                    let wait = cmd == 7 || cmd == 38;
+                    let mut fb = [0u8; 32];
+                    if a[2] == 0 || gread(p, a[2], &mut fb) < 32 { ret = -14; }
+                    else if let Some(f) = p.fds.get(fd).cloned() {
+                        let ltype = u16::from_le_bytes([fb[0], fb[1]]);
+                        let whence = u16::from_le_bytes([fb[2], fb[3]]);
+                        let lstart = i64::from_le_bytes([fb[8],fb[9],fb[10],fb[11],fb[12],fb[13],fb[14],fb[15]]);
+                        let llen = i64::from_le_bytes([fb[16],fb[17],fb[18],fb[19],fb[20],fb[21],fb[22],fb[23]]);
+                        let base: i64 = if whence == 1 { f.pos as i64 } else if whence == 2 { 0 } else { 0 };
+                        let start = (base + lstart).max(0) as u64;
+                        let len = if llen == 0 { 0 } else if llen < 0 { (lstart + llen).max(0) as u64 } else { llen as u64 };
+                        let end = if len == 0 { u64::MAX } else { start.saturating_add(len) };
+                        let key = fd_lock_key(&f);
+                        let ident = if ofd { ensure_open_key(p, fd) } else { p.pid };
+                        if ltype == 2 { // F_UNLCK: remove this owner's overlapping range
+                            trim_owner_locks(key, ident, false, start, end);
+                            mark_io_dirty();
+                            ret = 0;
+                        } else {
+                            let kind = if ltype == 0 { LockKind::Read } else { LockKind::Write }; // F_RDLCK=0 F_WRLCK=1
+                            let conflict = lock_conflicts(p.pid, ident, key, kind, start, end, false);
+                            if get {
+                                if let Some((_, e)) = conflict {
+                                    fb[0..2].copy_from_slice(&(if e.kind == LockKind::Read { 0u16 } else { 1u16 }).to_le_bytes());
+                                    fb[2..4].copy_from_slice(&0u16.to_le_bytes());
+                                    fb[8..16].copy_from_slice(&e.start.to_le_bytes());
+                                    fb[16..24].copy_from_slice(&(if e.len == 0 { 0i64 } else { e.len as i64 }).to_le_bytes());
+                                    fb[24..28].copy_from_slice(&(e.owner_pid as i32).to_le_bytes());
+                                    gwrite(p, a[2], &fb);
+                                } else {
+                                    fb[0..2].copy_from_slice(&2u16.to_le_bytes()); // F_UNLCK
+                                    gwrite(p, a[2], &fb);
+                                }
+                                ret = 0;
+                            } else if conflict.is_some() {
+                                if wait { ret = i64::MIN; } else { ret = -11; }
+                            } else {
+                                // Replace only the overlapping range of this owner's locks, then add.
+                                trim_owner_locks(key, ident, false, start, end);
+                                lock_table().push((key, LockEntry { owner_pid: p.pid, owner_ident: ident, kind, start, len, ofd, flock: false }));
+                                ret = 0;
+                            }
+                        }
                     } else { ret = -9; }
                 }
                 _ => { ret = 0; }
@@ -4771,8 +4959,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let old = a[0] as i32; let new = a[1] as i32; let flags = a[2] as u32;
             if old == new || new < 0 || (flags & !0x80000) != 0 { ret = -22; }
             else if let Some(mut f) = p.fds.get(old).cloned() {
-                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); }
+                if let Some(oldf) = p.fds.close(new) { close_fd_entry(&oldf); p.open_key.remove(&new); }
                 inc_pipe_end(&f);
+                let ok = ensure_open_key(p, old);
+                p.open_key.insert(new, ok);
                 if flags & 0x80000 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; }
                 // (dup3 always replaces the new fd's cloexec with the flag)
                 fd_put(&mut p.fds, new, f); ret = new as i64;
@@ -6071,6 +6261,8 @@ fn main() -> ! {
                 continue;
             }
             clear_child_tid_and_wake(&mut procs, pi);
+            lock_release_owner(procs[pi].pid, None);
+            mark_io_dirty();
             procs[pi].exited = true;
             procs[pi].exit_code = a[0] as i32;
             let _ = e::task_kill(procs[pi].tid);
@@ -6514,6 +6706,33 @@ fn main() -> ! {
         }
         {
             let v = ret;
+            if v == i64::MIN && (nr == 73 || nr == 72) {
+                // Blocking lock (flock LOCK_EX without LOCK_NB, or fcntl
+                // F_SETLKW): park the task on its saved Reply cap. The lock
+                // table's current owner will wake it when it releases (wake
+                // on unlock is handled below); we also wake on timer so a
+                // stale waiter cannot sleep forever.
+                match e::save_caller() {
+                    Some(rc) => {
+                        if nr == 73 {
+                            let typ = a[1] & 3;
+                            procs[pi].flock_wait = Some((a[0] as i32, 0x100 | typ as u32, rc));
+                        } else {
+                            // fcntl F_SETLKW: read l_type from the flock struct
+                            let mut fb = [0u8; 32];
+                            let ltype = if gread(&mut procs[pi], a[2], &mut fb) >= 32 { u16::from_le_bytes([fb[0], fb[1]]) as u32 } else { 1 };
+                            procs[pi].flock_wait = Some((a[0] as i32, ltype, rc));
+                        }
+                    }
+                    None => {
+                        wregs[R_RAX] = (-11i64) as u64;
+                        tf_store(&procs[pi], &wregs);
+                        let _ = e::reply(0);
+                    }
+                }
+                if procs[pi].flock_wait.is_some() { continue; }
+                continue;
+            }
             if v == i64::MIN && (nr == 35 || nr == 230) {
                 let ms = if nr == 35 { a[0] } else { a[2] };
                 let mut b = [0u8; 16];
@@ -6655,6 +6874,7 @@ fn main() -> ! {
         // futex, getpid, ...) skip the scan.
         let io_dirty = unsafe { let d = IO_DIRTY; IO_DIRTY = false; d };
         if io_dirty {
+            let _ = wake_flock_waiters(&mut procs);
             let a0 = if stats_enabled() { mono_ns() } else { 0 };
             let _ = wake_pipe_waiters(&mut procs);
             if a0 != 0 { unsafe { ST_WK_PIPE_NS += mono_ns().saturating_sub(a0); } }
@@ -6857,6 +7077,44 @@ fn has_parked(procs: &[Proc]) -> bool {
         p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_select.is_some() || sleep_parked(p.tid) ||
         p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| (f.is_dev >= 9 && f.is_dev <= 13) || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
     ))
+}
+
+/// Wake tasks parked on a blocking flock/fcntl lock: re-check the lock table
+/// and, when the lock is now free (or the task's fd closed), resume the
+/// syscall by re-dispatching the original call is complex, so we simply
+/// complete the lock acquisition here (callers retry on EAGAIN).
+fn wake_flock_waiters(procs: &mut Vec<Proc>) -> bool {
+    let mut woke = false;
+    for i in 0..procs.len() {
+        if procs[i].exited { continue; }
+        let (fd, typ, rc) = match procs[i].flock_wait { Some(v) => v, None => continue };
+        let f = match procs[i].fds.get(fd).cloned() { Some(f) => f, None => {
+            procs[i].flock_wait = None;
+            let mut tw = tf_load(&procs[i]); tw[R_RAX] = (-9i64) as u64; tf_store(&procs[i], &tw);
+            let _ = e::reply_cap(rc, 0); woke = true; continue;
+        } };
+        let key = fd_lock_key(&f);
+        let is_flock = typ & 0x100 != 0; // flock parked as 0x100|op; fcntl as l_type
+        let base = typ & 0xff;
+        let kind = if is_flock { if base == 1 { LockKind::Read } else { LockKind::Write } }
+                   else { if base == 0 { LockKind::Read } else { LockKind::Write } };
+        let ident = if is_flock { proc_open_key(&procs[i], fd).unwrap_or(0) } else { procs[i].pid };
+        let conflict = lock_conflicts(procs[i].pid, ident, key, kind, 0, u64::MAX, is_flock);
+        if conflict.is_none() {
+            procs[i].flock_wait = None;
+            if is_flock {
+                lock_table().retain(|(_, e)| !(e.flock && e.owner_ident == ident));
+                lock_table().push((key, LockEntry { owner_pid: procs[i].pid, owner_ident: ident, kind, start: 0, len: 0, ofd: true, flock: true }));
+            } else {
+                lock_table().retain(|(_, e)| !(e.flock == false && e.owner_ident == ident));
+                lock_table().push((key, LockEntry { owner_pid: procs[i].pid, owner_ident: ident, kind, start: 0, len: 0, ofd: false, flock: false }));
+            }
+            let mut tw = tf_load(&procs[i]); tw[R_RAX] = 0; tf_store(&procs[i], &tw);
+            let _ = e::reply_cap(rc, 0);
+            woke = true;
+        }
+    }
+    woke
 }
 
 /// Resume tasks parked in nanosleep whose deadline passed (or with a pending
@@ -7220,10 +7478,10 @@ impl easy_abirt::Personality for LinuxPersonality {
     fn has_parked(state: &mut Vec<Proc>) -> bool { has_parked(state) }
     fn parked_deadline_ms(state: &mut Vec<Proc>) -> Option<u64> { next_parked_deadline_ms(state) }
     fn on_timer(state: &mut Vec<Proc>) -> bool {
-        wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state)
+        wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state) | wake_flock_waiters(state)
     }
     fn poll_waiters(state: &mut Vec<Proc>) -> bool {
-        wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state)
+        wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state) | wake_flock_waiters(state)
     }
 }
 
@@ -7481,10 +7739,10 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
+        wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
-        futex_wait: None, sig: parent.sig.clone(),
+        futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
         threads: Vec::new(), is_thread: true, group_id: if parent.is_thread { parent.group_id } else { parent.pid },
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
         uid: parent.uid, euid: parent.euid, gid: parent.gid, egid: parent.egid,
@@ -7519,12 +7777,12 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,
         pending_select: None,
-        futex_wait: None, sig: parent.sig.clone(),
+        futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
         threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0, clear_child_tid: 0, first_sys_ms: 0, last_sys_ms: 0,
         uid: parent.uid, euid: parent.euid, gid: parent.gid, egid: parent.egid,

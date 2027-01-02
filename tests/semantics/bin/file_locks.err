@@ -1,0 +1,13 @@
+probes/file_locks.c: In function 'main':
+probes/file_locks.c:26:5: warning: ignoring return value of 'ftruncate' declared with attribute 'warn_unused_result' [-Wunused-result]
+   26 |     ftruncate(fd, 4096);
+      |     ^~~~~~~~~~~~~~~~~~~
+probes/file_locks.c:32:17: warning: ignoring return value of 'pipe' declared with attribute 'warn_unused_result' [-Wunused-result]
+   32 |     int pfd[2]; pipe(pfd);
+      |                 ^~~~~~~~~
+probes/file_locks.c:38:9: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   38 |         write(pfd[1], &b, 1);
+      |         ^~~~~~~~~~~~~~~~~~~~
+probes/file_locks.c:42:17: warning: ignoring return value of 'read' declared with attribute 'warn_unused_result' [-Wunused-result]
+   42 |     char b = 0; read(pfd[0], &b, 1);
+      |                 ^~~~~~~~~~~~~~~~~~~

@@ -1,0 +1,13 @@
+open=1
+flock_EX=1
+flock_SH=1
+flock_UN=1
+child_flock_EX=1
+parent_flock_NB_conflict=1 errno=11
+parent_flock_after=1
+fcntl_SETLK_WR=1
+fcntl_SETLK_self_ok=1
+fcntl_GETLK_self=1 type=2
+child_fcntl_conflict=1 errno=11
+child_GETLK=1 type=1 pid_pos=1
+fcntl_UNLCK=1
