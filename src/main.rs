@@ -675,6 +675,91 @@ fn lock_release_owner(pid: u64, ident: Option<u64>) {
     t.retain(|(_, e)| !(e.owner_pid == pid && ident.map_or(true, |i| e.owner_ident == i)));
 }
 
+/// inotify watches/events (P0.2). An inotify fd (is_dev==17) maps to an
+/// InotifyInst; each instance has a watch list (wd -> path + mask) and a
+/// queue of raw `inotify_event` records. VFS mutation points call
+/// inotify_emit() which matches path prefixes and appends events, making the
+/// fd readable (fd_ready checks the queue).
+#[derive(Clone)]
+struct InotifyWatch { wd: i32, path: Vec<u8>, mask: u32 }
+struct InotifyInst { watches: Vec<InotifyWatch>, events: Vec<u8>, next_wd: i32 }
+static mut INOTIFYS: Option<Vec<Option<InotifyInst>>> = None;
+fn inotifys() -> &'static mut Vec<Option<InotifyInst>> {
+    unsafe { if INOTIFYS.is_none() { INOTIFYS = Some(Vec::new()); } INOTIFYS.as_mut().unwrap() }
+}
+fn inotify_new() -> usize {
+    let t = inotifys();
+    let id = t.len();
+    t.push(Some(InotifyInst { watches: Vec::new(), events: Vec::new(), next_wd: 1 }));
+    id
+}
+/// Append one `struct inotify_event` (16-byte header + NUL-terminated name,
+/// padded to 4 bytes) to every watch whose path is `dir` (for the entry
+/// `name`) or whose path is the file itself (name empty).
+/// Mask bits: IN_ACCESS=1 IN_MODIFY=2 IN_ATTRIB=4 IN_CLOSE_WRITE=8
+/// IN_CLOSE_NOWRITE=0x10 IN_OPEN=0x20 IN_MOVED_FROM=0x40 IN_MOVED_TO=0x80
+/// IN_CREATE=0x100 IN_DELETE=0x200 IN_DELETE_SELF=0x400 IN_MOVE_SELF=0x800
+/// IN_IGNORED=0x8000 IN_ISDIR=0x40000000.
+fn inotify_emit(ev_path: &[u8], mask: u32, _name: &[u8], is_dir: bool) {
+    let (par, base) = split_parent(ev_path);
+    let t = inotifys();
+    let mut any = false;
+    for inst in t.iter_mut() {
+        let Some(inst) = inst.as_mut() else { continue };
+        // collect (wd, ev_name) matches first to avoid borrow issues
+        let mut matches: Vec<(i32, Vec<u8>)> = Vec::new();
+        for w in inst.watches.iter() {
+            if w.mask & mask == 0 { continue; }
+            let ev_name: Vec<u8> = if w.path == ev_path { Vec::new() }
+                else if w.path == par { base.clone() }
+                else { continue };
+            matches.push((w.wd, ev_name));
+        }
+        for (wd, ev_name) in matches {
+            // Linux inotify_event.len includes the NUL and the padding to a
+            // 4-byte boundary (round_event_name_len): readers advance by
+            // sizeof(header) + len, so len must be the padded size.
+            let name_len = if ev_name.is_empty() { 0 } else { (ev_name.len() + 1 + 3) & !3 };
+            let mut rec = Vec::with_capacity(16 + name_len);
+            rec.extend_from_slice(&wd.to_le_bytes());
+            rec.extend_from_slice(&(mask | if is_dir { 0x4000_0000 } else { 0 }).to_le_bytes());
+            rec.extend_from_slice(&0u32.to_le_bytes());
+            rec.extend_from_slice(&(name_len as u32).to_le_bytes());
+            rec.extend_from_slice(&ev_name);
+            if !ev_name.is_empty() { rec.push(0); while rec.len() % 4 != 0 { rec.push(0); } }
+            inst.events.extend_from_slice(&rec);
+            any = true;
+        }
+    }
+    if any { mark_io_dirty(); }
+}
+/// Emit an event for `path` (basename in the parent-dir watch, empty for a
+/// watch on the file itself).
+fn inotify_path(path: &[u8], mask: u32, is_dir: bool) {
+    inotify_emit(path, mask, b"", is_dir);
+}
+/// Parent directory of an absolute path (path_parent in vfs_mod returns &[u8]).
+fn path_parent_dir(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|&c| c == b'/') {
+        Some(0) => b"/",
+        Some(i) => &path[..i],
+        None => b"/",
+    }
+}
+/// Split an absolute path into (parent_dir, basename).
+fn split_parent(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    match path.iter().rposition(|&c| c == b'/') {
+        Some(0) => (b"/".to_vec(), path[1..].to_vec()),
+        Some(i) => (path[..i].to_vec(), path[i + 1..].to_vec()),
+        None => (b"/".to_vec(), path.to_vec()),
+    }
+}
+/// inotify mask filter for a watch (IN_ALL_EVENTS = 0xfff, IN_ONLYDIR=0x1000000 etc.)
+fn inotify_watch_match(wmask: u32, evmask: u32) -> bool {
+    if wmask & 0x4000_0000 != 0 { return true; } // IN_ALL_EVENTS alias used by some callers
+    (wmask & evmask) != 0 || (evmask & 0x8000 != 0) // IN_IGNORED always delivered
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -709,6 +794,8 @@ struct Proc {
     cwd: Vec<u8>,
     /// per-fd open-file-description identity (flock/OFD locks): fd -> key
     open_key: BTreeMap<i32, u64>,
+    /// fds written to since open (IN_CLOSE_WRITE on close)
+    fd_written: alloc::collections::BTreeSet<i32>,
     /// blocked syscall on a pipe: (fd, guest buf/ptr, len) + saved Reply cap
     pending_pipe: Option<(i32, u64, usize, bool)>, // (fd, ptr, len, is_write)
     pending_pipe_nr: u64,                          // syscall nr for re-dispatch (recvmsg/sendmsg)
@@ -1443,7 +1530,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(),
+        wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -1660,7 +1747,9 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
                 if st == 1 { rev = EPOLLOUT; }
                 if st == 0 { rev |= EPOLLHUP; }
             }
-        } else if f.is_dev == 17 { rev = 0; } // inotify: no events
+        } else if f.is_dev == 17 { // inotify: readable when events are queued
+            if inotifys().get(f.file).and_then(|x| x.as_ref()).map(|i| !i.events.is_empty()).unwrap_or(false) { rev = EPOLLIN; }
+        }
         else if f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER { rev = 0; } // DRM fds have no poll readiness of their own
         else if f.is_dev == 15 { rev = EPOLLOUT; }
         else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
@@ -1862,6 +1951,16 @@ fn sock_ready(u: &UnixSock, is_listen_or_conn: bool, want: u32) -> u32 {
 
 /// Release a pipe end held by an fd (refcount) on close / process exit.
 fn close_fd(p: &mut Proc, fd: i32) -> bool {
+    let f = match p.fds.get(fd).cloned() { Some(f) => f, None => return false };
+    // IN_CLOSE_WRITE / IN_CLOSE_NOWRITE for regular files (before the node is
+    // dropped from the table).
+    if f.is_dev == 0 {
+        let path = { let v = vfs(); if f.file < v.nodes.len() { v.nodes[f.file].path.clone() } else { Vec::new() } };
+        if !path.is_empty() {
+            let wrote = p.fd_written.remove(&fd);
+            inotify_path(&path, if wrote { 0x8 } else { 0x10 }, false);
+        }
+    }
     let f = match p.fds.close(fd) { Some(f) => f, None => return false };
     close_fd_entry(&f);
     p.open_key.remove(&fd);
@@ -1869,6 +1968,10 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
 }
 fn close_fd_entry(f: &Fd) {
     if f.is_dev == 7 || fd_pipe_end(f).is_some() { mark_io_dirty(); }
+    if f.is_dev == 17 {
+        if let Some(slot) = inotifys().get_mut(f.file) { *slot = None; }
+        return;
+    }
     if f.is_dev == 14 {
         shm_release(f.file);
         return;
@@ -1953,8 +2056,18 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
-        if fdinfo.is_dev == 17 { // inotify read: no events
-            return -11;
+        if fdinfo.is_dev == 17 { // inotify read: next queued events (16-byte header + name)
+            let id = fdinfo.file;
+            let t = inotifys();
+            if id >= t.len() || t[id].is_none() { return -9; }
+            let inst = t[id].as_mut().unwrap();
+            if inst.events.is_empty() {
+                let nonblock = fdinfo.flags & 0x800 != 0;
+                return if nonblock { -11 } else { i64::MIN };
+            }
+            let n = core::cmp::min(len, inst.events.len());
+            let data: Vec<u8> = inst.events.drain(..n).collect();
+            return gwrite(p, ptr, &data) as i64;
         }
         if fdinfo.is_dev == 15 { // netlink socket: no kernel uevents
             let fl = p.fds.get(fd).map(|f| f.flags).unwrap_or(0);
@@ -2293,6 +2406,12 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if let Some(f) = p.fds.get_mut(fd) { f.pos = end; }
             done += got;
         }
+        if done > 0 {
+            // IN_MODIFY on the written path (also delivered to a parent-dir watch).
+            let path = { let v = vfs(); let i = v.upper_materialised(fdinfo.file).unwrap_or(usize::MAX); if i < v.nodes.len() { v.nodes[i].path.clone() } else { Vec::new() } };
+            if !path.is_empty() { inotify_path(&path, 0x2, false); }
+            p.fd_written.insert(fd);
+        }
         return done as i64;
     }
     -9
@@ -2424,6 +2543,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match fs_open(&path, flags) {
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
+                    { if flags & 0x40 != 0 { inotify_path(&path, 0x100, is_dir); } inotify_path(&path, 0x20, is_dir); }
                     let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else if path == b"/dev/dri/card0" { DRM_DEV_CARD } else if path == b"/dev/dri/renderD128" { DRM_DEV_RENDER } else { 0 };
                     let mut shm_id = 0usize;
                     if path.starts_with(b"/dev/shm/") {
@@ -3222,6 +3342,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if v.is_lower_dir(&path_parent(&path)) || matches!(v.resolve(&path_parent(&path), true), Ok((_, KIND_DIR, _, _))) {
                         let mode = 0o040000 | ((a[1] as u32) & 0o7777);
                         v.create_upper(&path, KIND_DIR, Vec::new(), mode);
+                        inotify_path(&path, 0x100, true);
                         ret = 0;
                     } else { ret = -2; }
                 }
@@ -3235,7 +3356,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 Ok((rp, KIND_DIR, _, _)) => {
                     if rp == b"/" { ret = -16; }
                     else if v.readdir(&rp).map(|e| !e.is_empty()).unwrap_or(true) { ret = -39; }
-                    else { v.remove_tree(&rp); ret = 0; }
+                    else { v.remove_tree(&rp); inotify_path(&rp, 0x200, true); ret = 0; }
                 }
                 Ok(_) => ret = -20,
                 Err(e) => ret = e,
@@ -3259,9 +3380,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     }
                     if flags & 0x200 != 0 { // AT_REMOVEDIR
                         if kind != KIND_DIR { ret = -20; }
-                        else { v.remove_tree(&rp); ret = 0; }
+                        else { v.remove_tree(&rp); inotify_path(&rp, 0x200, true); ret = 0; }
                     } else if kind == KIND_DIR { ret = -21; }
-                    else { v.remove_tree(&rp); ret = 0; }
+                    else { v.remove_tree(&rp); inotify_path(&rp, 0x200, false); ret = 0; }
                 }
                 Err(e) => ret = e,
             }
@@ -3286,6 +3407,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // re-key idx (create_upper inserted bp -> ni; arp index stale if same node)
                     v.idx.insert(bp.clone(), ni);
                     let _ = oldpath;
+                    inotify_path(&arp, 0x40, kind == KIND_DIR);  // IN_MOVED_FROM
+                    inotify_path(&bp, 0x80, kind == KIND_DIR);   // IN_MOVED_TO
                     ret = 0;
                 }
                 Err(e) => ret = e,
@@ -3297,7 +3420,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             if v.lstat(&path).is_ok() { ret = -17; }
-            else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
+            else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); inotify_path(&path, 0x100, false); ret = 0; }
         }
         74 | 75 | 162 | 306 => { // fsync / fdatasync / sync / syncfs: in-memory VFS, accept
             ret = 0;
@@ -3312,6 +3435,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
                     let n = a[1] as usize;
                     v.nodes[i].data.resize(n, 0);
+                    inotify_path(&rp, 0x2, false); // IN_MODIFY
                     ret = 0;
                 }
                 Ok(_) => ret = -22,
@@ -3595,16 +3719,42 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut fl = 0u32;
             if a[0] & 0x800 != 0 { fl |= 0x800; }
             if a[0] & 0x80000 != 0 { fl |= 0x80000; }
-            fd_put(&mut p.fds, fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 17, flags: fl });
+            let id = inotify_new();
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 17, flags: fl });
             ret = fd as i64;
         }
         254 => { // inotify_add_watch(fd, path, mask) -> wd
             let fd = a[0] as i32;
-            if p.fds.get(fd).map(|f| f.is_dev == 17).unwrap_or(false) { ret = 1; } else { ret = -9; }
+            let id = match p.fds.get(fd).filter(|f| f.is_dev == 17).map(|f| f.file) { Some(i) => i, None => { ret = -9; return ret; } };
+            let raw = gread_cstr(p, a[1], 512);
+            let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            let mask = a[2] as u32;
+            let t = inotifys();
+            if id >= t.len() || t[id].is_none() { ret = -9; }
+            else {
+                let inst = t[id].as_mut().unwrap();
+                // Same path already watched: update the mask and return its wd.
+                if let Some(w) = inst.watches.iter_mut().find(|w| w.path == path) {
+                    w.mask = mask; ret = w.wd as i64;
+                } else {
+                    let wd = inst.next_wd; inst.next_wd += 1;
+                    inst.watches.push(InotifyWatch { wd, path, mask });
+                    ret = wd as i64;
+                }
+            }
         }
         255 => { // inotify_rm_watch(fd, wd)
             let fd = a[0] as i32;
-            if p.fds.get(fd).map(|f| f.is_dev == 17).unwrap_or(false) { ret = 0; } else { ret = -9; }
+            let id = match p.fds.get(fd).filter(|f| f.is_dev == 17).map(|f| f.file) { Some(i) => i, None => { ret = -9; return ret; } };
+            let wd = a[1] as i32;
+            let t = inotifys();
+            if id >= t.len() || t[id].is_none() { ret = -9; }
+            else {
+                let inst = t[id].as_mut().unwrap();
+                let before = inst.watches.len();
+                inst.watches.retain(|w| w.wd != wd);
+                ret = if inst.watches.len() != before { 0 } else { -22 };
+            }
         }
         290 => { // eventfd2(initval, flags)
             let id = eventfds().len();
@@ -4631,6 +4781,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Ok((rp, kind, sz, _)) = v.resolve(&path, true) {
                         let i = if let Some(&i) = v.idx.get(&rp) { i } else if let Ok(i) = v.node_for_lower(&rp, kind, sz) { i } else { usize::MAX };
                         if i != usize::MAX { v.nodes[i].mode = (v.nodes[i].mode & 0o170000) | ((a[1] as u32) & 0o7777); }
+                        inotify_path(&rp, 0x4, kind == KIND_DIR); // IN_ATTRIB
                     }
                 }
             } else if nr == 91 {
@@ -4754,6 +4905,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let ni = v.create_upper(&bp, kind, data, mode);
                         v.nodes[ni].path = bp.clone();
                         v.idx.insert(bp.clone(), ni);
+                        inotify_path(&arp, 0x40, kind == KIND_DIR);
+                        inotify_path(&bp, 0x80, kind == KIND_DIR);
                         ret = 0;
                     }
                     Err(e) => ret = e,
@@ -4774,6 +4927,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let _ = v.materialise(i);
                         let data = v.nodes[i].data.clone();
                         v.create_upper(&bp, kind, data, mode);
+                        inotify_path(&bp, 0x100, kind == KIND_DIR);
                         ret = 0;
                     }
                     Err(e) => ret = e,
@@ -4786,7 +4940,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let path = match resolve_at(p, a[1] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
             let v = vfs();
             if v.lstat(&path).is_ok() { ret = -17; }
-            else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
+            else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); inotify_path(&path, 0x100, false); ret = 0; }
         }
         274 => { // get_robust_list(pid, head_ptr, len_ptr): report a 24-byte head
             if a[1] != 0 { gwrite(p, a[1], &0u64.to_le_bytes()); }
@@ -4974,7 +5128,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         253 => { // inotify_init(): old form, flags 0
             let mut fd = 3i32;
             while p.fds.get(fd).is_some() { fd += 1; }
-            fd_put(&mut p.fds, fd, Fd { file: 0, pos: 0, is_dir: false, is_dev: 17, flags: 0 });
+            let id = inotify_new();
+            fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 17, flags: 0 });
             ret = fd as i64;
         }
 
@@ -7739,7 +7894,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(),
+        wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -7777,7 +7932,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,

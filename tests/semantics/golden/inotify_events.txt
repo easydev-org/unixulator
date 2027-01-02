@@ -1,0 +1,10 @@
+init=1
+empty_read_EAGAIN=1
+add_watch=1
+first_name=a.txt
+create_seen=1
+modify_seen=1
+close_write_seen=1
+moved_from_seen=1 moved_to_seen=1
+delete_seen=1
+rm_watch=1
