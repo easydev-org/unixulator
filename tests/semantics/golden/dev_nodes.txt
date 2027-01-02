@@ -1,0 +1,6 @@
+kmsg_open=0
+rtc_ENODEV=0
+fuse_ENODEV=0
+tun_ENODEV=0
+inet6_EAFNOSUPPORT=0
+binfmt_status=0 val=

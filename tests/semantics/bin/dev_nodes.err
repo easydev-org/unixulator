@@ -1,0 +1,4 @@
+probes/dev_nodes.c: In function 'main':
+probes/dev_nodes.c:26:19: warning: ignoring return value of 'read' declared with attribute 'warn_unused_result' [-Wunused-result]
+   26 |     if (f >= 0) { read(f, b, sizeof b - 1); close(f); }
+      |                   ^~~~~~~~~~~~~~~~~~~~~~~~

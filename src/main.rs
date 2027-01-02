@@ -2020,7 +2020,7 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
         else if f.is_dev == 15 { rev = EPOLLOUT; if netlinks().get(f.file).and_then(|x| x.as_ref()).map(|n| !n.rx.is_empty()).unwrap_or(false) { rev |= EPOLLIN; } }
         else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
-        else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
+        else if f.is_dev == 2 || f.is_dev == 3 || f.is_dev == 22 { rev = EPOLLIN; }
         else if f.is_dev == 0 { rev = 0; } // regular VFS file: epoll never watches it
         else { rev = EPOLLIN | EPOLLOUT; }
     } else if fd <= 2 { rev = EPOLLOUT; if fd == 0 { rev |= EPOLLIN; } }
@@ -2336,7 +2336,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             for b in tmp.iter_mut() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; *b = x as u8; }
             return gwrite(p, ptr, &tmp) as i64;
         }
-        if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 1 || fdinfo.is_dev == 22 { return 0; } // /dev/null, /dev/kmsg (no kernel log)
         if fdinfo.is_dev == 20 || fdinfo.is_dev == 21 { // PTY master/slave read
             let id = fdinfo.file;
             let is_master = fdinfo.is_dev == 20;
@@ -2604,7 +2604,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return n as i64;
         }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 { return -22; } // evdev is read-only here
-        if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
+        if fdinfo.is_dev == 1 || fdinfo.is_dev == 22 { return len as i64; } // /dev/null, /dev/kmsg: discard
         if fdinfo.is_dev == 11 { // eventfd write: add the 8-byte value
             if len < 8 || fdinfo.file >= eventfds().len() { return -22; }
             let mut b = [0u8; 8];
@@ -3049,7 +3049,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
                     { if flags & 0x40 != 0 { inotify_path(&path, 0x100, is_dir); } inotify_path(&path, 0x20, is_dir); }
-                    let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else if path == b"/dev/dri/card0" { DRM_DEV_CARD } else if path == b"/dev/dri/renderD128" { DRM_DEV_RENDER } else { 0 };
+                    let mut is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else if path == b"/dev/dri/card0" { DRM_DEV_CARD } else if path == b"/dev/dri/renderD128" { DRM_DEV_RENDER } else if path == b"/dev/kmsg" { 22 } else { 0 };
                     let mut shm_id = 0usize;
                     if path.starts_with(b"/dev/shm/") {
                         let rp = norm_path(b"/", &path);

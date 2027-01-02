@@ -635,9 +635,16 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let v = vfs();
     if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0"
         || path == b"/dev/input/event0" || path == b"/dev/input/event1"
-        || path == b"/dev/dri/card0" || path == b"/dev/dri/renderD128" {
+        || path == b"/dev/dri/card0" || path == b"/dev/dri/renderD128" || path == b"/dev/kmsg" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
+    }
+    // Devices we do not provide: ENODEV (Linux returns ENODEV for an absent
+    // device node driver; ENXIO is also acceptable).
+    if path == b"/dev/rtc" || path == b"/dev/rtc0" || path == b"/dev/loop-control"
+        || path == b"/dev/fuse" || path == b"/dev/net/tun" || path == b"/dev/uinput"
+        || path == b"/dev/snd/controlC0" || path == b"/dev/snd/pcmC0D0p" || path == b"/dev/snd/timer" {
+        return Err(-19); // ENODEV
     }
     if path.starts_with(b"/dev/shm/") {
         // POSIX shared memory (shm_open / wlroots shm allocator).
@@ -804,6 +811,8 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             b"stat" => Some(b"cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 100 0 100 10000 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1704067200\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n".to_vec()),
             b"uptime" => Some(b"100.00 100.00\n".to_vec()),
             b"loadavg" => Some(b"0.00 0.00 0.00 1/1 1\n".to_vec()),
+            b"sys/fs/binfmt_misc/status" => Some(b"enabled\n".to_vec()),
+            b"sys/fs/binfmt_misc/register" => Some(Vec::new()),
             b"sys/kernel/osrelease" => Some(b"6.1.0\n".to_vec()),
             b"sys/kernel/ostype" => Some(b"Linux\n".to_vec()),
             _ => None,
