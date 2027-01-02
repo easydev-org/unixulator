@@ -6289,7 +6289,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         ret = if ok { 0 } else { -22 };
                     } else { ret = -14; }
                 }
-                3 => { ret = 0; } // SECCOMP_GET_NOTIF_SIZES: accept
+                3 => { // SECCOMP_GET_NOTIF_SIZES: accept
+                    ret = 0;
+                }
                 _ => { ret = -22; }
             }
         }
