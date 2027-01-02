@@ -777,7 +777,7 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             let name = &tail[3..];
             if let Some(ids) = unsafe { PROC_NS_IDS.clone() } {
                 if let Some((_, tgt)) = ids.iter().find(|(n, _)| n.as_slice() == name) {
-                    let mut p = b"/proc/self/ns/".to_vec(); p.extend_from_slice(name);
+                    let mut p = b"/proc/".to_vec(); p.extend_from_slice(who); p.extend_from_slice(b"/ns/"); p.extend_from_slice(name);
                     let v = vfs();
                     v.create_upper(&p, KIND_SYMLINK, tgt.clone(), 0o120777);
                     return Some(tgt.clone());
