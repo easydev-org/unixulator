@@ -97,6 +97,8 @@ pub struct NodeEnt {
     /// first open exhausts it). `lazy_size` is the lower file size; reads go
     /// straight to the fs server session, and the first write materialises.
     pub lazy_size: u64,
+    /// extended attributes (name -> value), stored on the upper node.
+    pub xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 pub enum Lower {
@@ -414,7 +416,7 @@ impl Vfs {
         } else { (Vec::new(), 0) };
         let mode = match kind { KIND_DIR => 0o040755, KIND_SYMLINK => 0o120777, _ => 0o100755 };
         let i = self.nodes.len();
-        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: false, lazy_size });
+        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: false, lazy_size, xattrs: BTreeMap::new() });
         self.idx.insert(path.to_vec(), i);
         Ok(i)
     }
@@ -521,7 +523,7 @@ impl Vfs {
             return i;
         }
         let i = self.nodes.len();
-        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: true, lazy_size: 0 });
+        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: true, lazy_size: 0, xattrs: BTreeMap::new() });
         self.idx.insert(path.to_vec(), i);
         i
     }

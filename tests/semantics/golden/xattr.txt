@@ -1,0 +1,9 @@
+setxattr=1
+getxattr=5 val=hello
+getxattr_small_ERANGE=1
+getxattr_missing_ENODATA=1
+listxattr=1
+setxattr_second=1
+removexattr=1
+removexattr_missing_ENODATA=1
+fsetxattr=1

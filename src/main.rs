@@ -4951,7 +4951,76 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let _ = (a[0], a[1], a[2], a[3]);
             ret = 0;
         }
-        188 | 189 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 => { ret = -95; } // xattr: ENOTSUP (no xattr storage)
+        // xattr family: setxattr(188) lsetxattr(189) fsetxattr(190)
+        // getxattr(191) lgetxattr(192) fgetxattr(193)
+        // listxattr(194) llistxattr(195) flistxattr(196)
+        // removexattr(197) lremovexattr(198) fremovexattr(199)
+        188 | 189 | 190 | 191 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 => {
+            let is_fd = matches!(nr, 190 | 193 | 196 | 199);
+            let is_l = matches!(nr, 189 | 192 | 195 | 198);
+            let is_set = matches!(nr, 188 | 189 | 190);
+            let is_get = matches!(nr, 191 | 192 | 193);
+            let is_list = matches!(nr, 194 | 195 | 196);
+            let is_rm = matches!(nr, 197 | 198 | 199);
+            // resolve the target node index
+            let target: Option<usize> = if is_fd {
+                let fd = a[0] as i32;
+                p.fds.get(fd).cloned().and_then(|f| if f.is_dev == 0 { Some(f.file) } else { None })
+            } else {
+                let raw = gread_cstr(p, a[0], 256);
+                let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+                let v = vfs();
+                match v.resolve(&path, !is_l) {
+                    Ok((rp, kind, sz, _)) => {
+                        let i = if let Some(&i) = v.idx.get(&rp) { i } else { match v.node_for_lower(&rp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return ret; } } };
+                        Some(i)
+                    }
+                    Err(e) => { ret = e; return ret; }
+                }
+            };
+            let v = vfs();
+            let ti = match target { Some(i) if i < v.nodes.len() => i, _ => { ret = -9; return ret; } };
+            let _ = v.ensure_upper(ti);
+            if is_set {
+                let name = gread_cstr(p, if is_fd { a[1] } else { a[1] }, 256);
+                let valptr = if is_fd { a[2] } else { a[2] };
+                let size = if is_fd { a[3] as usize } else { a[3] as usize };
+                // validate namespace prefix like Linux: user.* allowed, others
+                // (security.*, trusted.*, system.*) accepted too (we are root).
+                let ok_ns = name.starts_with(b"user.") || name.starts_with(b"security.") || name.starts_with(b"trusted.") || name.starts_with(b"system.");
+                if !ok_ns || name.len() < 5 { ret = -95; } // EOPNOTSUPP
+                else if size > 65536 { ret = -7; } // E2BIG
+                else {
+                    let mut val = alloc::vec![0u8; size];
+                    if size > 0 { gread(p, valptr, &mut val); }
+                    v.nodes[ti].xattrs.insert(name, val);
+                    ret = 0;
+                }
+            } else if is_get {
+                let name = gread_cstr(p, a[1], 256);
+                let outptr = a[2];
+                let outsz = a[3] as usize;
+                match v.nodes[ti].xattrs.get(&name).cloned() {
+                    Some(val) => {
+                        if outsz == 0 { ret = val.len() as i64; }
+                        else if outsz < val.len() { ret = -34; } // ERANGE
+                        else { gwrite(p, outptr, &val); ret = val.len() as i64; }
+                    }
+                    None => ret = -61, // ENODATA
+                }
+            } else if is_list {
+                let outptr = a[1];
+                let outsz = a[2] as usize;
+                let mut buf: Vec<u8> = Vec::new();
+                for k in v.nodes[ti].xattrs.keys() { buf.extend_from_slice(k); buf.push(0); }
+                if outsz == 0 { ret = buf.len() as i64; }
+                else if outsz < buf.len() { ret = -34; }
+                else { gwrite(p, outptr, &buf); ret = buf.len() as i64; }
+            } else if is_rm {
+                let name = gread_cstr(p, a[1], 256);
+                if v.nodes[ti].xattrs.remove(&name).is_some() { ret = 0; } else { ret = -61; } // ENODATA
+            }
+        }
         452 => { // fchmodat2(dirfd, path, mode, flags)
             let raw = gread_cstr(p, a[1], 256);
             let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
