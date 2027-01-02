@@ -1,2 +1,3 @@
-syscall gate: table=385 arms=242 unhandled_real=143
+syscall gate: table=385 arms=243 unhandled_real=142
+syscall gate: improved by 1: [247] (run --regen to lock in)
 SYSCALL_GATE_PASS

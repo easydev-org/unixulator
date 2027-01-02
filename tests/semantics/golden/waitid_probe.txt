@@ -1,0 +1,6 @@
+nochild=1 errno=10
+waitid=1
+si_signo=17
+si_code=1
+si_pid_match=1
+si_status=7

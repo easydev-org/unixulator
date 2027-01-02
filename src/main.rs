@@ -783,8 +783,10 @@ struct Proc {
     parent_pid: u64,
     /// pending exec/fork state
     argv0: Vec<u8>,
-    /// blocked in wait4: (want_pid, status_ptr)
+    /// blocked in wait4/waitid: (want_pid, status_ptr/infop)
     wait_for: Option<(i64, u64)>,
+    /// true when the blocked wait is waitid(247) (siginfo_t instead of status)
+    wait_id: bool,
     /// saved one-shot Reply capability (TCB_SaveCaller) for a task parked on
     /// its wait4 fault message until a child exits
     wait_reply: Option<usize>,
@@ -1530,7 +1532,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), fd_written: alloc::collections::BTreeSet::new(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -4249,6 +4251,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             p.exit_code = a[0] as i32;
             ret = 0;
         }
+        247 => { ret = -38; } // waitid: handled in the outer loop (needs mutable procs)
         61 => { // wait4(pid, status*, options, rusage*)
             // handled by outer loop (needs to see child processes)
             ret = -38;
@@ -6510,6 +6513,66 @@ fn main() -> ! {
             } else { let _ = e::reply(0); }
             continue;
         }
+        if nr == 247 { // waitid(idtype, id, infop, options, rusage)
+            // idtype: P_ALL=0, P_PID=1, P_PGID=2, P_PIDFD=3; options: WNOHANG=1, WEXITED=4, WSTOPPED=2, WCONTINUED=8, WNOWAIT=0x1000000
+            let idtype = a[0] as i32; let id = a[1] as i64; let infop = a[2]; let opts = a[3] as i32;
+            let caller_pid = if procs[pi].is_thread { procs[pi].group_id } else { procs[pi].pid };
+            let want_pid: Option<u64> = match idtype {
+                1 => Some(id as u64), // P_PID
+                2 => None,            // P_PGID (no pgrp tracking: match any child)
+                _ => None,            // P_ALL / P_PIDFD
+            };
+            let mut target: Option<usize> = None;
+            for (j, cp) in procs.iter().enumerate() {
+                if j == pi || cp.is_thread || cp.parent_pid != caller_pid { continue; }
+                if let Some(wp) = want_pid { if cp.pid != wp { continue; } }
+                if cp.exited { target = Some(j); break; }
+            }
+            if let Some(j) = target {
+                let code = procs[j].exit_code;
+                let pid = procs[j].pid;
+                if infop != 0 {
+                    // siginfo_t (128 bytes): si_signo=SIGCHLD(17), si_code=CLD_EXITED(1) /
+                    // CLD_KILLED(2), si_pid, si_uid, si_status
+                    let mut si = [0u8; 128];
+                    si[0..4].copy_from_slice(&17i32.to_le_bytes());
+                    let (si_code, si_status) = if code >= 0 { (1i32, code as i32) } else { (2i32, (-code) & 0x7f) };
+                    si[8..12].copy_from_slice(&si_code.to_le_bytes());
+                    si[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+                    si[20..24].copy_from_slice(&0u32.to_le_bytes());
+                    si[24..28].copy_from_slice(&si_status.to_le_bytes());
+                    gwrite(&mut procs[pi], infop, &si);
+                }
+                wregs[R_RAX] = 0;
+                tf_store(&procs[pi], &wregs);
+                if opts & 0x1000000 == 0 { // WNOWAIT: leave the child reapable
+                    let mut dead = procs.remove(j);
+                    destroy_proc_space(&mut dead);
+                }
+                let _ = e::reply(0);
+            } else {
+                let has_child = procs.iter().enumerate().any(|(j, cp)| {
+                    j != pi && !cp.is_thread && cp.parent_pid == caller_pid
+                        && want_pid.map_or(true, |wp| cp.pid == wp)
+                });
+                let nohang = opts & 1 != 0;
+                if !has_child || nohang {
+                    if !has_child { wregs[R_RAX] = (-10i64) as u64; } // -ECHILD
+                    else {
+                        if infop != 0 { gwrite(&mut procs[pi], infop, &[0u8; 128]); }
+                        wregs[R_RAX] = 0;
+                    }
+                    tf_store(&procs[pi], &wregs);
+                    let _ = e::reply(0);
+                } else {
+                    match e::save_caller() {
+                        Some(rc) => { procs[pi].wait_for = Some((want_pid.map_or(0, |p| p as i64), infop)); procs[pi].wait_id = true; procs[pi].wait_reply = Some(rc); }
+                        None => { wregs[R_RAX] = (-11i64) as u64; tf_store(&procs[pi], &wregs); let _ = e::reply(0); }
+                    }
+                }
+            }
+            continue;
+        }
         if nr == 61 { // wait4
             let want = a[0] as i64;
             let st_ptr = a[1];
@@ -7215,11 +7278,25 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
             let pid = procs[j].pid;
             let st_ptr = procs[i].wait_for.map(|(_, p)| p).unwrap_or(0);
             let mut w = tf_load(&procs[i]);
-            if st_ptr != 0 {
-                let st = ((code as u32) & 0xff) << 8;
-                gwrite(&mut procs[i], st_ptr, &st.to_le_bytes());
+            if procs[i].wait_id {
+                if st_ptr != 0 {
+                    let mut si = [0u8; 128];
+                    si[0..4].copy_from_slice(&17i32.to_le_bytes()); // SIGCHLD
+                    let (si_code, si_status) = if code >= 0 { (1i32, code as i32) } else { (2i32, (-code) & 0x7f) };
+                    si[8..12].copy_from_slice(&si_code.to_le_bytes());
+                    si[16..20].copy_from_slice(&(pid as i32).to_le_bytes());
+                    si[24..28].copy_from_slice(&si_status.to_le_bytes());
+                    gwrite(&mut procs[i], st_ptr, &si);
+                }
+                w[R_RAX] = 0;
+                procs[i].wait_id = false;
+            } else {
+                if st_ptr != 0 {
+                    let st = ((code as u32) & 0xff) << 8;
+                    gwrite(&mut procs[i], st_ptr, &st.to_le_bytes());
+                }
+                w[R_RAX] = pid;
             }
-            w[R_RAX] = pid;
             tf_store(&procs[i], &w);
             procs[i].wait_for = None;
             if let Some(cap) = procs[i].wait_reply.take() {
@@ -7963,7 +8040,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -8001,7 +8078,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,
