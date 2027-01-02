@@ -550,6 +550,19 @@ impl Vfs {
         matches!(self.lower_stat(path), Ok((KIND_DIR, _)))
     }
     pub fn readdir(&mut self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
+        // Synthetic procfs directories that are not in the VFS.
+        if path.starts_with(b"/proc/") {
+            let np = norm_path(b"/", path);
+            if let Some((k, _, _, _)) = proc_stat(&np) {
+                if k != KIND_DIR { return Err(-20); }
+                let rest = &np[6..];
+                if rest.ends_with(b"/task") || rest == b"thread-self" {
+                    let tids = unsafe { PROC_TIDS.clone().unwrap_or_else(|| alloc::vec![PROC_TID]) };
+                    return Ok(tids.into_iter().map(|t| (KIND_DIR, alloc::format!("{}", t).into_bytes())).collect());
+                }
+                return Ok(Vec::new());
+            }
+        }
         // Must be a directory in the merged view.
         let (_, k, _, _) = self.resolve(path, true)?;
         if k != KIND_DIR { return Err(-20); }
@@ -660,7 +673,12 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
         return Err(-2);
     }
     if path.starts_with(b"/proc/") {
-        // /proc/<x>/fd, /proc/<x>/task etc. are directories; files are synthesized.
+        // Synthetic procfs directories (task, fd, ns, ...) and files.
+        let np = norm_path(b"/", path);
+        if let Some((k, _, mode, _)) = proc_stat(&np) {
+            if k == KIND_DIR { return Ok(v.create_upper(path, KIND_DIR, Vec::new(), mode)); }
+            if k == KIND_SYMLINK { return Ok(v.create_upper(path, KIND_SYMLINK, Vec::new(), mode)); }
+        }
         if let Some(i) = procfs_open(path) { return Ok(i); }
         return Ok(v.create_upper(path, KIND_DIR, Vec::new(), 0o040555));
     }
@@ -737,11 +755,88 @@ pub static mut PROC_PPID: u64 = 0;
 pub static mut PROC_TID: u64 = 1;
 pub static mut PROC_CWD: Option<Vec<u8>> = None;
 pub static mut PROC_ARGV0: Option<Vec<u8>> = None;
+/// Live thread tids of the reading process's thread group (for /proc/self/task).
+pub static mut PROC_TIDS: Option<Vec<u64>> = None;
 pub fn set_proc_ctx(pid: u64, ppid: u64, tid: u64, cwd: &[u8], argv0: &[u8]) {
     unsafe {
         PROC_PID = pid; PROC_PPID = ppid; PROC_TID = tid;
         PROC_CWD = Some(cwd.to_vec()); PROC_ARGV0 = Some(argv0.to_vec());
     }
+}
+pub fn set_proc_tids(v: Vec<u64>) { unsafe { PROC_TIDS = Some(v); } }
+
+/// Parse the /proc/<who>/task or /proc/thread-self prefix:
+/// returns (who_is_self, tid_opt, tail_after_task). Also handles the
+/// /proc/thread-self alias (tid = PROC_TID).
+fn proc_task_split<'a>(rest: &'a [u8]) -> Option<(bool, u64, &'a [u8])> {
+    // rest = "<who>/<tail>"
+    let slash = rest.iter().position(|&c| c == b'/')?;
+    let who = &rest[..slash];
+    let tail = &rest[slash + 1..];
+    if who == b"thread-self" {
+        let tid = unsafe { PROC_TID };
+        return Some((true, tid, tail));
+    }
+    let is_self = who == b"self";
+    let is_pid = is_self || (!who.is_empty() && who.iter().all(|c| c.is_ascii_digit()));
+    if !is_pid { return None; }
+    let rest2 = tail.strip_prefix(b"task/")?;
+    let (tid_b, after) = match rest2.iter().position(|&c| c == b'/') {
+        Some(i) => (&rest2[..i], &rest2[i+1..]),
+        None => (rest2, b"".as_slice()),
+    };
+    if tid_b.is_empty() { return Some((is_self, 0, b"")); }
+    let mut tid: u64 = 0;
+    for &c in tid_b { if !c.is_ascii_digit() { return None; } tid = tid * 10 + (c - b'0') as u64; }
+    Some((is_self, tid, after))
+}
+
+/// Synthetic procfs stat for paths that are not real files: directories such
+/// as /proc/self/task, /proc/<pid>/task/<tid>, /proc/thread-self, /proc/self/fd,
+/// /proc/self/ns. Returns (kind, size, mode, nlink).
+pub fn proc_stat(path: &[u8]) -> Option<(u8, u64, u32, u64)> {
+    let mut path = path;
+    while path.len() > 1 && path[path.len() - 1] == b'/' { path = &path[..path.len() - 1]; }
+    let rest = path.strip_prefix(b"/proc/")?;
+    if rest.is_empty() { return None; }
+    // /proc/thread-self is a symlink to <pid>/task/<tid>
+    if rest == b"thread-self" {
+        return Some((KIND_SYMLINK, 0, 0o120777, 1));
+    }
+    let slash = rest.iter().position(|&c| c == b'/')?;
+    let who = &rest[..slash];
+    let tail = &rest[slash + 1..];
+    let is_self = who == b"self";
+    let is_pid = is_self || (!who.is_empty() && who.iter().all(|c| c.is_ascii_digit()));
+    if !is_pid { return None; }
+    if tail == b"task" {
+        // directory with "." + ".." + one entry per live thread
+        let n = unsafe { PROC_TIDS.as_ref().map(|v| v.len() as u64).unwrap_or(1) };
+        return Some((KIND_DIR, 0, 0o040555, 2 + n));
+    }
+    if let Some(after) = tail.strip_prefix(b"task/") {
+        if after.is_empty() { return Some((KIND_DIR, 0, 0o040555, 2)); }
+        let (tid_b, sub) = match after.iter().position(|&c| c == b'/') {
+            Some(i) => (&after[..i], &after[i+1..]),
+            None => (after, b"".as_slice()),
+        };
+        if tid_b.is_empty() || !tid_b.iter().all(|c| c.is_ascii_digit()) { return None; }
+        let mut tid: u64 = 0;
+        for &c in tid_b { tid = tid * 10 + (c - b'0') as u64; }
+        // thread dir exists only while that tid is alive
+        let alive = unsafe { PROC_TIDS.as_ref().map(|v| v.contains(&tid)).unwrap_or(tid == PROC_TID) };
+        if !alive { return None; }
+        if sub.is_empty() { return Some((KIND_DIR, 0, 0o040555, 3)); }
+        if sub == b"comm" || sub == b"stat" || sub == b"status" || sub == b"cmdline" || sub == b"syscall" {
+            return Some((KIND_FILE, 0, 0o100444, 1));
+        }
+        if sub == b"fd" || sub == b"ns" || sub == b"fdinfo" { return Some((KIND_DIR, 0, 0o040555, 3)); }
+        return None;
+    }
+    if tail == b"fd" || tail == b"fdinfo" || tail == b"ns" || tail == b"map_files" || tail == b"net" {
+        return Some((KIND_DIR, 0, 0o040555, 3));
+    }
+    None
 }
 pub fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
     let mut b = [0u8; 20]; let mut n = 0usize;
@@ -773,12 +868,59 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
          PROC_ARGV0.clone().unwrap_or_else(|| b"proc".to_vec()))
     };
     let rest = path.strip_prefix(b"/proc/")?;
+    // /proc/thread-self -> /proc/<pid>/task/<tid>
+    if rest == b"thread-self" || rest.starts_with(b"thread-self/") {
+        let sub = if rest.len() > 12 { &rest[12..] } else { b"".as_slice() };
+        let mut p = b"/proc/self/task/".to_vec();
+        num_bytes(tid, &mut p);
+        if !sub.is_empty() { p.push(b'/'); p.extend_from_slice(sub); }
+        return proc_read_file(&p);
+    }
     let (who, tail) = match rest.iter().position(|&c| c == b'/') {
         Some(i) => (&rest[..i], &rest[i+1..]),
         None => (rest, b"".as_slice()),
     };
     let is_self = who == b"self";
     let is_pid = is_self || (who.iter().all(|c| c.is_ascii_digit()) && who.len() > 0);
+    // /proc/<who>/task/<tid>/{comm,stat,status,cmdline,syscall}
+    if is_pid {
+        if let Some(after) = tail.strip_prefix(b"task/") {
+            if let Some(sl) = after.iter().position(|&c| c == b'/') {
+                let tid_b = &after[..sl];
+                let sub = &after[sl+1..];
+                if !tid_b.is_empty() && tid_b.iter().all(|c| c.is_ascii_digit()) {
+                    let mut ttid: u64 = 0;
+                    for &c in tid_b { ttid = ttid * 10 + (c - b'0') as u64; }
+                    let tname = if ttid == tid { argv0.clone() } else { {
+                        // live thread name is not tracked separately; report the process name
+                        let mut n = argv0.clone(); n.truncate(15); n
+                    } };
+                    let mut out: Vec<u8> = Vec::new();
+                    match sub {
+                        b"comm" => { out.extend_from_slice(&tname); out.push(b'\n'); return Some(out); }
+                        b"stat" => {
+                            out.extend_from_slice(&tname); out.extend_from_slice(b" (proc) S ");
+                            num_bytes(pid, &mut out); out.push(b' '); num_bytes(pid, &mut out);
+                            out.extend_from_slice(b" 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n");
+                            return Some(out);
+                        }
+                        b"status" => {
+                            out.extend_from_slice(b"Name:\t"); out.extend_from_slice(&tname); out.push(b'\n');
+                            out.extend_from_slice(b"State:\tS (sleeping)\nTgid:\t"); num_bytes(pid, &mut out);
+                            out.extend_from_slice(b"\nPid:\t"); num_bytes(pid, &mut out);
+                            out.extend_from_slice(b"\nPPid:\t"); num_bytes(ppid, &mut out);
+                            out.extend_from_slice(b"\nThreads:\t"); num_bytes(unsafe { PROC_TIDS.as_ref().map(|v| v.len() as u64).unwrap_or(1) }, &mut out);
+                            out.extend_from_slice(b"\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+                            return Some(out);
+                        }
+                        b"cmdline" => { out.extend_from_slice(&argv0); out.push(0); return Some(out); }
+                        b"syscall" => { out.extend_from_slice(b"0 0 0 0 0 0 0 0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0 0x0\n"); return Some(out); }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
     if !is_pid {
         return match rest {
             b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
@@ -1212,6 +1354,22 @@ pub fn path_ino(path: &[u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 pub fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i64> {
+    // Synthetic procfs dirs/files that are not materialised in the VFS until
+    // opened (e.g. /proc/self/task, /proc/self/task/<tid>, /proc/thread-self).
+    if path.starts_with(b"/proc/") {
+        if let Some((k, sz, mode, nlink)) = proc_stat(&norm_path(b"/", path)) {
+            fill_stat_from(out, k, sz, path_ino(path), Some(mode));
+            // x86_64 struct stat: st_nlink is at offset 16 (8 bytes).
+            out[16..24].copy_from_slice(&nlink.to_le_bytes());
+            return Ok(());
+        }
+        // /proc/self/exe, /proc/self/cwd, /proc/self/root: symlinks
+        let rest = &path[6..];
+        if rest.ends_with(b"/exe") || rest.ends_with(b"/cwd") || rest.ends_with(b"/root") {
+            fill_stat_from(out, KIND_SYMLINK, 0, path_ino(path), Some(0o120777));
+            return Ok(());
+        }
+    }
     let v = vfs();
     let (rp, kind, sz, mut mode) = v.resolve(path, follow)?;
     // Virtual DRM char devices: S_IFCHR + st_rdev so libdrm finds them.

@@ -2157,6 +2157,10 @@ struct UnixSock {
     pending: Vec<usize>,        // listener: pending peer sock ids
     rx_fds: Vec<Fd>,            // SCM_RIGHTS fds pending delivery to this endpoint
     ns: u32,                    // network namespace id (P1.6)
+    rd_shut: bool,              // shutdown(SHUT_RD): reads return EOF
+    wr_shut: bool,              // shutdown(SHUT_WR): writes fail EPIPE, peer reads EOF
+    passcred: bool,             // SO_PASSCRED: recvmsg includes SCM_CREDENTIALS
+    rx_pids: Vec<(usize, u64)>, // (rx end offset, sender pid) for SCM_CREDENTIALS
 }
 static mut UNIX_SOCKS: Option<Vec<Option<UnixSock>>> = None;
 fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
@@ -2164,7 +2168,7 @@ fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
 }
 fn unix_new(kind: u8) -> usize {
     let us = unix_socks();
-    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new(), ns: 0 }));
+    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new(), ns: 0, rd_shut: false, wr_shut: false, passcred: false, rx_pids: Vec::new() }));
     us.len() - 1
 }
 /// Extract the socket address key from a sockaddr_un: pathname sockets are
@@ -2223,9 +2227,9 @@ fn sock_ready(u: &UnixSock, is_listen_or_conn: bool, want: u32) -> u32 {
     if u.kind == 0 {
         if !u.pending.is_empty() { rev |= 1; } // EPOLLIN
     } else {
-        if !u.rx.is_empty() { rev |= 1; }
-        if u.closed_peer { rev |= 1 | 0x10; }
-        if u.tx.len() < SOCK_CAP { rev |= 4; }
+        if !u.rx.is_empty() || u.rd_shut { rev |= 1; }
+        if u.closed_peer || u.rd_shut { rev |= 1 | 0x10; }
+        if !u.wr_shut && u.tx.len() < SOCK_CAP { rev |= 4; }
     }
     let _ = is_listen_or_conn;
     rev & (want | 8 | 0x10)
@@ -2498,7 +2502,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let us = unix_socks();
             let sid = fdinfo.file;
             let (has_data, peer_closed, rx_len) = match us.get(sid) {
-                Some(Some(u)) => (!u.rx.is_empty(), u.closed_peer, u.rx.len()),
+                Some(Some(u)) => (!u.rx.is_empty(), u.closed_peer || u.rd_shut, u.rx.len()),
                 _ => (false, true, 0),
             };
             if !has_data {
@@ -2772,8 +2776,8 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
                 console(b" h="); for i in 0..hl { hex(hb[i] as u64); }
                 console(b"\n");
             }
-            let (peer, alive) = match us.get(sid) { Some(Some(u)) => (u.peer, true), _ => (usize::MAX, false) };
-            if !alive || peer == usize::MAX { return -32; } // EPIPE
+            let (peer, alive, wr_shut) = match us.get(sid) { Some(Some(u)) => (u.peer, true, u.wr_shut), _ => (usize::MAX, false, true) };
+            if !alive || peer == usize::MAX || wr_shut { return -32; } // EPIPE
             let peer_ok = matches!(us.get(peer), Some(Some(_)));
             if !peer_ok { return -32; }
             let room = match us.get(peer) { Some(Some(pu)) => SOCK_CAP.saturating_sub(pu.rx.len()), _ => 0 };
@@ -2782,7 +2786,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let mut tmp = alloc::vec![0u8; n];
             let got = gread(p, ptr, &mut tmp);
             if got == 0 { return 0; }
-            if let Some(Some(pu)) = us.get_mut(peer) { pu.rx.extend_from_slice(&tmp[..got]); }
+            if let Some(Some(pu)) = us.get_mut(peer) { pu.rx.extend_from_slice(&tmp[..got]); pu.rx_pids.push((pu.rx.len(), p.pid)); }
             mark_io_dirty();
             return got as i64;
         }
@@ -2999,6 +3003,19 @@ fn netlink_next() -> usize {
 }
 
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> i64 {
+    {
+        // Live tids of this process's thread group (for /proc/self/task).
+        let q0 = &procs[pi];
+        let gpid = if q0.is_thread { q0.group_id } else { q0.pid };
+        let mut tids: Vec<u64> = Vec::new();
+        for q in procs.iter() {
+            if q.exited { continue; }
+            let qg = if q.is_thread { q.group_id } else { q.pid };
+            if qg == gpid { tids.push(q.tid as u64); }
+        }
+        if !tids.contains(&(q0.tid as u64)) { tids.push(q0.tid as u64); }
+        set_proc_tids(tids);
+    }
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
     set_proc_caps(p.cap_permitted, p.cap_effective, p.seccomp_mode, p.seccomp_filters);
@@ -5323,7 +5340,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = sent;
             }
         }
-        47 => { // recvmsg(fd, msg, flags) — scatter + SCM_RIGHTS receive
+        47 => { // recvmsg(fd, msg, flags) — scatter + SCM_RIGHTS / SCM_CREDENTIALS receive
             let fd = a[0] as i32; let msgp = a[1];
             let mut hdr = [0u8; 56];
             if gread(p, msgp, &mut hdr) < 56 { ret = -14; }
@@ -5331,6 +5348,21 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let iovp = rd64(&hdr, 16) as u64; let iovlen = rd64(&hdr, 24) as usize;
                 let ctlp = rd64(&hdr, 32); let ctllen = rd64(&hdr, 40) as usize;
                 let mut got = 0i64;
+                // SOCK_SEQPACKET / datagram semantics: recvmsg consumes exactly
+                // one message from the socket queue. If the caller's first iov is
+                // smaller than the message (Chromium reads the 11-byte CHILD_PING
+                // with a 1-byte iov to learn the length), report MSG_TRUNC so it
+                // knows the real size.
+                let mut msg_len = 0usize;
+                {
+                    if let Some(sid) = unix_sock_fd(p, fd).map(|(s, _)| s) {
+                        let us = unix_socks();
+                        if let Some(Some(u)) = us.get(sid) {
+                            if let Some(&(end, _)) = u.rx_pids.last() { msg_len = end; }
+                            else if !u.rx.is_empty() { msg_len = u.rx.len(); }
+                        }
+                    }
+                }
                 for i in 0..iovlen.min(64) {
                     let mut io = [0u8; 16];
                     if gread(p, iovp + (i * 16) as u64, &mut io) < 16 { break; }
@@ -5339,43 +5371,75 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if r == i64::MIN && (a[2] & 0x40) != 0 { got = -11; break; } // MSG_DONTWAIT
                     if r <= 0 { if got == 0 { got = r; } break; }
                     got += r;
+                    if msg_len > 0 && got >= msg_len as i64 { break; }
                     if (r as usize) < l { break; }
                 }
-                // Deliver pending SCM_RIGHTS fds (installed in this process).
-                let mut newctl = [0u8; 8];
-                let mut clen = 0usize;
-                if got >= 0 && ctlp != 0 && ctllen >= 16 {
-                    let sid = unix_sock_fd(p, fd).map(|(s, _)| s);
-                    if let Some(sid) = sid {
-                        let mut fds: Vec<Fd> = Vec::new();
-                        if let Some(Some(u)) = unix_socks().get_mut(sid) {
-                            let maxn = (ctllen - 16) / 4;
-                            while fds.len() < maxn {
-                                match u.rx_fds.pop() { Some(f) => fds.push(f), None => break }
+                // Parked (blocking, no data) or EAGAIN: leave the caller's
+                // msghdr untouched so a retry sees the same msg_controllen.
+                if got < 0 {
+                    ret = got;
+                } else {
+                    let msg_trunc = msg_len > 0 && got >= 0 && (got as usize) < msg_len && msg_len <= 0x1000000;
+                    // Deliver pending SCM_RIGHTS fds (installed in this process) and
+                    // SCM_CREDENTIALS (SO_PASSCRED) in the same control buffer.
+                    let mut clen = 0usize;
+                    if got >= 0 && ctlp != 0 && ctllen >= 16 {
+                        if let Some(sid) = unix_sock_fd(p, fd).map(|(s, _)| s) {
+                            let mut fds: Vec<Fd> = Vec::new();
+                            let mut sender_pid: Option<u64> = None;
+                            let mut passcred = false;
+                            if let Some(Some(u)) = unix_socks().get_mut(sid) {
+                                passcred = u.passcred;
+                                let maxn = (ctllen - 16) / 4;
+                                // FIFO delivery order: Chromium's zygote fork request
+                                // relies on fds[0] being the PID-oracle socket.
+                                let take = core::cmp::min(maxn, u.rx_fds.len());
+                                fds.extend(u.rx_fds.drain(..take));
+                                if passcred && !u.rx_pids.is_empty() {
+                                    sender_pid = Some(u.rx_pids[u.rx_pids.len() - 1].1);
+                                    u.rx_pids.clear();
+                                }
                             }
-                        }
-                        if !fds.is_empty() {
-                            let mut cbuf = alloc::vec![0u8; 16 + 4 * fds.len()];
-                            let cl = (16 + 4 * fds.len()) as u64;
-                            cbuf[0..8].copy_from_slice(&cl.to_le_bytes());
-                            cbuf[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
-                            cbuf[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
-                            for (k, f) in fds.iter().enumerate() {
-                                let mut nfd = 3i32;
-                                while p.fds.get(nfd).is_some() { nfd += 1; }
-                                fd_put(&mut p.fds, nfd, *f);
-                                cbuf[16 + k * 4..20 + k * 4].copy_from_slice(&nfd.to_le_bytes());
+                            let mut cbuf: Vec<u8> = Vec::new();
+                            if !fds.is_empty() {
+                                let cl = 16 + 4 * fds.len();
+                                let mut c = alloc::vec![0u8; (cl + 7) & !7];
+                                c[0..8].copy_from_slice(&(cl as u64).to_le_bytes());
+                                c[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+                                c[12..16].copy_from_slice(&1i32.to_le_bytes()); // SCM_RIGHTS
+                                for (k, f) in fds.iter().enumerate() {
+                                    let mut nfd = 3i32;
+                                    while p.fds.get(nfd).is_some() { nfd += 1; }
+                                    fd_put(&mut p.fds, nfd, *f);
+                                    c[16 + k * 4..20 + k * 4].copy_from_slice(&nfd.to_le_bytes());
+                                }
+                                cbuf.extend_from_slice(&c);
                             }
-                            gwrite(p, ctlp, &cbuf);
-                            clen = cbuf.len();
+                            if let Some(spid) = sender_pid {
+                                let cl = 16 + 12;
+                                let mut c = alloc::vec![0u8; (cl + 7) & !7];
+                                c[0..8].copy_from_slice(&(cl as u64).to_le_bytes());
+                                c[8..12].copy_from_slice(&1i32.to_le_bytes()); // SOL_SOCKET
+                                c[12..16].copy_from_slice(&2i32.to_le_bytes()); // SCM_CREDENTIALS
+                                c[16..20].copy_from_slice(&(spid as i32).to_le_bytes());
+                                c[20..24].copy_from_slice(&0i32.to_le_bytes());
+                                c[24..28].copy_from_slice(&0i32.to_le_bytes());
+                                cbuf.extend_from_slice(&c);
+                            }
+                            if !cbuf.is_empty() {
+                                let n = core::cmp::min(cbuf.len(), ctllen);
+                                gwrite(p, ctlp, &cbuf[..n]);
+                                clen = n;
+                            }
                         }
                     }
+                    // msg_controllen @40, msg_flags @48
+                    let mut z = [0u8; 16];
+                    z[0..8].copy_from_slice(&(clen as u64).to_le_bytes());
+                    if msg_trunc { z[8..12].copy_from_slice(&0x20u32.to_le_bytes()); } // MSG_TRUNC
+                    gwrite(p, msgp + 40, &z);
+                    ret = got;
                 }
-                // msg_controllen @40, msg_flags @48
-                let mut z = [0u8; 16];
-                z[0..8].copy_from_slice(&(clen as u64).to_le_bytes());
-                gwrite(p, msgp + 40, &z);
-                ret = got;
             }
         }
         48 => { // shutdown(fd, how)
@@ -5385,12 +5449,23 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if f.file != 0 { let _ = e::net_call(NET_OP_SHUTDOWN, &[f.file as u64], 0); }
                     ret = 0;
                 } else if let Some((sid, _)) = unix_sock_fd(p, fd) {
-                let us = unix_socks();
-                let peer = match us.get(sid) { Some(Some(u)) => u.peer, _ => usize::MAX };
-                if peer != usize::MAX {
-                    if let Some(Some(pu)) = us.get_mut(peer) { pu.closed_peer = true; }
+                let how = a[1] as u32;
+                if how > 2 { ret = -22; }
+                else {
+                    let us = unix_socks();
+                    let mut peer = usize::MAX;
+                    if let Some(Some(u)) = us.get_mut(sid) {
+                        peer = u.peer;
+                        if how == 0 || how == 2 { u.rd_shut = true; } // SHUT_RD: reads return EOF
+                        if how == 1 || how == 2 { u.wr_shut = true; } // SHUT_WR: peer reads EOF
+                    }
+                    // SHUT_WR sends EOF to the peer (peer reads return 0 once rx is drained).
+                    if (how == 1 || how == 2) && peer != usize::MAX {
+                        if let Some(Some(pu)) = us.get_mut(peer) { pu.closed_peer = true; }
+                    }
+                    mark_io_dirty();
+                    ret = 0;
                 }
-                ret = 0;
                 } else { ret = -88; }
             } else { ret = -88; }
         }
@@ -5546,7 +5621,15 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = 0;
             }
         }
-        54 => { // setsockopt(fd, level, opt, val, len) — accept & ignore
+        54 => { // setsockopt(fd, level, opt, val, len)
+            let fd = a[0] as i32; let opt = a[2] as i32;
+            if opt == 16 { // SO_PASSCRED on an AF_UNIX socket
+                if let Some((sid, _)) = unix_sock_fd(p, fd) {
+                    let mut on = 0i32;
+                    if a[3] != 0 && a[4] >= 4 { let mut b = [0u8; 4]; gread(p, a[3], &mut b); on = i32::from_le_bytes(b); }
+                    if let Some(Some(u)) = unix_socks().get_mut(sid) { u.passcred = on != 0; }
+                }
+            }
             ret = 0;
         }
         55 => { // getsockopt(fd, level, opt, val, lenp)
@@ -6676,6 +6759,14 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
 }
 fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]) -> Result<(u64, u64), i64> {
     let et0 = if stats_enabled() { mono_ns() } else { 0 };
+    // /proc/self/exe (and /proc/<pid>/exe) resolve to the current executable:
+    // Chromium's LaunchProcess re-execs "/proc/self/exe" for the GPU, network,
+    // utility and renderer processes. Resolve to the real program path that
+    // was used when this image was loaded.
+    let self_exe = hostsys::is_proc_self_exe(path)
+        || (path.starts_with(b"/proc/") && path.ends_with(b"/exe"));
+    let resolved: Vec<u8> = if self_exe { p.argv0.clone() } else { path.to_vec() };
+    let path: &[u8] = &resolved;
     let real_prog = if !argv.is_empty() { argv[0].clone() } else { path.to_vec() };
     let which = find_executable(path).ok_or(-2i64)?;
     let eh0 = if stats_enabled() { mono_ns() } else { 0 };
@@ -6791,7 +6882,7 @@ fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]
         envp.push(g.clone());
     }
     let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
-    p.argv0 = real_prog;
+    p.argv0 = if hostsys::is_proc_self_exe(&real_prog) || (real_prog.starts_with(b"/proc/") && real_prog.ends_with(b"/exe")) { path.to_vec() } else { real_prog };
     if stats_enabled() { unsafe { ST_EXEC_NS[4] += mono_ns().saturating_sub(es0); ST_EXEC_NS[0] += mono_ns().saturating_sub(et0); ST_EXEC_N += 1; } }
     Ok((loaded.entry, rsp))
 }
@@ -7278,6 +7369,8 @@ fn main() -> ! {
             console(b" vec="); putn(vector); console(b" fip="); hex(fip); console(b" rip="); hex(fpc);
             console(b" rsp="); hex(frsp);
             unsafe { if let Some(r) = ST_LAST_NRS.as_ref().and_then(|m| m.get(&procs[pi].pid)) { console(b" ring="); for &x in r { console(b" "); putn(x); } } }
+            { let mut cb = [0u8; 8]; let n = gread(&mut procs[pi], fpc, &mut cb); console(b" code="); for k in 0..n { hex(cb[k] as u64); console(b" "); }
+              console(b" rdi="); hex(rw[R_RDI]); console(b" rsi="); hex(rw[R_RSI]); console(b" rdx="); hex(rw[R_RDX]); console(b" r10="); hex(rw[R_R10]); console(b" rbp="); hex(rw[R_RBP]); console(b" rax="); hex(rw[R_RAX]); }
             { let mut cb = [0u8; 12]; let n = gread(&mut procs[pi], fpc, &mut cb); console(b" code="); for k in 0..n { hex(cb[k] as u64); console(b" "); }
               if let Some(vm) = vma_for(&procs[pi], fpc & !0xfff) { console(b" rights="); hex(vm.rights as u64); console(b" vstart="); hex(vm.start); console(b" vend="); hex(vm.end); }
               console(b" rdi="); hex(rw[R_RDI]); console(b" rsi="); hex(rw[R_RSI]); console(b" rbp="); hex(rw[R_RBP]); console(b" rsp16="); hex(frsp & 0xf); }

@@ -1,6 +1,17 @@
 {
   "c_payload_sources": [],
-  "files": {},
+  "files": {
+    "src/vfs_mod.rs": {
+      "asm_syscall": 0,
+      "dlopen": 0,
+      "extern_c": 0,
+      "proc_self": 1,
+      "std_fs": 0,
+      "std_net": 0,
+      "std_process": 0,
+      "std_thread": 0
+    }
+  },
   "policy": {
     "exempt": [
       "build.rs"
@@ -11,7 +22,7 @@
     "asm_syscall": 0,
     "dlopen": 0,
     "extern_c": 0,
-    "proc_self": 0,
+    "proc_self": 1,
     "std_fs": 0,
     "std_net": 0,
     "std_process": 0,
