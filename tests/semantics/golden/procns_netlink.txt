@@ -1,0 +1,5 @@
+ns_mnt=1
+ns_pid=1
+ns_net=1
+nl_sock=1
+nl_link=1 name_lo=1 done=0

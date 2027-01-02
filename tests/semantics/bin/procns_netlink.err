@@ -1,0 +1,2 @@
+probes/procns_netlink.c:1:22: warning: '/*' within comment [-Wcomment]
+    1 | /* P1.9 /proc/self/ns/* symlinks + P1.6 NETLINK_ROUTE RTM_GETLINK reply */

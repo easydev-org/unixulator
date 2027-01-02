@@ -2017,7 +2017,7 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
             if inotifys().get(f.file).and_then(|x| x.as_ref()).map(|i| !i.events.is_empty()).unwrap_or(false) { rev = EPOLLIN; }
         }
         else if f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER { rev = 0; } // DRM fds have no poll readiness of their own
-        else if f.is_dev == 15 { rev = EPOLLOUT; }
+        else if f.is_dev == 15 { rev = EPOLLOUT; if netlinks().get(f.file).and_then(|x| x.as_ref()).map(|n| !n.rx.is_empty()).unwrap_or(false) { rev |= EPOLLIN; } }
         else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
@@ -2367,7 +2367,15 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let data: Vec<u8> = inst.events.drain(..n).collect();
             return gwrite(p, ptr, &data) as i64;
         }
-        if fdinfo.is_dev == 15 { // netlink socket: no kernel uevents
+        if fdinfo.is_dev == 15 { // netlink socket: queued RTM_* replies
+            let id = fdinfo.file;
+            if let Some(Some(nl)) = netlinks().get_mut(id) {
+                if !nl.rx.is_empty() {
+                    let n = core::cmp::min(len, nl.rx.len());
+                    let data: Vec<u8> = nl.rx.drain(..n).collect();
+                    return gwrite(p, ptr, &data) as i64;
+                }
+            }
             let fl = p.fds.get(fd).map(|f| f.flags).unwrap_or(0);
             return if fl & 0x800 != 0 { -11 } else { -11 };
         }
@@ -2650,7 +2658,59 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if let Some(f) = p.fds.get_mut(fd) { f.pos += done; }
             return done as i64;
         }
-        if fdinfo.is_dev == 15 { return len as i64; } // netlink send: discard
+        if fdinfo.is_dev == 15 { // netlink send: synthesize RTM_GETLINK/GETADDR/GETROUTE replies
+            let mut req = alloc::vec![0u8; len.min(65536)];
+            let got = gread(p, ptr, &mut req);
+            if got >= 16 {
+                let nlmsg_type = u16::from_le_bytes([req[4], req[5]]);
+                let nlmsg_seq = u32::from_le_bytes([req[8], req[9], req[10], req[11]]);
+                // nlmsghdr: len(4) type(2) flags(2) seq(4) pid(4)
+                let mut reply: Vec<u8> = Vec::new();
+                if nlmsg_type == 18 { // RTM_GETLINK
+                    // RTM_NEWLINK + ifinfomsg(16) + ifname "lo" + IFLA_IFNAME attr
+                    let mut payload: Vec<u8> = Vec::new();
+                    // ifinfomsg: family(1) pad(1) type(2) index(4) flags(4) change(4)
+                    payload.extend_from_slice(&[0u8, 0]); // family AF_UNSPEC, pad
+                    payload.extend_from_slice(&1u16.to_le_bytes()); // ARPHRD_ETHER
+                    payload.extend_from_slice(&1u32.to_le_bytes()); // ifindex 1
+                    payload.extend_from_slice(&0x0000_0043u32.to_le_bytes()); // IFF_UP|LOOPBACK|RUNNING
+                    payload.extend_from_slice(&0u32.to_le_bytes());
+                    // rtattr: len(2) type(2) + data, aligned 4
+                    let name = b"lo\0";
+                    let alen = (4 + name.len() + 3) & !3;
+                    payload.extend_from_slice(&(alen as u16).to_le_bytes());
+                    payload.extend_from_slice(&3u16.to_le_bytes()); // IFLA_IFNAME
+                    payload.extend_from_slice(name);
+                    while payload.len() % 4 != 0 { payload.push(0); }
+                    let total = 16 + payload.len();
+                    reply.extend_from_slice(&(total as u32).to_le_bytes());
+                    reply.extend_from_slice(&16u16.to_le_bytes()); // RTM_NEWLINK
+                    reply.extend_from_slice(&0x0002u16.to_le_bytes()); // NLM_F_MULTI? use 0x0000
+                    reply.extend_from_slice(&nlmsg_seq.to_le_bytes());
+                    reply.extend_from_slice(&0u32.to_le_bytes()); // pid
+                    reply.extend_from_slice(&payload);
+                    // NLMSG_DONE
+                    reply.extend_from_slice(&20u32.to_le_bytes());
+                    reply.extend_from_slice(&3u16.to_le_bytes());
+                    reply.extend_from_slice(&0x0002u16.to_le_bytes());
+                    reply.extend_from_slice(&nlmsg_seq.to_le_bytes());
+                    reply.extend_from_slice(&0u32.to_le_bytes());
+                    reply.extend_from_slice(&0u32.to_le_bytes());
+                } else if nlmsg_type == 22 || nlmsg_type == 26 { // RTM_GETADDR / RTM_GETROUTE
+                    reply.extend_from_slice(&20u32.to_le_bytes());
+                    reply.extend_from_slice(&3u16.to_le_bytes());
+                    reply.extend_from_slice(&0x0002u16.to_le_bytes());
+                    reply.extend_from_slice(&nlmsg_seq.to_le_bytes());
+                    reply.extend_from_slice(&0u32.to_le_bytes());
+                    reply.extend_from_slice(&0u32.to_le_bytes());
+                }
+                if !reply.is_empty() {
+                    if let Some(Some(nl)) = netlinks().get_mut(fdinfo.file) { nl.rx.extend_from_slice(&reply); }
+                    mark_io_dirty();
+                }
+            }
+            return len as i64;
+        }
         if fdinfo.is_dev == 7 {
             let sid = fdinfo.file;
             let us = unix_socks();
@@ -2881,9 +2941,13 @@ fn net_sock_write(h: u64, data: &[u8]) -> usize {
     core::cmp::min(r as usize, len)
 }
 
-static mut NL_NEXT: usize = 0;
+struct NetlinkSock { rx: Vec<u8> }
+static mut NETLINKS: Option<Vec<Option<NetlinkSock>>> = None;
+fn netlinks() -> &'static mut Vec<Option<NetlinkSock>> {
+    unsafe { if NETLINKS.is_none() { NETLINKS = Some(Vec::new()); } NETLINKS.as_mut().unwrap() }
+}
 fn netlink_next() -> usize {
-    unsafe { NL_NEXT += 1; NL_NEXT }
+    let t = netlinks(); let id = t.len(); t.push(Some(NetlinkSock { rx: Vec::new() })); id
 }
 
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> i64 {
@@ -2891,6 +2955,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
     set_proc_caps(p.cap_permitted, p.cap_effective, p.seccomp_mode, p.seccomp_filters);
     set_proc_nspid(if p.pid_ns != 0 { pid_ns_visible(p.pid_ns, p.pid) } else { 0 });
+    set_proc_ns_ids(0, p.pid_ns, p.net_ns, if p.ns_flags & 0x4000000 != 0 { 1 } else { 0 }, if p.ns_flags & 0x8000000 != 0 { 1 } else { 0 }, if p.ns_flags & 0x10000000 != 0 { 1 } else { 0 }, if p.ns_flags & 0x20000000 != 0 { 1 } else { 0 });
     // /proc/self/mountinfo reflects the process's mount table (P1.1).
     {
         let mut mi: Vec<u8> = Vec::new();
@@ -3205,6 +3270,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 return ret;
             }
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            if let Some(tgt) = proc_readlink(&path) {
+                let n = core::cmp::min(tgt.len(), len);
+                if n > 0 { gwrite(p, outptr, &tgt[..n]); }
+                ret = n as i64;
+                return ret;
+            }
             if let Some(ofd) = proc_fd_path(&path) {
                 if let Some(f) = p.fds.get(ofd).cloned() {
                     let v = vfs();

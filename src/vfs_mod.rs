@@ -697,6 +697,21 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
 }
 
 // ---- per-process context for /proc synthesis (set before fs_open by the syscall layer) ----
+pub static mut PROC_NS_IDS: Option<[(Vec<u8>, Vec<u8>); 7]> = None;
+/// ns names -> "[inode]" strings for /proc/self/ns/* symlinks (P1.9).
+pub fn set_proc_ns_ids(mnt: u32, pid: u32, net: u32, uts: u32, ipc: u32, user: u32, cgroup: u32) {
+    unsafe {
+        PROC_NS_IDS = Some([
+            (b"mnt".to_vec(), alloc::format!("mnt:[{}]", 4026531840u32 + mnt).into_bytes()),
+            (b"pid".to_vec(), alloc::format!("pid:[{}]", 4026531836u32 + pid).into_bytes()),
+            (b"net".to_vec(), alloc::format!("net:[{}]", 4026531992u32 + net).into_bytes()),
+            (b"uts".to_vec(), alloc::format!("uts:[{}]", 4026531838u32 + uts).into_bytes()),
+            (b"ipc".to_vec(), alloc::format!("ipc:[{}]", 4026531839u32 + ipc).into_bytes()),
+            (b"user".to_vec(), alloc::format!("user:[{}]", 4026531837u32 + user).into_bytes()),
+            (b"cgroup".to_vec(), alloc::format!("cgroup:[{}]", 4026531835u32 + cgroup).into_bytes()),
+        ]);
+    }
+}
 pub static mut PROC_NS_PID: u64 = 0;
 pub fn set_proc_nspid(p: u64) { unsafe { PROC_NS_PID = p; } }
 pub static mut PROC_CAP_PERMITTED: u64 = 0x0000_01ff_ffff_ffff;
@@ -730,6 +745,18 @@ pub fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
 // Minimal procfs: /proc/self/{status,stat,cmdline,cwd,exe}, /proc/{pid}/... and
 // /proc/self/maps, /proc/self/fd, /proc/mounts, /proc/cpuinfo, /proc/meminfo.
 // Content is generated on open (static snapshot in the upper layer).
+/// readlink() target for /proc/<pid>/ns/<name> (P1.9).
+pub fn proc_readlink(path: &[u8]) -> Option<Vec<u8>> {
+    let rest = path.strip_prefix(b"/proc/")?;
+    let slash = rest.iter().position(|&c| c == b'/')?;
+    let who = &rest[..slash];
+    let is_pid = who == b"self" || (who.iter().all(|c| c.is_ascii_digit()) && !who.is_empty());
+    if !is_pid { return None; }
+    let tail = &rest[slash + 1..];
+    let name = tail.strip_prefix(b"ns/")?;
+    let ids = unsafe { PROC_NS_IDS.clone() }?;
+    ids.iter().find(|(n, _)| n.as_slice() == name).map(|(_, t)| t.clone())
+}
 pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     let (pid, ppid, tid, cwd, argv0) = unsafe {
         (PROC_PID, PROC_PPID, PROC_TID,
@@ -746,6 +773,18 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     if !is_pid {
         return match rest {
             b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
+        b"ns/mnt" | b"ns/pid" | b"ns/net" | b"ns/uts" | b"ns/ipc" | b"ns/user" | b"ns/cgroup" => {
+            let name = &tail[3..];
+            if let Some(ids) = unsafe { PROC_NS_IDS.clone() } {
+                if let Some((_, tgt)) = ids.iter().find(|(n, _)| n.as_slice() == name) {
+                    let mut p = b"/proc/self/ns/".to_vec(); p.extend_from_slice(name);
+                    let v = vfs();
+                    v.create_upper(&p, KIND_SYMLINK, tgt.clone(), 0o120777);
+                    return Some(tgt.clone());
+                }
+            }
+            None
+        }
         b"mountinfo" => {
             if let Some(mi) = unsafe { PROC_MOUNTINFO.clone() } { Some(mi) } else {
                 let mut s = Vec::new();
