@@ -909,6 +909,55 @@ pub fn mnt_untranslate(ns: &MntNs, real: &[u8]) -> Vec<u8> {
 /// A process's mount namespace (shared across CLONE_VM threads and fork).
 type MntNsRef = Shared<MntNs>;
 
+/// PID namespace (P1.3): maps global pids to namespace-local pids. The root
+/// namespace (id 0) is the identity mapping. unshare(CLONE_NEWPID) makes the
+/// calling process's *children* enter a new namespace whose first process has
+/// pid 1. `ns_pid` returns the visible pid in `ns_id`.
+#[derive(Clone)]
+pub struct PidNs {
+    pub id: u32,
+    /// global pid -> ns-local pid for pids created in this namespace
+    pub map: BTreeMap<u64, u64>,
+    pub next_local: u64,
+    /// parent namespace id (for NSpid: nested levels)
+    pub parent: u32,
+}
+static mut PID_NS: Option<Vec<PidNs>> = None;
+fn pid_ns_table() -> &'static mut Vec<PidNs> {
+    unsafe {
+        if PID_NS.is_none() { PID_NS = Some(alloc::vec![PidNs { id: 0, map: BTreeMap::new(), next_local: 1, parent: 0 }]); }
+        PID_NS.as_mut().unwrap()
+    }
+}
+fn pid_ns_new(parent: u32) -> u32 {
+    let t = pid_ns_table();
+    let id = t.len() as u32;
+    t.push(PidNs { id, map: BTreeMap::new(), next_local: 1, parent });
+    id
+}
+/// Register a new global pid in namespace `ns` and return its local pid.
+fn pid_ns_alloc(ns: u32, global: u64) -> u64 {
+    let t = pid_ns_table();
+    if ns as usize >= t.len() { return global; }
+    let n = &mut t[ns as usize];
+    let local = n.next_local; n.next_local += 1;
+    n.map.insert(global, local);
+    local
+}
+/// Visible pid of `global` in namespace `ns` (walks up parent namespaces).
+fn pid_ns_visible(ns: u32, global: u64) -> u64 {
+    let t = pid_ns_table();
+    let mut cur = ns;
+    let mut last = global;
+    while (cur as usize) < t.len() {
+        if let Some(&l) = t[cur as usize].map.get(&global) { last = l; }
+        if t[cur as usize].parent == cur { break; }
+        cur = t[cur as usize].parent;
+        if cur == 0 { break; }
+    }
+    last
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -955,6 +1004,10 @@ struct Proc {
     /// capabilities: permitted/effective/inheritable/bounding (u64 bitmask)
     cap_permitted: u64,
     cap_effective: u64,
+    /// pid namespace id (P1.3)
+    pid_ns: u32,
+    /// set by unshare(CLONE_NEWPID): the next forked child enters this new ns
+    pending_pid_ns: u32,
     /// UTS namespace: hostname / domainname (shared across threads)
     uts: Shared<(Vec<u8>, Vec<u8>)>,
     /// fds written to since open (IN_CLOSE_WRITE on close)
@@ -1693,7 +1746,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, pid_ns: 0, pending_pid_ns: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -2791,6 +2844,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
     set_proc_caps(p.cap_permitted, p.cap_effective, p.seccomp_mode, p.seccomp_filters);
+    set_proc_nspid(if p.pid_ns != 0 { pid_ns_visible(p.pid_ns, p.pid) } else { 0 });
     // /proc/self/mountinfo reflects the process's mount table (P1.1).
     {
         let mut mi: Vec<u8> = Vec::new();
@@ -3621,7 +3675,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = new as i64;
             } else { ret = -9; }
         }
-        39 => { ret = if p.is_thread { p.group_id as i64 } else { p.pid as i64 }; } // getpid (tgid for threads)
+        39 => { let g = if p.is_thread { p.group_id } else { p.pid }; ret = pid_ns_visible(p.pid_ns, g) as i64; } // getpid (tgid for threads, ns-visible)
         102 => { ret = p.uid as i64; } // getuid
         104 => { ret = p.gid as i64; } // getgid
         107 => { ret = p.euid as i64; } // geteuid
@@ -3679,7 +3733,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ret = 0;
         }
         110 => { ret = p.parent_pid as i64; } // getppid
-        186 => { ret = p.pid as i64; } // gettid (consistent with clone's return / clear_child_tid)
+        186 => { ret = pid_ns_visible(p.pid_ns, p.pid) as i64; } // gettid (ns-visible)
         218 => { p.clear_child_tid = a[0]; ret = p.pid as i64; } // set_tid_address
         273 => { ret = 0; } // set_robust_list
         63 => { // uname
@@ -6259,6 +6313,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let flags = a[0];
             // CLONE_NEWNS=0x20000: copy the mount table (private mount ns).
             if flags & 0x20000 != 0 { p.mnt_ns = Shared::new((*p.mnt_ns).clone()); }
+            if flags & 0x20000000 != 0 { p.pending_pid_ns = pid_ns_new(p.pid_ns); } // CLONE_NEWPID
             // CLONE_NEWUTS=0x4000000: hostname/domain are per-Proc fields (already)
             // CLONE_NEWIPC/NEWNET/NEWPID/NEWUSER/NEWCGROUP: accept as a distinct
             // namespace marker (namespace objects are implemented incrementally).
@@ -8839,7 +8894,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: parent.pid_ns, pending_pid_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -8873,11 +8928,13 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64) -> Option<Pr
 fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid: u64, cptid: u64) -> Option<Proc> {
     let vspace = e::vspace_create()?;
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
+    let child_pid_ns = if parent.pending_pid_ns != 0 { let ns = parent.pending_pid_ns; parent.pending_pid_ns = 0; ns } else { parent.pid_ns };
+    if child_pid_ns != 0 { pid_ns_alloc(child_pid_ns, pid); }
     let mut child = Proc {
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: child_pid_ns, pending_pid_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,

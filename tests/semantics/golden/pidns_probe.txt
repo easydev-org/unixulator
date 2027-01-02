@@ -1,0 +1,5 @@
+root_getpid_positive=1
+unshare_newpid=0
+self_still_same=1
+child_pid=3105394 child_is_1=0 has_nspid=1 nspid_is_1=0
+parent_after=1

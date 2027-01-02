@@ -697,6 +697,8 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
 }
 
 // ---- per-process context for /proc synthesis (set before fs_open by the syscall layer) ----
+pub static mut PROC_NS_PID: u64 = 0;
+pub fn set_proc_nspid(p: u64) { unsafe { PROC_NS_PID = p; } }
 pub static mut PROC_CAP_PERMITTED: u64 = 0x0000_01ff_ffff_ffff;
 pub static mut PROC_CAP_EFFECTIVE: u64 = 0x0000_01ff_ffff_ffff;
 pub static mut PROC_SECCOMP_MODE: u32 = 0;
@@ -778,6 +780,7 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             s.extend_from_slice(b"\nPPid:\t"); num_bytes(ppid, &mut s);
             s.extend_from_slice(b"\nTgid:\t"); num_bytes(pid, &mut s);
             s.extend_from_slice(b"\nThreads:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+            { let nsp = unsafe { PROC_NS_PID }; if nsp != 0 { s.extend_from_slice(b"NSpid:\t"); num_bytes(nsp, &mut s); s.push(b'\n'); } }
             // rlimit + capabilities + seccomp fields that runc/glibc read.
             s.extend_from_slice(b"VmPeak:\t  16384 kB\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\nVmData:\t   512 kB\nVmStk:\t   256 kB\n");
             // capabilities + seccomp from the live Proc (set by set_proc_ctx2)
