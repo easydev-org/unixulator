@@ -7269,6 +7269,7 @@ fn main() -> ! {
             console(b" prog="); console(&procs[pi].argv0);
             console(b" vec="); putn(vector); console(b" fip="); hex(fip); console(b" rip="); hex(fpc);
             console(b" rsp="); hex(frsp);
+            unsafe { if let Some(r) = ST_LAST_NRS.as_ref().and_then(|m| m.get(&procs[pi].pid)) { console(b" ring="); for &x in r { console(b" "); putn(x); } } }
             if let Some(vma) = vma_for(&procs[pi], fpc & !0xfff) {
                 if let Backing::File { idx, vaddr, off, .. } = vma.backing {
                     if let Some(i) = idx {
@@ -7514,53 +7515,6 @@ fn main() -> ! {
             }
             None => tf_load(&procs[pi]),
         };
-        if stats_enabled() && procs[pi].pid == 7 {
-            static mut N10: u32 = 0;
-            unsafe { if N10 < 30 { N10 += 1;
-                console(b"[lsrv] p7 event kind="); putn(kind); console(b" v1="); hex(w[1]);
-                console(b" fip="); hex(w[2]);
-                console(b" rip="); hex(wregs[R_RIP]); console(b" rsp="); hex(wregs[R_RSP]);
-                console(b" rax="); hex(wregs[R_RAX]);
-                console(b" rbp="); hex(wregs[R_RBP]); console(b" rbx="); hex(wregs[R_RBX]);
-                console(b" r12="); hex(wregs[R_R12]); console(b" r13="); hex(wregs[R_R13]);
-                console(b" r14="); hex(wregs[R_R14]); console(b" r15="); hex(wregs[R_R15]);
-                console(b" rdi="); hex(wregs[R_RDI]); console(b" rsi="); hex(wregs[R_RSI]);
-                console(b" rdx="); hex(wregs[R_RDX]); console(b" rcx="); hex(wregs[R_RCX]);
-                {
-                    let fip2 = w[2];
-                    let mut bb = [0u8; 8];
-                    let n = gread(&mut procs[pi], fip2, &mut bb);
-                    console(b" code=");
-                    for k in 0..n { hex(bb[k] as u64); console(b" "); }
-                    if let Some(vm) = vma_for(&procs[pi], fip2 & !0xfff) {
-                        if let Backing::File { idx, vaddr, off, .. } = vm.backing {
-                            if let Some(i) = idx { if i < vfs().nodes.len() {
-                                console(b" f="); console(&vfs().nodes[i].path);
-                                console(b" fo="); hex(off + (fip2 - vaddr));
-                            } }
-                        }
-                    }
-                    // dump [rbp+8] (return address) to see if it is corrupted
-                    let mut rb = [0u8; 8];
-                    let rbp2 = wregs[R_RBP];
-                    let n3 = gread(&mut procs[pi], rbp2.wrapping_add(8), &mut rb);
-                    console(b" ret=");
-                    if n3 == 8 { hex(u64::from_le_bytes([rb[0],rb[1],rb[2],rb[3],rb[4],rb[5],rb[6],rb[7]])); }
-                    // dump 8 words around rsp-0x20
-                    {
-                        let mut sb = [0u8; 64];
-                        let sp = wregs[R_RSP].wrapping_sub(0x20);
-                        let n4 = gread(&mut procs[pi], sp, &mut sb);
-                        console(b" spstk=");
-                        for k in 0..(n4 / 8) {
-                            let v = u64::from_le_bytes([sb[k*8],sb[k*8+1],sb[k*8+2],sb[k*8+3],sb[k*8+4],sb[k*8+5],sb[k*8+6],sb[k*8+7]]);
-                            hex(v); console(b" ");
-                        }
-                    }
-                }
-                console(b"\n");
-            } }
-        }
         if is_ud2_syscall {
             // #UD traps with RIP at the `ud2`; skip the 2-byte instruction so
             // the guest resumes after the original `syscall`.
