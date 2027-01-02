@@ -690,6 +690,8 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
 }
 
 // ---- per-process context for /proc synthesis (set before fs_open by the syscall layer) ----
+pub static mut PROC_MOUNTINFO: Option<Vec<u8>> = None;
+pub fn set_proc_mountinfo(v: Vec<u8>) { unsafe { PROC_MOUNTINFO = Some(v); } }
 pub static mut PROC_PID: u64 = 1;
 pub static mut PROC_PPID: u64 = 0;
 pub static mut PROC_TID: u64 = 1;
@@ -729,14 +731,16 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
         return match rest {
             b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
         b"mountinfo" => {
-            let mut s = Vec::new();
-            s.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
-            s.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
-            s.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
-            s.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
-            s.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
-            s.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
-            Some(s)
+            if let Some(mi) = unsafe { PROC_MOUNTINFO.clone() } { Some(mi) } else {
+                let mut s = Vec::new();
+                s.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
+                s.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+                s.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
+                s.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+                s.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
+                s.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+                Some(s)
+            }
         }
             b"cmdline" => Some(b"BOOT_IMAGE=/vmlinuz root=/dev/vda rw quiet\n".to_vec()),
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
@@ -787,14 +791,16 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             Some(s)
         }
         b"mountinfo" => {
-            let mut s = Vec::new();
-            s.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
-            s.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
-            s.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
-            s.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
-            s.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
-            s.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
-            Some(s)
+            if let Some(mi) = unsafe { PROC_MOUNTINFO.clone() } { Some(mi) } else {
+                let mut s = Vec::new();
+                s.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
+                s.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+                s.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
+                s.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+                s.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
+                s.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+                Some(s)
+            }
         }
         b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
         b"cwd" => { let mut v = cwd; v.push(0); Some(v) }

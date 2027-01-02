@@ -1,0 +1,4 @@
+probes/mount_ns.c: In function 'main':
+probes/mount_ns.c:24:5: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   24 |     write(fd, "bind-content", 12); close(fd);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~

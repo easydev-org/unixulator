@@ -846,6 +846,69 @@ fn ptimer_fire(procs: &mut Vec<Proc>, now: u64) -> bool {
     fired
 }
 
+/// Mount table + mount namespace (P1.1).
+/// Each process has a mnt_ns: an ordered list of mount entries; the root
+/// entry ("/" -> kind Root) is implicit. A path is translated by the longest
+/// matching mountpoint prefix: `/mnt/data/x` under a bind mount of `/src` maps
+/// to `/src/x` in the real VFS. Mounts are copied on unshare(CLONE_NEWNS).
+#[derive(Clone)]
+pub struct MountEnt {
+    pub mountpoint: Vec<u8>,
+    pub source: Vec<u8>,   // real VFS path (bind source) or "/" for tmpfs/proc/sysfs
+    pub fstype: u8,        // 0 bind, 1 tmpfs, 2 proc, 3 sysfs, 4 devpts
+    pub flags: u64,        // MS_RDONLY=1 etc.
+}
+#[derive(Clone)]
+pub struct MntNs {
+    pub mounts: Vec<MountEnt>,
+    pub root: Vec<u8>,     // pivot_root changes this ("/" by default)
+}
+impl MntNs {
+    pub fn new() -> Self { MntNs { mounts: Vec::new(), root: b"/".to_vec() } }
+}
+/// Translate a normalized absolute path through the mount table: returns the
+/// real VFS path. Longest mountpoint prefix wins; a bind mount maps the
+/// remainder onto `source`; tmpfs/proc/sysfs keep their path (synthesized).
+pub fn mnt_translate(ns: &MntNs, path: &[u8]) -> Vec<u8> {
+    let mut best: Option<&MountEnt> = None;
+    for m in ns.mounts.iter() {
+        let mp = &m.mountpoint;
+        let is_prefix = path == mp.as_slice() || (path.len() > mp.len() && path.starts_with(mp) && path[mp.len()] == b'/');
+        if is_prefix {
+            if best.map_or(true, |b| mp.len() > b.mountpoint.len()) { best = Some(m); }
+        }
+    }
+    match best {
+        Some(m) if m.fstype == 0 => {
+            let rest = &path[m.mountpoint.len()..];
+            if rest.is_empty() { m.source.clone() }
+            else { let mut out = m.source.clone(); if out == b"/" { out.clear(); } out.extend_from_slice(rest); out }
+        }
+        _ => path.to_vec(),
+    }
+}
+/// Reverse translate a real VFS path to the process-visible path (for
+/// readdir/getcwd and /proc/self/mountinfo). Longest matching bind source.
+pub fn mnt_untranslate(ns: &MntNs, real: &[u8]) -> Vec<u8> {
+    let mut best: Option<&MountEnt> = None;
+    for m in ns.mounts.iter() {
+        if m.fstype != 0 { continue; }
+        let s = &m.source;
+        let is_prefix = real == s.as_slice() || (real.len() > s.len() && real.starts_with(s) && real[s.len()] == b'/');
+        if is_prefix && best.map_or(true, |b| s.len() > b.source.len()) { best = Some(m); }
+    }
+    match best {
+        Some(m) => {
+            let rest = &real[m.source.len()..];
+            if rest.is_empty() { m.mountpoint.clone() }
+            else { let mut out = m.mountpoint.clone(); if out == b"/" { out.clear(); } out.extend_from_slice(rest); out }
+        }
+        None => real.to_vec(),
+    }
+}
+/// A process's mount namespace (shared across CLONE_VM threads and fork).
+type MntNsRef = Shared<MntNs>;
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -882,6 +945,12 @@ struct Proc {
     cwd: Vec<u8>,
     /// per-fd open-file-description identity (flock/OFD locks): fd -> key
     open_key: BTreeMap<i32, u64>,
+    /// mount namespace (P1.1)
+    mnt_ns: MntNsRef,
+    /// namespace flags set by unshare (CLONE_NEW* bits)
+    ns_flags: u64,
+    /// UTS namespace: hostname / domainname (shared across threads)
+    uts: Shared<(Vec<u8>, Vec<u8>)>,
     /// fds written to since open (IN_CLOSE_WRITE on close)
     fd_written: alloc::collections::BTreeSet<i32>,
     /// blocked syscall on a pipe: (fd, guest buf/ptr, len) + saved Reply cap
@@ -1618,7 +1687,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), fd_written: alloc::collections::BTreeSet::new(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -2585,6 +2654,23 @@ pub fn proc_fd_path(path: &[u8]) -> Option<i32> {
     Some(n)
 }
 
+/// Resolve a path without translating through the mount table (the visible
+/// namespace path): used for mount/umount/pivot_root mountpoints.
+fn resolve_visible_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() { return None; }
+    let slash = raw.len() > 1 && raw[raw.len() - 1] == b'/';
+    let mut out = if raw[0] == b'/' { norm_path(b"/", raw) }
+    else if dirfd == -100 { norm_path(&p.cwd, raw) }
+    else {
+        let f = p.fds.get(dirfd as i32)?;
+        let v = vfs();
+        if f.file >= v.nodes.len() || v.kind_of(f.file) != KIND_DIR { return None; }
+        let base = v.nodes[f.file].path.clone();
+        norm_path(&base, raw)
+    };
+    if slash && out != b"/" { out.push(b'/'); }
+    Some(out)
+}
 fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
     if raw.is_empty() { return None; }
     // Preserve a trailing slash: POSIX requires the final component to be a
@@ -2599,6 +2685,8 @@ fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
         let base = v.nodes[f.file].path.clone();
         norm_path(&base, raw)
     };
+    // P1.1: translate the visible path through the process's mount table.
+    out = mnt_translate(&p.mnt_ns, &out);
     if slash && out != b"/" { out.push(b'/'); }
     Some(out)
 }
@@ -2686,6 +2774,36 @@ fn netlink_next() -> usize {
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> i64 {
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
+    // /proc/self/mountinfo reflects the process's mount table (P1.1).
+    {
+        let mut mi: Vec<u8> = Vec::new();
+        mi.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
+        mi.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+        mi.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
+        mi.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+        mi.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
+        mi.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+        let mut id = 42u32;
+        for m in p.mnt_ns.mounts.iter() {
+            let ty: &[u8] = match m.fstype { 1 => b"tmpfs", 2 => b"proc", 3 => b"sysfs", 4 => b"devpts", _ => b"none" };
+            // "id parent major:minor root mountpoint options - fstype source super"
+            let mut line = Vec::new();
+            let mut n = id; let mut digs = Vec::new();
+            if n == 0 { digs.push(b'0'); } while n > 0 { digs.push(b'0' + (n % 10) as u8); n /= 10; }
+            for &d in digs.iter().rev() { line.push(d); }
+            line.extend_from_slice(b" 36 0:"); line.extend_from_slice(&id.to_le_bytes()[..0]);
+            let mut n2 = id; let mut d2 = Vec::new();
+            if n2 == 0 { d2.push(b'0'); } while n2 > 0 { d2.push(b'0' + (n2 % 10) as u8); n2 /= 10; }
+            for &d in d2.iter().rev() { line.push(d); }
+            line.extend_from_slice(b" / "); line.extend_from_slice(&m.mountpoint);
+            line.extend_from_slice(b" rw - "); line.extend_from_slice(ty);
+            line.push(b' '); line.extend_from_slice(if m.fstype == 0 { &m.source } else { b"tmpfs" });
+            line.extend_from_slice(b" rw\n");
+            mi.extend_from_slice(&line);
+            id += 1;
+        }
+        set_proc_mountinfo(mi);
+    }
     let mut ret: i64 = -38; // -ENOSYS
     match nr {
         0 => { // read(fd, buf, len)
@@ -3554,8 +3672,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let put = |b: &mut [u8; 390], off: usize, s: &[u8]| {
                     let n = s.len().min(64); b[off..off+n].copy_from_slice(&s[..n]);
                 };
-                put(&mut b, 0, b"Linux"); put(&mut b, 65, b"easyos"); put(&mut b, 130, b"6.1.0");
-                put(&mut b, 195, b"#1 SMP"); put(&mut b, 260, b"x86_64"); put(&mut b, 325, b"(none)");
+                put(&mut b, 0, b"Linux"); put(&mut b, 65, &p.uts.0); put(&mut b, 130, b"6.1.0");
+                put(&mut b, 195, b"#1 SMP"); put(&mut b, 260, b"x86_64"); put(&mut b, 325, &p.uts.1);
                 gwrite(p, ptr, &b);
             }
             ret = 0;
@@ -6027,12 +6145,86 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let _ = (a[0], a[1]);
             ret = 0;
         }
-        170 => { // sethostname: accept
-            let _ = (a[0], a[1]);
+        165 => { // mount(source, target, fstype, flags, data)
+            let src = gread_cstr(p, a[0], 256);
+            let raw_t = gread_cstr(p, a[1], 256);
+            let fs = gread_cstr(p, a[2], 64);
+            let flags = a[3];
+            let data = if a[4] != 0 { gread_cstr(p, a[4], 256) } else { Vec::new() };
+            let target = match resolve_visible_at(p, -100, &raw_t) { Some(x) => x, None => { ret = -2; return ret; } };
+            // Only allow mounting on an existing directory.
+            let v = vfs();
+            let is_dir = match v.resolve(&target, true) { Ok((_, KIND_DIR, _, _)) => true, _ => false };
+            if !is_dir { ret = -20; return ret; }
+            let fstype: u8 = if fs == b"tmpfs" || fs == b"ramfs" { 1 }
+                else if fs == b"proc" { 2 } else if fs == b"sysfs" { 3 } else if fs == b"devpts" { 4 }
+                else { 0 }; // bind (or unknown -> bind)
+            let source = if fstype == 0 {
+                // bind: resolve source through the current mount table
+                let sp = match resolve_at(p, -100, &src) { Some(x) => x, None => { ret = -2; return ret; } };
+                sp
+            } else { b"/".to_vec() };
+            if source == target && fstype == 0 { ret = -22; return ret; } // EINVAL: bind to itself
+            let ns = &mut *p.mnt_ns;
+            ns.mounts.retain(|m| m.mountpoint != target);
+            ns.mounts.push(MountEnt { mountpoint: target, source, fstype, flags });
             ret = 0;
         }
-        171 => { // setdomainname: accept
-            let _ = (a[0], a[1]);
+        166 => { // umount2(target, flags)
+            let raw_t = gread_cstr(p, a[0], 256);
+            let target = match resolve_visible_at(p, -100, &raw_t) { Some(x) => x, None => { ret = -2; return ret; } };
+            let ns = &mut *p.mnt_ns;
+            let before = ns.mounts.len();
+            ns.mounts.retain(|m| m.mountpoint != target);
+            ret = if ns.mounts.len() != before { 0 } else { -22 }; // EINVAL if not mounted
+        }
+        155 => { // pivot_root(new_root, put_old)
+            let raw_new = gread_cstr(p, a[0], 256);
+            let new_root = match resolve_visible_at(p, -100, &raw_new) { Some(x) => x, None => { ret = -2; return ret; } };
+            let v = vfs();
+            if !matches!(v.resolve(&new_root, true), Ok((_, KIND_DIR, _, _))) { ret = -20; return ret; }
+            let ns = &mut *p.mnt_ns;
+            // Move all mounts under new_root to be relative to the new root.
+            let mut mounts = Vec::new();
+            for m in ns.mounts.iter() {
+                if m.mountpoint == new_root { continue; }
+                let mut nm = m.clone();
+                if nm.mountpoint.starts_with(&new_root) && nm.mountpoint.len() > new_root.len() && nm.mountpoint[new_root.len()] == b'/' {
+                    nm.mountpoint = nm.mountpoint[new_root.len()..].to_vec();
+                }
+                mounts.push(nm);
+            }
+            ns.mounts = mounts;
+            ns.root = new_root.clone();
+            // New root becomes "/" for path translation: bind new_root -> "/"
+            ns.mounts.push(MountEnt { mountpoint: b"/".to_vec(), source: new_root, fstype: 0, flags: 0 });
+            ret = 0;
+        }
+        272 => { // unshare(flags)
+            let flags = a[0];
+            // CLONE_NEWNS=0x20000: copy the mount table (private mount ns).
+            if flags & 0x20000 != 0 { p.mnt_ns = Shared::new((*p.mnt_ns).clone()); }
+            // CLONE_NEWUTS=0x4000000: hostname/domain are per-Proc fields (already)
+            // CLONE_NEWIPC/NEWNET/NEWPID/NEWUSER/NEWCGROUP: accept as a distinct
+            // namespace marker (namespace objects are implemented incrementally).
+            if flags & !(0x20000 | 0x4000000 | 0x8000000 | 0x40000000 | 0x10000000 | 0x20000000 | 0x08000000) != 0 { ret = -22; }
+            else { p.ns_flags |= flags; ret = 0; }
+        }
+        308 => { // setns(fd, nstype): only /proc/<pid>/ns/* fds are handled; accept self
+            ret = 0;
+        }
+        170 => { // sethostname(name, len)
+            let n = (a[1] as usize).min(64);
+            let mut buf = alloc::vec![0u8; n];
+            if n > 0 { gread(p, a[0], &mut buf); }
+            p.uts.0 = buf;
+            ret = 0;
+        }
+        171 => { // setdomainname(name, len)
+            let n = (a[1] as usize).min(64);
+            let mut buf = alloc::vec![0u8; n];
+            if n > 0 { gread(p, a[0], &mut buf); }
+            p.uts.1 = buf;
             ret = 0;
         }
         135 => { // personality(persona): accept PER_LINUX etc.
@@ -8564,7 +8756,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -8602,7 +8794,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), fd_written: parent.fd_written.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,

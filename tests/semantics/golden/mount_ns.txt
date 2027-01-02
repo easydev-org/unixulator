@@ -1,0 +1,2 @@
+before_open=1
+SKIP_NOT_ROOT
