@@ -1,0 +1,7 @@
+probes/cgroup_probe.c: In function 'rd':
+probes/cgroup_probe.c:14:5: warning: this 'if' clause does not guard... [-Wmisleading-indentation]
+   14 |     if (r < 0) return -1; buf[r] = 0; return (int)r;
+      |     ^~
+probes/cgroup_probe.c:14:27: note: ...this statement, but the latter is misleadingly indented as if it were guarded by the 'if'
+   14 |     if (r < 0) return -1; buf[r] = 0; return (int)r;
+      |                           ^~~

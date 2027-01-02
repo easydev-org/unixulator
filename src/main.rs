@@ -2608,6 +2608,16 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let _ = e::fb_present();
             return done as i64;
         }
+        // cgroup2 control file write: route to cg_write (P1.5).
+        if fdinfo.is_dev == 0 {
+            let cpath = { let v = vfs(); if fdinfo.file < v.nodes.len() { v.nodes[fdinfo.file].path.clone() } else { Vec::new() } };
+            if is_cgroup_path(&cpath) {
+                let mut tmp = alloc::vec![0u8; len.min(65536)];
+                let got = gread(p, ptr, &mut tmp);
+                let _ = cg_write(&cpath, &tmp[..got]);
+                return got as i64;
+            }
+        }
         // Regular file write. Previous code returned 0 when len > 64 KiB,
         // which Python's buffered writer (e.g. importlib writing a .pyc) treats
         // as "no progress" and retries forever. Loop in <=64 KiB chunks instead.
@@ -3707,6 +3717,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let (dirfd, ptr) = if nr == 258 { (a[0] as i32 as i64, a[1]) } else { (-100i64, a[0]) };
             let raw = gread_cstr(p, ptr, 256);
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            if is_cgroup_path(&path) {
+                ret = if cgroup_mkdir(&path) { 0 } else { -17 };
+                return ret;
+            }
             let v = vfs();
             match v.lstat(&path) {
                 Ok(_) => ret = -17,
@@ -3723,6 +3737,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         84 => { // rmdir
             let raw = gread_cstr(p, a[0], 256);
             let path = match resolve_at(p, -100, &raw) { Some(x) => x, None => { ret = -2; return ret; } };
+            if is_cgroup_path(&path) {
+                ret = if cgroup_rmdir(&path) { 0 } else { -2 };
+                return ret;
+            }
             let v = vfs();
             match v.resolve(&path, false) {
                 Ok((rp, KIND_DIR, _, _)) => {
@@ -6658,6 +6676,7 @@ fn main() -> ! {
     {
         let (w, h) = match fb_dev() { Some(f) => (f.w, f.h), None => (64, 48) };
         vfs_sysfs_init(w, h);
+        vfs_cgroup_init();
     }
     for v in ev.iter() {
         if v == b"LSRV_STATS=1" { unsafe { STAT_ON = true; } }

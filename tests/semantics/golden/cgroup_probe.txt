@@ -1,0 +1,15 @@
+cgroup_dir=1
+controllers=1
+memory_max_root=0
+mkdir=0
+subdir_controllers=0
+write_procs=0
+read_procs=0
+write_memory_max=0
+read_memory_max=0
+write_cpu_max=0
+read_cpu_max=0
+write_pids_max=0
+read_pids_max=0
+rmdir=0
+rmdir_gone=1

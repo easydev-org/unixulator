@@ -657,6 +657,13 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
         if let Some(i) = procfs_open(path) { return Ok(i); }
         return Ok(v.create_upper(path, KIND_DIR, Vec::new(), 0o040555));
     }
+    if is_cgroup_path(path) {
+        // cgroup2 control file: synthesize its current value on open; writes
+        // are routed to cg_write() in the syscall layer.
+        if let Some(data) = cg_read(path) {
+            return Ok(v.create_upper(path, KIND_FILE, data, 0o100644));
+        }
+    }
     let follow = flags & 0x20000 == 0; // O_NOFOLLOW
     let res = v.resolve(path, follow);
     match res {
@@ -826,6 +833,134 @@ pub fn procfs_open(path: &[u8]) -> Option<usize> {
     let v = vfs();
     let i = v.create_upper(path, KIND_FILE, data, 0o100444);
     Some(i)
+}
+
+/// cgroup2 virtual filesystem (P1.5): a synthesized tree under /sys/fs/cgroup.
+/// Each directory is a cgroup; its control files are synthesized on open/read
+/// and writes update the stored values. The files are created in the upper
+/// layer as empty nodes so the generic VFS open/read path works; content is
+/// generated in proc_read_file-style hooks (cg_read) and writes are parsed in
+/// the write path via cg_write.
+#[derive(Clone, Default)]
+pub struct Cgroup {
+    pub path: Vec<u8>,              // "/sys/fs/cgroup/<...>"
+    pub procs: Vec<u64>,            // pids written to cgroup.procs
+    pub controllers: Vec<u8>,       // cgroup.controllers
+    pub subtree_control: Vec<u8>,   // cgroup.subtree_control
+    pub memory_max: Vec<u8>,
+    pub memory_current: Vec<u8>,
+    pub cpu_max: Vec<u8>,
+    pub pids_max: Vec<u8>,
+    pub pids_current: Vec<u8>,
+}
+static mut CGROUPS: Option<Vec<Cgroup>> = None;
+pub fn cgroups() -> &'static mut Vec<Cgroup> {
+    unsafe { if CGROUPS.is_none() { CGROUPS = Some(Vec::new()); } CGROUPS.as_mut().unwrap() }
+}
+/// Initialise the root cgroup and its default control files.
+pub fn vfs_cgroup_init() {
+    let v = vfs();
+    let mkdir = |v: &mut Vfs, p: &[u8]| { v.create_upper(p, KIND_DIR, Vec::new(), 0o040755); };
+    let mkfile = |v: &mut Vfs, p: &[u8]| { v.create_upper(p, KIND_FILE, Vec::new(), 0o100644); };
+    for d in [b"/sys/fs".as_slice(), b"/sys/fs/cgroup"] { mkdir(v, d); }
+    for f in [b"cgroup.controllers".as_slice(), b"cgroup.subtree_control", b"cgroup.procs", b"cgroup.type", b"cgroup.events",
+              b"memory.max", b"memory.current", b"memory.stat", b"cpu.max", b"cpu.stat",
+              b"pids.max", b"pids.current", b"cgroup.kill"] {
+        let mut p = b"/sys/fs/cgroup/".to_vec(); p.extend_from_slice(f); mkfile(v, &p);
+    }
+    let cgs = cgroups();
+    if cgs.is_empty() {
+        cgs.push(Cgroup {
+            path: b"/sys/fs/cgroup".to_vec(),
+            controllers: b"cpu memory pids\n".to_vec(),
+            subtree_control: b"cpu memory pids\n".to_vec(),
+            memory_max: b"max\n".to_vec(), memory_current: b"0\n".to_vec(),
+            cpu_max: b"max 100000\n".to_vec(), pids_max: b"max\n".to_vec(), pids_current: b"1\n".to_vec(),
+            ..Default::default()
+        });
+    }
+}
+/// True when `path` is under /sys/fs/cgroup (a cgroup file or dir).
+pub fn is_cgroup_path(path: &[u8]) -> bool {
+    path.starts_with(b"/sys/fs/cgroup")
+}
+/// Find (or create) the cgroup object for directory `path`.
+pub fn cgroup_for(path: &[u8]) -> usize {
+    let cgs = cgroups();
+    if let Some(i) = cgs.iter().position(|c| c.path == path) { return i; }
+    let i = cgs.len();
+    cgs.push(Cgroup { path: path.to_vec(), controllers: b"cpu memory pids\n".to_vec(), memory_max: b"max\n".to_vec(), memory_current: b"0\n".to_vec(), cpu_max: b"max 100000\n".to_vec(), pids_max: b"max\n".to_vec(), pids_current: b"1\n".to_vec(), ..Default::default() });
+    i
+}
+/// Read the content of a cgroup control file (`path` = /sys/fs/cgroup/.../<name>).
+pub fn cg_read(path: &[u8]) -> Option<Vec<u8>> {
+    if !is_cgroup_path(path) { return None; }
+    let slash = path.iter().rposition(|&c| c == b'/')?;
+    let dir = &path[..slash]; let name = &path[slash + 1..];
+    let idx = cgroup_for(dir);
+    let c = &cgroups()[idx];
+    let val: Vec<u8> = match name {
+        b"cgroup.controllers" => c.controllers.clone(),
+        b"cgroup.subtree_control" => c.subtree_control.clone(),
+        b"cgroup.procs" => { let mut b = Vec::new(); for p in c.procs.iter() { let mut n = *p; let mut d = alloc::vec::Vec::new(); if n == 0 { d.push(b'0'); } while n > 0 { d.push(b'0' + (n % 10) as u8); n /= 10; } for &ch in d.iter().rev() { b.push(ch); } b.push(b'\n'); } b }
+        b"cgroup.type" => b"domain\n".to_vec(),
+        b"cgroup.events" => b"populated 0\nfrozen 0\n".to_vec(),
+        b"memory.max" => c.memory_max.clone(),
+        b"memory.current" => c.memory_current.clone(),
+        b"memory.stat" => b"anon 0\nfile 0\nkernel 0\n".to_vec(),
+        b"cpu.max" => c.cpu_max.clone(),
+        b"cpu.stat" => b"usage_usec 0\nuser_usec 0\nsystem_usec 0\n".to_vec(),
+        b"pids.max" => c.pids_max.clone(),
+        b"pids.current" => c.pids_current.clone(),
+        b"cgroup.kill" => Vec::new(),
+        _ => return None,
+    };
+    Some(val)
+}
+/// Write to a cgroup control file. Returns Some(true) if handled.
+pub fn cg_write(path: &[u8], data: &[u8]) -> Option<bool> {
+    if !is_cgroup_path(path) { return None; }
+    let slash = path.iter().rposition(|&c| c == b'/')?;
+    let dir = &path[..slash]; let name = &path[slash + 1..];
+    let idx = cgroup_for(dir);
+    let c = &mut cgroups()[idx];
+    match name {
+        b"cgroup.procs" => {
+            for tok in data.split(|&c| c == b'\n' || c == b' ') {
+                if tok.is_empty() { continue; }
+                if let Ok(pid) = core::str::from_utf8(tok).unwrap_or("").parse::<u64>() { c.procs.push(pid); }
+            }
+            c.pids_current = alloc::format!("{}\n", c.procs.len().max(1)).into_bytes();
+        }
+        b"cgroup.subtree_control" => { c.subtree_control = data.to_vec(); }
+        b"memory.max" => { c.memory_max = data.to_vec(); }
+        b"cpu.max" => { c.cpu_max = data.to_vec(); }
+        b"pids.max" => { c.pids_max = data.to_vec(); }
+        _ => { return Some(true); } // accept other cgroup writes as no-op
+    }
+    Some(true)
+}
+/// Create a cgroup directory: /sys/fs/cgroup/<name> (mkdir hook).
+pub fn cgroup_mkdir(path: &[u8]) -> bool {
+    if !is_cgroup_path(path) { return false; }
+    let v = vfs();
+    if v.lstat(path).is_ok() { return false; }
+    v.create_upper(path, KIND_DIR, Vec::new(), 0o040755);
+    for f in [b"cgroup.controllers".as_slice(), b"cgroup.subtree_control", b"cgroup.procs", b"cgroup.type", b"cgroup.events",
+              b"memory.max", b"memory.current", b"memory.stat", b"cpu.max", b"cpu.stat",
+              b"pids.max", b"pids.current", b"cgroup.kill"] {
+        let mut p = path.to_vec(); p.push(b'/'); p.extend_from_slice(f);
+        v.create_upper(&p, KIND_FILE, Vec::new(), 0o100644);
+    }
+    let _ = cgroup_for(path);
+    true
+}
+/// Remove a cgroup directory (rmdir hook): removes the subtree + object.
+pub fn cgroup_rmdir(path: &[u8]) -> bool {
+    if !is_cgroup_path(path) { return false; }
+    cgroups().retain(|c| !(c.path == path || c.path.starts_with(path)));
+    vfs().remove_tree(path);
+    true
 }
 
 /// Synthesise the minimal sysfs tree Xorg's fbdev driver probes for a
