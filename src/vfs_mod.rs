@@ -808,7 +808,7 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
         }
             b"cmdline" => Some(b"BOOT_IMAGE=/vmlinuz root=/dev/vda rw quiet\n".to_vec()),
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
-            b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
+            b"meminfo" => Some(b"MemTotal:        3145728 kB\nMemFree:         2097152 kB\nMemAvailable:    2621440 kB\nBuffers:            4096 kB\nCached:           524288 kB\nSwapCached:            0 kB\nActive:           262144 kB\nInactive:         131072 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nDirty:                 0 kB\nWriteback:             0 kB\nAnonPages:        131072 kB\nMapped:            65536 kB\nShmem:             16384 kB\nSlab:              32768 kB\nSReclaimable:      16384 kB\nSUnreclaim:        16384 kB\n".to_vec()),
             b"version" => Some(b"Linux version 6.1.0 (easyos) #1 SMP\n".to_vec()),
             b"stat" => Some(b"cpu  100 0 100 10000 0 0 0 0 0 0\ncpu0 100 0 100 10000 0 0 0 0 0 0\nintr 0\nctxt 0\nbtime 1704067200\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n".to_vec()),
             b"uptime" => Some(b"100.00 100.00\n".to_vec()),

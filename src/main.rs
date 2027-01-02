@@ -135,6 +135,7 @@ fn dump_procs(procs: &[Proc]) {
             console(b" last="); putn(ST_LAST_NR.as_ref().and_then(|m| m.get(&p.pid).copied()).unwrap_or(999));
             console(b" ring=");
             if let Some(r) = ST_LAST_NRS.as_ref().and_then(|m| m.get(&p.pid)) { for &x in r { console(b" "); putn(x); } }
+
             if p.pending_epoll.is_some() { console(b" epoll"); }
             if p.pending_select.is_some() { console(b" select"); }
             if let Some((fds_ptr, nfds, to, dl, _)) = p.pending_poll {
@@ -768,11 +769,13 @@ fn inotify_watch_match(wmask: u32, evmask: u32) -> bool {
 struct Pty {
     out_q: Vec<u8>,      // written by slave, read by master
     in_q: Vec<u8>,       // written by master, read by slave
-    termios: [u8; 60],
+    termios: [u8; 44],
     winsize: [u8; 8],    // rows, cols, xpixel, ypixel (u16 each)
     locked: bool,        // TIOCSPTLCK: slave cannot be opened until 0
     master_open: bool,
     slave_open: bool,
+    master_refs: u32,    // open file descriptions referencing the master
+    slave_refs: u32,     // open file descriptions referencing the slave
 }
 static mut PTYS: Option<Vec<Option<Pty>>> = None;
 fn ptys() -> &'static mut Vec<Option<Pty>> {
@@ -781,28 +784,31 @@ fn ptys() -> &'static mut Vec<Option<Pty>> {
 fn pty_new() -> usize {
     let t = ptys();
     let id = t.len();
-    // Default termios: a sane tty (ICANON|ECHO|ISIG, 38400 baud). We do not
-    // implement line discipline; the bytes are passed through verbatim.
-    let mut termios = [0u8; 60];
+    // Default termios (kernel termios2 layout, 44 bytes):
+    //   [0..16] iflag/oflag/cflag/lflag, [16] c_line, [17..36] c_cc[19],
+    //   [36..40] ispeed, [40..44] ospeed.  TCGETS writes the first 36 bytes
+    //   (struct termios, NCCS=19), TCGETS2 writes 44 bytes.
+    let mut termios = [0u8; 44];
     termios[0..4].copy_from_slice(&0o0000020u32.to_le_bytes()); // c_iflag
     termios[4..8].copy_from_slice(&0o0000005u32.to_le_bytes()); // c_oflag
     termios[8..12].copy_from_slice(&0o0000057u32.to_le_bytes()); // c_cflag
     termios[12..16].copy_from_slice(&0o0000053u32.to_le_bytes()); // c_lflag (ISIG|ICANON|ECHO)
-    termios[16] = 4; // VEOF
-    termios[17] = 0; // VEOL
-    termios[18] = 3; // VERASE
-    termios[19] = 26; // VKILL
-    termios[20] = 28; // VINTR
-    termios[21] = 4;  // VQUIT
-    termios[22] = 19; // VSUSP
-    termios[23] = 0;  // VSTART
-    termios[24] = 0;  // VSTOP
-    termios[25] = 0;  // VMIN
-    termios[26] = 1;  // VTIME
+    termios[17] = 3;  // VINTR
+    termios[18] = 28; // VQUIT
+    termios[19] = 127; // VERASE
+    termios[20] = 21; // VKILL
+    termios[21] = 4;  // VEOF
+    termios[22] = 0;  // VTIME
+    termios[23] = 1;  // VMIN
+    termios[24] = 19; // VSUSP
+    termios[25] = 0;  // VSTART
+    termios[26] = 0;  // VSTOP
+    termios[36..40].copy_from_slice(&0x0fu32.to_le_bytes()); // ispeed B38400
+    termios[40..44].copy_from_slice(&0x0fu32.to_le_bytes()); // ospeed B38400
     let mut winsize = [0u8; 8];
     winsize[0..2].copy_from_slice(&24u16.to_le_bytes());
     winsize[2..4].copy_from_slice(&80u16.to_le_bytes());
-    t.push(Some(Pty { out_q: Vec::new(), in_q: Vec::new(), termios, winsize, locked: false, master_open: true, slave_open: false }));
+    t.push(Some(Pty { out_q: Vec::new(), in_q: Vec::new(), termios, winsize, locked: false, master_open: true, slave_open: false, master_refs: 1, slave_refs: 0 }));
     id
 }
 
@@ -1036,6 +1042,8 @@ struct Proc {
     /// capabilities: permitted/effective/inheritable/bounding (u64 bitmask)
     cap_permitted: u64,
     cap_effective: u64,
+    /// blocked signal mask (rt_sigprocmask); blocked signals stay pending for signalfd
+    sig_mask: u64,
     /// pid namespace id (P1.3)
     pid_ns: u32,
     /// network namespace id (P1.6): AF_UNIX listeners are scoped per netns
@@ -1602,6 +1610,11 @@ fn start_proc(p: &mut Proc, entry: u64, rsp: u64) -> bool {
 static mut HANDLER_EP: usize = 0;
 static mut HANDLER_EP_ID: u64 = 0;
 static mut NEXT_PID: u64 = 1;
+/// (parent_pid, child_pid, exit_code) for signalfd SIGCHLD records (ssi_pid/ssi_status/ssi_code).
+static mut SIGCHLD_INFO: Option<Vec<(u64, u64, i32)>> = None;
+fn sigchld_info() -> &'static mut Vec<(u64, u64, i32)> {
+    unsafe { if SIGCHLD_INFO.is_none() { SIGCHLD_INFO = Some(Vec::new()); } SIGCHLD_INFO.as_mut().unwrap() }
+}
 
 /// Look up an existing regular file (following symlinks) and return its VFS node
 /// index (loading lower content into the overlay on first use).
@@ -1782,7 +1795,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, pid_ns: 0, pending_pid_ns: 0, net_ns: 0, pending_net_ns: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, sig_mask: 0, pid_ns: 0, pending_pid_ns: 0, net_ns: 0, pending_net_ns: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -1877,7 +1890,7 @@ fn fd_ready_extra(p: &Proc, f: &Fd) -> u32 {
         }
     } else if f.is_dev == 13 {
         if let Some(Some(sf)) = signalfds().get(f.file) {
-            if !p.sig.pending.is_empty() && p.sig.pending.iter().any(|&s| (sf.mask >> (s & 63)) & 1 != 0) { return EPOLLIN; }
+            if !p.sig.pending.is_empty() && p.sig.pending.iter().any(|&s| (sf.mask >> ((s.wrapping_sub(1)) & 63)) & 1 != 0) { return EPOLLIN; }
         }
     }
     let _ = p;
@@ -2021,6 +2034,7 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
         else if f.is_dev == 14 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 || f.is_dev == 22 { rev = EPOLLIN; }
+        else if f.is_dev == 23 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 0 { rev = 0; } // regular VFS file: epoll never watches it
         else { rev = EPOLLIN | EPOLLOUT; }
     } else if fd <= 2 { rev = EPOLLOUT; if fd == 0 { rev |= EPOLLIN; } }
@@ -2238,10 +2252,18 @@ fn close_fd_entry(f: &Fd) {
     if f.is_dev == 7 || fd_pipe_end(f).is_some() { mark_io_dirty(); }
     if f.is_dev == 20 || f.is_dev == 21 {
         let id = f.file;
+        let mut freed = false;
         if let Some(pt) = ptys().get_mut(id).and_then(|x| x.as_mut()) {
-            if f.is_dev == 20 { pt.master_open = false; } else { pt.slave_open = false; }
-            if !pt.master_open && !pt.slave_open { if let Some(slot) = ptys().get_mut(id) { *slot = None; } }
+            if f.is_dev == 20 {
+                pt.master_refs = pt.master_refs.saturating_sub(1);
+                if pt.master_refs == 0 { pt.master_open = false; }
+            } else {
+                pt.slave_refs = pt.slave_refs.saturating_sub(1);
+                if pt.slave_refs == 0 { pt.slave_open = false; }
+            }
+            if pt.master_refs == 0 && pt.slave_refs == 0 { freed = true; }
         }
+        if freed { if let Some(slot) = ptys().get_mut(id) { *slot = None; } }
         mark_io_dirty();
         return;
     }
@@ -2284,6 +2306,12 @@ fn inc_pipe_end(f: &Fd) {
         if let Some(Some(u)) = unix_socks().get_mut(f.file) { u.refs += 1; }
         return;
     }
+    if f.is_dev == 20 || f.is_dev == 21 {
+        if let Some(pt) = ptys().get_mut(f.file).and_then(|x| x.as_mut()) {
+            if f.is_dev == 20 { pt.master_refs += 1; } else { pt.slave_refs += 1; }
+        }
+        return;
+    }
     if let Some((id, is_read)) = fd_pipe_end(f) {
         let ps = pipes();
         if id < ps.len() {
@@ -2311,7 +2339,7 @@ fn close_all_fds(p: &mut Proc) {
 }
 
 fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
-    if fd == 0 && !p.fds.get(fd).is_some() {
+    if (fd == 0 && !p.fds.get(fd).is_some()) || p.fds.get(fd).map(|f| f.is_dev == 23 && f.file == 0).unwrap_or(false) {
         let st = stdin_buf();
         let n = core::cmp::min(len, st.len());
         let mut tmp = Vec::new(); tmp.extend_from_slice(&st[..n]);
@@ -2337,6 +2365,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 || fdinfo.is_dev == 22 { return 0; } // /dev/null, /dev/kmsg (no kernel log)
+        if fdinfo.is_dev == 23 { return 0; } // console copy (stdout/stderr)
         if fdinfo.is_dev == 20 || fdinfo.is_dev == 21 { // PTY master/slave read
             let id = fdinfo.file;
             let is_master = fdinfo.is_dev == 20;
@@ -2346,7 +2375,11 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let q = if is_master { &mut pt.out_q } else { &mut pt.in_q };
             if q.is_empty() {
                 let peer_open = if is_master { pt.slave_open } else { pt.master_open };
-                if !peer_open { return 0; } // EOF when the other end closed
+                if !peer_open {
+                    // Linux: master read with no slave open -> EIO; slave read
+                    // with master closed -> EOF (0).
+                    return if is_master { -5 } else { 0 };
+                }
                 if fdinfo.flags & 0x800 != 0 { return -11; } // EAGAIN
                 return i64::MIN; // block (parked by the outer loop)
             }
@@ -2408,7 +2441,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         if fdinfo.is_dev == 13 { // signalfd read: struct signalfd_siginfo (128 bytes)
             if fdinfo.file >= signalfds().len() { return -9; }
             let mask = match signalfds()[fdinfo.file].as_ref() { Some(s) => s.mask, None => return -9 };
-            let pos = p.sig.pending.iter().position(|&s| (mask >> (s & 63)) & 1 != 0);
+            let pos = p.sig.pending.iter().position(|&s| (mask >> ((s.wrapping_sub(1)) & 63)) & 1 != 0);
             let sig = match pos {
                 Some(i) => p.sig.pending.remove(i),
                 None => {
@@ -2417,7 +2450,22 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
                 }
             };
             let mut b = [0u8; 128];
-            b[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+            b[0..4].copy_from_slice(&(sig as u32).to_le_bytes()); // ssi_signo
+            // ssi_errno @4 = 0, ssi_code @8, ssi_pid @12, ssi_uid @16, ssi_status @20
+            let mut code = 0i32; // SI_USER
+            let mut spid = 0u32;
+            let mut sstatus = 0i32;
+            if sig == 17 {
+                if let Some(pos) = sigchld_info().iter().position(|&(pp, _, _)| pp == p.pid) {
+                    let (_, cpid, ec) = sigchld_info().remove(pos);
+                    spid = cpid as u32;
+                    if ec >= 0 { code = 1; sstatus = ec; } // CLD_EXITED
+                    else { code = 2; sstatus = (-ec) & 0x7f; } // CLD_KILLED
+                } else { code = 1; }
+            }
+            b[8..12].copy_from_slice(&code.to_le_bytes());
+            b[12..16].copy_from_slice(&spid.to_le_bytes());
+            b[20..24].copy_from_slice(&sstatus.to_le_bytes());
             return gwrite(p, ptr, &b) as i64;
         }
         if fdinfo.is_dev == 14 { // shm read at fd offset
@@ -2565,7 +2613,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     let len = len.min(1 << 20);
     // A dup2'ed fd 1/2 (e.g. `cat file > /dev/null`) refers to a real file/dev,
     // not the console.
-    if (fd == 1 || fd == 2) && !p.fds.get(fd).is_some() {
+    if ((fd == 1 || fd == 2) && !p.fds.get(fd).is_some()) || p.fds.get(fd).map(|f| f.is_dev == 23 && f.file != 0).unwrap_or(false) {
         // console: stream in 256-byte chunks without a big heap buffer
         let mut chunk = [0u8; 256];
         let mut done = 0usize;
@@ -2604,7 +2652,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return n as i64;
         }
         if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 { return -22; } // evdev is read-only here
-        if fdinfo.is_dev == 1 || fdinfo.is_dev == 22 { return len as i64; } // /dev/null, /dev/kmsg: discard
+        if fdinfo.is_dev == 1 || fdinfo.is_dev == 22 || fdinfo.is_dev == 23 { return len as i64; } // /dev/null, /dev/kmsg, console copy: discard
         if fdinfo.is_dev == 11 { // eventfd write: add the 8-byte value
             if len < 8 || fdinfo.file >= eventfds().len() { return -22; }
             let mut b = [0u8; 8];
@@ -3024,7 +3072,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 for &c in &path[9..] { if !c.is_ascii_digit() { ok = false; break; } n = n * 10 + (c - b'0') as usize; }
                 if !ok || n >= ptys().len() || ptys()[n].is_none() { ret = -2; return ret; }
                 if ptys()[n].as_ref().map(|x| x.locked).unwrap_or(true) { ret = -13; return ret; } // EACCES
-                if let Some(pt) = ptys()[n].as_mut() { pt.slave_open = true; }
+                if let Some(pt) = ptys()[n].as_mut() { pt.slave_open = true; pt.slave_refs += 1; }
                 let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
                 fd_put(&mut p.fds, fd, Fd { file: n, pos: 0, is_dir: false, is_dev: 21, flags: ((flags as u32) & 0x80800) });
                 ret = fd as i64;
@@ -3825,7 +3873,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let nr = if r == u32::MAX { p.uid } else { r };
             let ne = if e == u32::MAX { p.euid } else { e };
             let ns = if sv == u32::MAX { p.euid } else { sv };
-            if p.euid == 0 || (nr == p.uid || nr == p.euid) && (ne == p.uid || ne == p.euid) && (ns == p.uid || ns == p.euid) {
+            let can_setuid = p.euid == 0 || (p.cap_permitted & (1 << 7)) != 0;
+            if can_setuid || (nr == p.uid || nr == p.euid) && (ne == p.uid || ne == p.euid) && (ns == p.uid || ns == p.euid) {
                 p.uid = nr; p.euid = ne; info_page_update_creds(p); ret = 0;
             } else { ret = -1; }
         }
@@ -3840,7 +3889,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let nr = if r == u32::MAX { p.gid } else { r };
             let ne = if e == u32::MAX { p.egid } else { e };
             let ns = if sv == u32::MAX { p.egid } else { sv };
-            if p.euid == 0 || (nr == p.gid || nr == p.egid) && (ne == p.gid || ne == p.egid) && (ns == p.gid || ns == p.egid) {
+            let can_setgid = p.euid == 0 || (p.cap_permitted & (1 << 6)) != 0;
+            if can_setgid || (nr == p.gid || nr == p.egid) && (ne == p.gid || ne == p.egid) && (ns == p.gid || ns == p.egid) {
                 p.gid = nr; p.egid = ne; info_page_update_creds(p); ret = 0;
             } else { ret = -1; }
         }
@@ -4126,7 +4176,22 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
         }
         131 => { ret = 0; } // sigaltstack
-        14 => { ret = 0; } // rt_sigprocmask (mask ignored: no blocking)
+        14 => { // rt_sigprocmask(how, set, oldset, sigsetsize)
+            let how = a[0] as i32;
+            if a[2] != 0 { gwrite(p, a[2], &p.sig_mask.to_le_bytes()); }
+            if a[1] != 0 {
+                let mut b = [0u8; 8];
+                gread(p, a[1], &mut b);
+                let set = u64::from_le_bytes(b);
+                match how {
+                    0 => p.sig_mask |= set,            // SIG_BLOCK
+                    1 => p.sig_mask &= !set,           // SIG_UNBLOCK
+                    2 => p.sig_mask = set,             // SIG_SETMASK
+                    _ => { ret = -22; return ret; }
+                }
+            }
+            ret = 0;
+        }
         13 => { // rt_sigaction(sig, act, oldact, sigsetsize)
             let sig = a[0] as u32; let act = a[1]; let old = a[2];
             if old != 0 {
@@ -4638,40 +4703,31 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                                 ret = 0;
                             } else { ret = -14; }
                         }
-                        0x5401 => { // TCGETS: struct termios (60 bytes on x86_64)
+                        0x5401 => { // TCGETS: struct termios (kernel NCCS=19 -> 36 bytes)
                             if a[2] != 0 {
-                                let t = ptys()[id].as_ref().map(|pt| pt.termios).unwrap_or([0u8; 60]);
+                                let t = ptys()[id].as_ref().map(|pt| pt.termios).unwrap_or([0u8; 44]);
+                                gwrite(p, a[2], &t[..36]);
+                            }
+                            ret = 0;
+                        }
+                        0x802c_542a => { // TCGETS2: struct termios2 (44 bytes)
+                            if a[2] != 0 {
+                                let t = ptys()[id].as_ref().map(|pt| pt.termios).unwrap_or([0u8; 44]);
                                 gwrite(p, a[2], &t);
                             }
                             ret = 0;
                         }
-                        0x802c_542a => { // TCGETS2: struct termios2 (44 bytes: c_iflag..c_line,c_cc[19], c_ispeed, c_ospeed)
-                            if a[2] != 0 {
-                                let t = ptys()[id].as_ref().map(|pt| pt.termios).unwrap_or([0u8; 60]);
-                                // termios2 layout: 4*4 (iflag..lflag) + c_line(1) + c_cc[19] @17..36 + ispeed@36 + ospeed@40
-                                let mut t2 = [0u8; 44];
-                                t2[0..16].copy_from_slice(&t[0..16]);
-                                t2[17..36].copy_from_slice(&t[16..35]);
-                                t2[36..40].copy_from_slice(&38400u32.to_le_bytes());
-                                t2[40..44].copy_from_slice(&38400u32.to_le_bytes());
-                                gwrite(p, a[2], &t2);
-                            }
-                            ret = 0;
-                        }
-                        0x5402 | 0x5403 | 0x5404 => { // TCSETS / TCSETSW / TCSETSF (60 bytes)
-                            let mut t = [0u8; 60];
-                            if a[2] != 0 && gread(p, a[2], &mut t) == 60 {
-                                if let Some(pt) = ptys()[id].as_mut() { pt.termios = t; }
+                        0x5402 | 0x5403 | 0x5404 => { // TCSETS / TCSETSW / TCSETSF (36 bytes)
+                            let mut t = [0u8; 36];
+                            if a[2] != 0 && gread(p, a[2], &mut t) == 36 {
+                                if let Some(pt) = ptys()[id].as_mut() { pt.termios[..36].copy_from_slice(&t); }
                             }
                             ret = 0;
                         }
                         0x402c_542b => { // TCSETS2 (44 bytes)
                             let mut t2 = [0u8; 44];
                             if a[2] != 0 && gread(p, a[2], &mut t2) == 44 {
-                                if let Some(pt) = ptys()[id].as_mut() {
-                                    pt.termios[0..16].copy_from_slice(&t2[0..16]);
-                                    pt.termios[16..35].copy_from_slice(&t2[17..36]);
-                                }
+                                if let Some(pt) = ptys()[id].as_mut() { pt.termios = t2; }
                             }
                             ret = 0;
                         }
@@ -4679,6 +4735,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                             let is_master = dev_fd == 20;
                             let n = ptys()[id].as_ref().map(|pt| if is_master { pt.out_q.len() } else { pt.in_q.len() }).unwrap_or(0);
                             if a[2] != 0 { gwrite(p, a[2], &(n as u32).to_le_bytes()); }
+                            ret = 0;
+                        }
+                        0x540e | 0x5422 => { // TIOCSCTTY / TIOCNOTTY: accept (no job control)
                             ret = 0;
                         }
                         0x5430 => { // TIOCGPGRP (no job control)
@@ -4743,7 +4802,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         // entry referring to the console.
                         let mut nfd = if a[2] < 3 { 3 } else { a[2] as i32 };
                         while p.fds.get(nfd).is_some() { nfd += 1; }
-                        fd_put(&mut p.fds, nfd, Fd { file: fd as usize, pos: 0, is_dir: false, is_dev: 1, flags: if cmd == 1030 { 0x80000 } else { 0 } });
+                        // Console copy: is_dev 23 (file = 0/1/2) so that a later
+                        // dup2 back onto fd 1/2 restores console output instead of
+                        // turning it into /dev/null (is_dev 1).
+                        fd_put(&mut p.fds, nfd, Fd { file: fd as usize, pos: 0, is_dir: false, is_dev: 23, flags: if cmd == 1030 { 0x80000 } else { 0 } });
                         ret = nfd as i64;
                     } else { ret = -9; }
                 }
@@ -5564,9 +5626,34 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
             ret = 0;
         }
-        157 => { // prctl
+        157 => { // prctl(option, arg2..arg5)
             let opt = a[0] as i32;
-            ret = match opt { 23 => 1, _ => 0 };
+            ret = match opt {
+                23 => 1,              // PR_CAP_AMBIENT_IS_SET
+                24 => 0,              // PR_CAP_AMBIENT_RAISE: accept
+                47 => 0,              // PR_CAP_AMBIENT_CLEAR_ALL: accept
+                15 => 0,              // PR_SET_NAME
+                16 => { // PR_GET_NAME
+                    let nm = &p.argv0;
+                    let bn = nm.rsplit(|&c| c == b'/').next().unwrap_or(nm);
+                    if a[1] != 0 { let mut b = [0u8; 16]; let n = core::cmp::min(bn.len(), 15); b[..n].copy_from_slice(&bn[..n]); gwrite(p, a[1], &b); }
+                    0
+                }
+                1 => 0,               // PR_SET_PDEATHSIG
+                2 => 0,               // PR_GET_PDEATHSIG
+                3 => 0,               // PR_GET_DUMPABLE
+                4 => 0,               // PR_SET_DUMPABLE
+                21 => 0,              // PR_SET_SECCOMP? not a prctl opt in Linux (seccomp(2)); keep 0
+                38 => 0,              // PR_SET_NO_NEW_PRIVS
+                39 => 1,              // PR_GET_NO_NEW_PRIVS
+                0x10000000 | 0x20000000 => 0, // PR_SET_SPECULATION_CTRL etc.
+                8 => 0,               // PR_SET_KEEPCAPS
+                7 => 1,               // PR_GET_KEEPCAPS
+                25 => 0,              // PR_SET_CHILD_SUBREAPER
+                26 => 0,              // PR_GET_CHILD_SUBREAPER
+                27 => 0,              // PR_SET_NO_NEW_PRIVS? (actual 38)
+                _ => 0,
+            };
         }
         95 => { ret = 0o022; } // umask
         86 => { // link(oldpath, newpath)
@@ -6228,7 +6315,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 for fd in fds {
                     if cloexec {
                         if let Some(f) = p.fds.get_mut(fd) { f.flags |= 0x80000; }
-                    } else if let Some(f) = p.fds.close(fd) { close_fd_entry(&f); }
+                    } else if let Some(f) = p.fds.close(fd) {
+                        close_fd_entry(&f);
+                    }
                 }
                 ret = 0;
             }
@@ -6340,7 +6429,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut h = [0u8; 8];
             if a[0] != 0 { gread(p, a[0], &mut h); }
             let ver = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
-            if ver != 0x2008_0522 && ver != 0x1998_0330 { ret = -22; }
+            if ver != 0x2008_0522 && ver != 0x1998_0330 {
+                // Linux: unsupported/zero version -> EINVAL and hdr.version is
+                // set to the preferred version so the caller can retry.
+                if a[0] != 0 { let mut nh = [0u8; 8]; nh[0..4].copy_from_slice(&0x2008_0522u32.to_le_bytes()); gwrite(p, a[0], &nh); }
+                ret = -22;
+            }
             else {
                 if a[0] != 0 { let mut nh = [0u8; 8]; nh[0..4].copy_from_slice(&0x2008_0522u32.to_le_bytes()); gwrite(p, a[0], &nh); }
                 if a[1] != 0 {
@@ -6360,7 +6454,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut h = [0u8; 8];
             if a[0] != 0 { gread(p, a[0], &mut h); }
             let ver = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
-            if ver != 0x2008_0522 && ver != 0x1998_0330 { ret = -22; }
+            if ver != 0x2008_0522 && ver != 0x1998_0330 { if stats_enabled() { console(b"[lsrv] capset EINVAL ver="); hex(ver as u64); console(b"\n"); } ret = -22; }
             else if a[1] != 0 {
                 let mut d = [0u8; 24];
                 gread(p, a[1], &mut d);
@@ -7036,10 +7130,11 @@ fn main() -> ! {
             let has_epoll = procs.iter().any(|p| !p.exited && (
                 sleep_parked(p.tid)
                 || p.itimer_next != 0
-                || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
-                || p.pending_poll.map(|(_, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
-                || p.pending_select.map(|(_, _, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
-                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16 || f.is_dev == 20 || f.is_dev == 21).unwrap_or(false)).unwrap_or(false)
+                || p.pending_epoll.is_some()
+                || p.pending_poll.is_some()
+                || p.pending_select.is_some()
+                || p.wait_for.is_some()
+                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| f.is_dev == 7 || f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 14 || f.is_dev == 16 || f.is_dev == 20 || f.is_dev == 21 || fd_pipe_end(f).is_some()).unwrap_or(false)).unwrap_or(false)
             ));
             if has_epoll {
                 if unsafe { SOCKDBG } {
@@ -7520,7 +7615,31 @@ fn main() -> ! {
             }
             destroy_proc_space(&mut procs[pi]);
             close_all_fds(&mut procs[pi]);
+            // SIGCHLD to the parent (unless ignored). signalfd/poll readers wake
+            // via the io-dirty epoll re-scan below.
+            {
+                let ppid = procs[pi].parent_pid;
+                if ppid != 0 {
+                    if let Some(par) = procs.iter_mut().find(|q| q.pid == ppid && !q.is_thread && !q.exited) {
+                        let h = *par.sig.handlers.get(&17).unwrap_or(&0);
+                        // Linux: SIGCHLD with default disposition is ignored (not
+                        // left pending). Queue it only when the parent installed a
+                        // handler (h > 1) or blocks it (signalfd/sigwait consumer).
+                        if h > 1 || (par.sig_mask >> 16) & 1 != 0 {
+                            par.sig.pending.push(17);
+                            let code = procs[pi].exit_code;
+                            sigchld_info().push((ppid, procs[pi].pid, code));
+                        } else if h == 0 {
+                            let code = procs[pi].exit_code;
+                            sigchld_info().push((ppid, procs[pi].pid, code));
+                        }
+                    }
+                }
+            }
+            mark_io_dirty();
             wake_pipe_waiters(&mut procs);
+            wake_epoll_waiters(&mut procs);
+            wake_flock_waiters(&mut procs);
             reap_waiters(&mut procs);
             if procs.iter().any(|p| !p.exited) {
                 if has_parked(&procs) { let _ = e::reply(0); continue; }
@@ -8322,9 +8441,14 @@ fn clear_child_tid_and_wake(procs: &mut Vec<Proc>, idx: usize) {
 /// Deliver one pending signal to task `idx` (invoke its handler by rewriting
 /// the register frame, or apply the default action for SIGKILL).
 fn deliver_pending_signal(procs: &mut Vec<Proc>, idx: usize, wregs: &mut [u64; 52]) {
-        if !procs[idx].sig.pending.is_empty() {
-            let sig = procs[idx].sig.pending.remove(0);
+        // Blocked signals stay pending (signalfd reads them); only deliver an
+        // unblocked signal. SIGKILL is never blocked.
+        let mask = procs[idx].sig_mask;
+        let pos = procs[idx].sig.pending.iter().position(|&sg| sg == 9 || (mask >> ((sg.wrapping_sub(1)) & 63)) & 1 == 0);
+        if let Some(pos) = pos {
+            let sig = procs[idx].sig.pending.remove(pos);
             if sig == 9 { procs[idx].exited = true; procs[idx].exit_code = -9; }
+            else if sig == 17 || sig == 23 || sig == 28 || sig == 18 { /* default: ignore */ }
             else if let Some(&h) = procs[idx].sig.handlers.get(&sig) {
                 if h > 1 {
                     // Full sigframe: [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
@@ -9078,7 +9202,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: parent.pid_ns, pending_pid_ns: 0, net_ns: parent.net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, sig_mask: parent.sig_mask, pid_ns: parent.pid_ns, pending_pid_ns: 0, net_ns: parent.net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -9119,7 +9243,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: child_pid_ns, pending_pid_ns: 0, net_ns: child_net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, sig_mask: parent.sig_mask, pid_ns: child_pid_ns, pending_pid_ns: 0, net_ns: child_net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,
