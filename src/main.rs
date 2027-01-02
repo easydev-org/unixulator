@@ -1006,6 +1006,10 @@ struct Proc {
     cap_effective: u64,
     /// pid namespace id (P1.3)
     pid_ns: u32,
+    /// network namespace id (P1.6): AF_UNIX listeners are scoped per netns
+    net_ns: u32,
+    /// set by unshare(CLONE_NEWNET): next forked child enters this new netns
+    pending_net_ns: u32,
     /// set by unshare(CLONE_NEWPID): the next forked child enters this new ns
     pending_pid_ns: u32,
     /// UTS namespace: hostname / domainname (shared across threads)
@@ -1746,7 +1750,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, pid_ns: 0, pending_pid_ns: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, pid_ns: 0, pending_pid_ns: 0, net_ns: 0, pending_net_ns: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -2107,6 +2111,7 @@ struct UnixSock {
     bound_path: Vec<u8>,        // endpoint: getsockname path
     pending: Vec<usize>,        // listener: pending peer sock ids
     rx_fds: Vec<Fd>,            // SCM_RIGHTS fds pending delivery to this endpoint
+    ns: u32,                    // network namespace id (P1.6)
 }
 static mut UNIX_SOCKS: Option<Vec<Option<UnixSock>>> = None;
 fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
@@ -2114,7 +2119,7 @@ fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
 }
 fn unix_new(kind: u8) -> usize {
     let us = unix_socks();
-    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new() }));
+    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new(), ns: 0 }));
     us.len() - 1
 }
 /// Extract the socket address key from a sockaddr_un: pathname sockets are
@@ -2130,12 +2135,13 @@ fn sockaddr_path(sb: &[u8]) -> Vec<u8> {
     while end > 0 && p[end - 1] == 0 { end -= 1; }
     p[..end].to_vec()
 }
-fn unix_find_listener(path: &[u8]) -> Option<usize> {
+fn unix_find_listener_ns(path: &[u8], ns: u32) -> Option<usize> {
     for (i, s) in unix_socks().iter().enumerate() {
-        if let Some(u) = s { if u.kind == 0 && u.listening && u.path == path { return Some(i); } }
+        if let Some(u) = s { if u.kind == 0 && u.listening && u.path == path && u.ns == ns { return Some(i); } }
     }
     None
 }
+fn unix_find_listener(path: &[u8]) -> Option<usize> { unix_find_listener_ns(path, 0) }
 /// Add a connected fd to `p` with lowest free fd >= 3.
 fn add_sock_fd(p: &mut Proc, sid: usize, flags: u32) -> i32 {
     let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
@@ -4972,7 +4978,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 else {
                     let path = sockaddr_path(&sb[..alen]);
                     let (sid, _) = unix_sock_fd(p, fd).unwrap();
-                    if let Some(lid) = unix_find_listener(&path) {
+                    if let Some(lid) = unix_find_listener_ns(&path, p.net_ns) {
                         // Create the server-side endpoint and queue it on the
                         // listener's accept backlog; link both ends.
                         let csid = unix_new(1);
@@ -5235,9 +5241,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         console(b"[lsrv] bind pid="); putn(p.pid); console(b" fd="); putn(fd as u32 as u64); console(b" path="); console(&path);
                     }
                     if path.is_empty() { ret = 0; }
-                    else if unix_find_listener(&path).is_some() { ret = -98; } // EADDRINUSE
+                    else if unix_find_listener_ns(&path, p.net_ns).is_some() { ret = -98; } // EADDRINUSE
                     else {
-                        if let Some(Some(u)) = unix_socks().get_mut(sid) { u.path = path.to_vec(); }
+                        if let Some(Some(u)) = unix_socks().get_mut(sid) { u.path = path.to_vec(); u.ns = p.net_ns; }
                         // A pathname socket appears in the filesystem namespace
                         // (clients poll for it with access()/stat()). Also bind
                         // the parent directory node so the path resolves.
@@ -6315,6 +6321,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // CLONE_NEWNS=0x20000: copy the mount table (private mount ns).
             if flags & 0x20000 != 0 { p.mnt_ns = Shared::new((*p.mnt_ns).clone()); }
             if flags & 0x20000000 != 0 { p.pending_pid_ns = pid_ns_new(p.pid_ns); } // CLONE_NEWPID
+            if flags & 0x40000000 != 0 { // CLONE_NEWNET: new net namespace id
+                static mut NEXT_NET_NS: u32 = 1;
+                let ns = unsafe { let n = NEXT_NET_NS; NEXT_NET_NS += 1; n };
+                p.pending_net_ns = ns;
+            }
             // CLONE_NEWUTS=0x4000000: hostname/domain are per-Proc fields (already)
             // CLONE_NEWIPC/NEWNET/NEWPID/NEWUSER/NEWCGROUP: accept as a distinct
             // namespace marker (namespace objects are implemented incrementally).
@@ -8895,7 +8906,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: parent.pid_ns, pending_pid_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: parent.pid_ns, pending_pid_ns: 0, net_ns: parent.net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -8930,12 +8941,13 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
     let vspace = e::vspace_create()?;
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let child_pid_ns = if parent.pending_pid_ns != 0 { let ns = parent.pending_pid_ns; parent.pending_pid_ns = 0; ns } else { parent.pid_ns };
+    let child_net_ns = if parent.pending_net_ns != 0 { let ns = parent.pending_net_ns; parent.pending_net_ns = 0; ns } else { parent.net_ns };
     if child_pid_ns != 0 { pid_ns_alloc(child_pid_ns, pid); }
     let mut child = Proc {
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: child_pid_ns, pending_pid_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, pid_ns: child_pid_ns, pending_pid_ns: 0, net_ns: child_net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,
