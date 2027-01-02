@@ -8457,7 +8457,19 @@ fn deliver_pending_signal(procs: &mut Vec<Proc>, idx: usize, wregs: &mut [u64; 5
             if sig == 9 { procs[idx].exited = true; procs[idx].exit_code = -9; }
             else if sig == 17 || sig == 23 || sig == 28 || sig == 18 { /* default: ignore */ }
             else if let Some(&h) = procs[idx].sig.handlers.get(&sig) {
-                if h > 1 {
+                if h == 1 { /* SIG_IGN */ }
+                else if h == 0 {
+                    // Default action for a terminating signal: terminate the
+                    // process (Linux: SIGABRT/SIGSEGV/SIGILL/SIGFPE/SIGBUS/
+                    // SIGTRAP/SIGSYS/SIGTERM/SIGINT/SIGQUIT/SIGPIPE/... all
+                    // terminate when unhandled; only SIGCHLD/SIGCONT/SIGURG/
+                    // SIGWINCH/STOP-class ignore or stop).
+                    if matches!(sig, 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 11 | 13 | 15 | 16 | 24 | 25 | 26 | 27 | 29 | 30 | 31) {
+                        procs[idx].exited = true;
+                        procs[idx].exit_code = -(sig as i32);
+                    }
+                }
+                else if h > 1 {
                     // Full sigframe: [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
                     // After the handler `ret`s to the restorer, RSP points at
                     // this frame, and rt_sigreturn restores it.
