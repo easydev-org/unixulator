@@ -1,0 +1,6 @@
+capget=1
+cap_eff_nonzero=1
+capset=1
+cap_dropped=1
+status_CapEff=1
+seccomp_set=1 status=1 val=2

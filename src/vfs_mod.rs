@@ -697,6 +697,13 @@ pub fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
 }
 
 // ---- per-process context for /proc synthesis (set before fs_open by the syscall layer) ----
+pub static mut PROC_CAP_PERMITTED: u64 = 0x0000_01ff_ffff_ffff;
+pub static mut PROC_CAP_EFFECTIVE: u64 = 0x0000_01ff_ffff_ffff;
+pub static mut PROC_SECCOMP_MODE: u32 = 0;
+pub static mut PROC_SECCOMP_FILTERS: u32 = 0;
+pub fn set_proc_caps(perm: u64, eff: u64, scm: u32, scf: u32) {
+    unsafe { PROC_CAP_PERMITTED = perm; PROC_CAP_EFFECTIVE = eff; PROC_SECCOMP_MODE = scm; PROC_SECCOMP_FILTERS = scf; }
+}
 pub static mut PROC_MOUNTINFO: Option<Vec<u8>> = None;
 pub fn set_proc_mountinfo(v: Vec<u8>) { unsafe { PROC_MOUNTINFO = Some(v); } }
 pub static mut PROC_PID: u64 = 1;
@@ -773,8 +780,20 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             s.extend_from_slice(b"\nThreads:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
             // rlimit + capabilities + seccomp fields that runc/glibc read.
             s.extend_from_slice(b"VmPeak:\t  16384 kB\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\nVmData:\t   512 kB\nVmStk:\t   256 kB\n");
-            s.extend_from_slice(b"CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n");
-            s.extend_from_slice(b"NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n");
+            // capabilities + seccomp from the live Proc (set by set_proc_ctx2)
+            {
+                let (prm, eff, scm, scf) = unsafe { (PROC_CAP_PERMITTED, PROC_CAP_EFFECTIVE, PROC_SECCOMP_MODE, PROC_SECCOMP_FILTERS) };
+                let hex16 = |v: u64| -> [u8; 16] {
+                    let mut o = [b'0'; 16];
+                    for i in 0..16 { let d = ((v >> (60 - i * 4)) & 0xf) as u8; o[i] = if d < 10 { b'0' + d } else { b'a' + d - 10 }; }
+                    o
+                };
+                s.extend_from_slice(b"CapInh:\t0000000000000000\nCapPrm:\t"); s.extend_from_slice(&hex16(prm));
+                s.extend_from_slice(b"\nCapEff:\t"); s.extend_from_slice(&hex16(eff));
+                s.extend_from_slice(b"\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n");
+                s.extend_from_slice(b"NoNewPrivs:\t0\nSeccomp:\t"); num_bytes(scm as u64, &mut s);
+                s.extend_from_slice(b"\nSeccomp_filters:\t"); num_bytes(scf as u64, &mut s); s.push(b'\n');
+            }
             Some(s)
         }
         b"stat" => {

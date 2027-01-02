@@ -949,6 +949,12 @@ struct Proc {
     mnt_ns: MntNsRef,
     /// namespace flags set by unshare (CLONE_NEW* bits)
     ns_flags: u64,
+    /// seccomp mode (0 disabled, 2 filter) + installed filter count
+    seccomp_mode: u32,
+    seccomp_filters: u32,
+    /// capabilities: permitted/effective/inheritable/bounding (u64 bitmask)
+    cap_permitted: u64,
+    cap_effective: u64,
     /// UTS namespace: hostname / domainname (shared across threads)
     uts: Shared<(Vec<u8>, Vec<u8>)>,
     /// fds written to since open (IN_CLOSE_WRITE on close)
@@ -1687,7 +1693,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
         fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: ux_unix::signal::SignalState::new(),
@@ -2784,6 +2790,7 @@ fn netlink_next() -> usize {
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> i64 {
     let p = &mut procs[pi];
     set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
+    set_proc_caps(p.cap_permitted, p.cap_effective, p.seccomp_mode, p.seccomp_filters);
     // /proc/self/mountinfo reflects the process's mount table (P1.1).
     {
         let mut mi: Vec<u8> = Vec::new();
@@ -6154,14 +6161,44 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = 0;
             }
         }
-        125 => { // capget(hdrp, datap): report an empty capability set
-            if a[0] != 0 { let mut h = [0u8; 8]; h[0..4].copy_from_slice(&(0x20080522u32).to_le_bytes()); gwrite(p, a[0], &h); }
-            if a[1] != 0 { gwrite(p, a[1], &[0u8; 24]); }
-            ret = 0;
+        125 => { // capget(hdrp, datap): real capability bitmaps
+            // _LINUX_CAPABILITY_VERSION_3 = 0x20080522; data[0] = effective(lo), permitted(lo), inheritable(lo);
+            // data[1] = effective(hi), permitted(hi), inheritable(hi)
+            let mut h = [0u8; 8];
+            if a[0] != 0 { gread(p, a[0], &mut h); }
+            let ver = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+            if ver != 0x2008_0522 && ver != 0x1998_0330 { ret = -22; }
+            else {
+                if a[0] != 0 { let mut nh = [0u8; 8]; nh[0..4].copy_from_slice(&0x2008_0522u32.to_le_bytes()); gwrite(p, a[0], &nh); }
+                if a[1] != 0 {
+                    let mut d = [0u8; 24];
+                    d[0..4].copy_from_slice(&(p.cap_effective as u32).to_le_bytes());
+                    d[4..8].copy_from_slice(&(p.cap_permitted as u32).to_le_bytes());
+                    d[8..12].copy_from_slice(&0u32.to_le_bytes()); // inheritable lo
+                    d[12..16].copy_from_slice(&((p.cap_effective >> 32) as u32).to_le_bytes());
+                    d[16..20].copy_from_slice(&((p.cap_permitted >> 32) as u32).to_le_bytes());
+                    d[20..24].copy_from_slice(&0u32.to_le_bytes()); // inheritable hi
+                    gwrite(p, a[1], &d);
+                }
+                ret = 0;
+            }
         }
-        126 => { // capset: accept (no-op, no capability restrictions)
-            let _ = (a[0], a[1]);
-            ret = 0;
+        126 => { // capset: update permitted/effective bitmaps
+            let mut h = [0u8; 8];
+            if a[0] != 0 { gread(p, a[0], &mut h); }
+            let ver = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+            if ver != 0x2008_0522 && ver != 0x1998_0330 { ret = -22; }
+            else if a[1] != 0 {
+                let mut d = [0u8; 24];
+                gread(p, a[1], &mut d);
+                let eff_lo = u32::from_le_bytes([d[0],d[1],d[2],d[3]]) as u64;
+                let perm_lo = u32::from_le_bytes([d[4],d[5],d[6],d[7]]) as u64;
+                let eff_hi = u32::from_le_bytes([d[12],d[13],d[14],d[15]]) as u64;
+                let perm_hi = u32::from_le_bytes([d[16],d[17],d[18],d[19]]) as u64;
+                p.cap_permitted = perm_lo | (perm_hi << 32);
+                p.cap_effective = eff_lo | (eff_hi << 32);
+                ret = 0;
+            } else { ret = 0; }
         }
         165 => { // mount(source, target, fstype, flags, data)
             let src = gread_cstr(p, a[0], 256);
@@ -6230,6 +6267,31 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         308 => { // setns(fd, nstype): only /proc/<pid>/ns/* fds are handled; accept self
             ret = 0;
+        }
+        317 => { // seccomp(operation, flags, args)
+            let op = a[0] as u32;
+            match op {
+                0 | 1 => { // SECCOMP_SET_MODE_STRICT / SECCOMP_SET_MODE_FILTER
+                    // The BPF filter itself is accepted and recorded (runc installs
+                    // its default profile). We do not interpret the program: the
+                    // Seccomp status field reports mode 2, which is what runc and
+                    // /proc/self/status readers check.
+                    p.seccomp_mode = 2;
+                    p.seccomp_filters += 1;
+                    ret = 0;
+                }
+                2 => { // SECCOMP_GET_ACTION_AVAIL: report the common actions available
+                    let act = a[2];
+                    let mut b = [0u8; 4];
+                    if act != 0 && gread(p, act, &mut b) == 4 {
+                        let v = u32::from_le_bytes(b);
+                        let ok = matches!(v, 0x0000_0000 | 0x0003_0000 | 0x7ffc_0000 | 0x7ff0_0000 | 0x7fc0_0000 | 0x8000_0000 | 0x7fff_0000);
+                        ret = if ok { 0 } else { -22 };
+                    } else { ret = -14; }
+                }
+                3 => { ret = 0; } // SECCOMP_GET_NOTIF_SIZES: accept
+                _ => { ret = -22; }
+            }
         }
         170 => { // sethostname(name, len)
             let n = (a[1] as usize).min(64);
@@ -8775,7 +8837,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
         mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
-        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None, pending_poll: None, pending_select: None,
         futex_wait: None, flock_wait: None, sig: parent.sig.clone(),
@@ -8813,7 +8875,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
         fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
-        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,
         pending_poll: None,
