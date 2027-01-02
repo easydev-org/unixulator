@@ -2823,6 +2823,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // addr as a hint only when not MAP_FIXED).
             let hint_ok = addr >= 0x10000 && addr < 0x0000_8000_0000_0000 && addr & 0xfff == 0;
             if (fixed || fixed_noreplace) && addr >= 0x0000_8000_0000_0000 { ret = -22; return ret; }
+            if flags & 0x40000 != 0 { ret = -22; return ret; } // MAP_HUGETLB: unsupported
+            let grow_down = flags & 0x100 != 0; // MAP_GROWSDOWN (thread stacks)
             let base = if (fixed || fixed_noreplace) && addr != 0 { addr & !0xfff } else {
                 // Non-fixed: honour a free page-aligned in-range hint, else
                 // allocate from mmap_next, skipping over any existing mapping.
@@ -2890,7 +2892,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = base as i64;
             } else if anon {
                 // Lazy: register the VMA; pages are materialised on first touch.
-                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon, flags: 0, committed: true });
+                // MAP_GROWSDOWN: mark with VMA_GROWSDOWN (our own bit 1<<8) so a
+                // fault just below `start` extends the stack (Linux behaviour).
+                push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon, flags: if grow_down { 1 << 8 } else { 0 }, committed: true });
                 ret = base as i64;
             } else if fb_fd {
                 // /dev/fb0: map the displayd arena Frames into the guest
@@ -3207,7 +3211,52 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             } else { ret = 0; }
         }
         24 => { ret = 0; } // sched_yield
-        28 => { ret = 0; } // madvise
+        28 => { // madvise(addr, len, advice)
+            let addr = a[0]; let len = a[1]; let adv = a[2] as i32;
+            let page = addr & !0xfff;
+            let n_pages = ((addr & 0xfff) + len + 0xfff) / 0x1000;
+            let mapped = || -> bool {
+                if len == 0 { return true; }
+                let mut va = page;
+                let end = page.saturating_add(n_pages.saturating_mul(0x1000));
+                while va < end {
+                    if !(p.pages.contains_key(&va) || p.vmas.iter().any(|v| v.start <= va && va < v.end)) { return false; }
+                    va = va.saturating_add(0x1000);
+                }
+                true
+            };
+            match adv {
+                // MADV_NORMAL=0, RANDOM=1, SEQUENTIAL=2, WILLNEED=3, HUGEPAGE=14,
+                // NOHUGEPAGE=15, DONTDUMP=16, DODUMP=17, COLD=20, PAGEOUT=21,
+                // WIPEONFORK=18, KEEPONFORK=19, POPULATE_WRITE=23: accept no-op.
+                0 | 1 | 2 | 3 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 23 => { ret = 0; }
+                // MADV_DONTNEED=4, MADV_FREE=8, MADV_REMOVE=9: drop anonymous
+                // pages (re-fault yields zero pages). File-backed pages stay
+                // (data must survive; the FCACHE copy is the truth).
+                4 | 8 | 9 => {
+                    if !mapped() { ret = -12; } // ENOMEM
+                    else {
+                        let end = page.saturating_add(n_pages.saturating_mul(0x1000));
+                        let victims: Vec<u64> = p.pages.keys().copied()
+                            .filter(|&va| va >= page && va < end)
+                            .filter(|&va| {
+                                let pg = p.pages.get(&va).unwrap();
+                                // only private anonymous pages can be dropped
+                                !pg.fcache && !pg.shm && !pg.fb && vma_for(p, va).map(|v| matches!(v.backing, Backing::Anon)).unwrap_or(false)
+                            }).collect();
+                        for va in victims {
+                            let _ = e::vspace_unmap_va(p.vspace, va);
+                            if let Some(pg) = p.pages.remove(&va) { release_page(&pg); }
+                        }
+                        ret = 0;
+                    }
+                }
+                // MADV_DONTFORK=10, MADV_DOFORK=11, MADV_MERGEABLE=12, MADV_UNMERGEABLE=13,
+                // MADV_SOFT_OFFLINE=101, MADV_GUARD_INSTALL=102, MADV_GUARD_REMOVE=103: accept.
+                10 | 11 | 12 | 13 | 101 | 102 | 103 => { ret = 0; }
+                _ => { ret = -22; } // EINVAL
+            }
+        }
         32 => { // dup
             let old = a[0] as i32;
             if let Some(f) = p.fds.get(old).cloned() {
@@ -7826,6 +7875,15 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     let vma = match vma_for(p, page) {
         Some(v) => v,
         None => {
+            // MAP_GROWSDOWN stack: a fault within the grow limit (up to 1 MiB
+            // below the VMA start) extends the VMA downwards and faults the page.
+            if let Some(mut gv) = p.vmas.iter().find(|v| v.flags & (1 << 8) != 0 && page < v.start && v.start - page <= 0x10_0000).copied() {
+                let new_start = page;
+                gv.start = new_start;
+                push_vma(p, gv);
+                if let Some(pg) = p.pages.get(&page) { let _ = pg; return true; }
+                return map_fresh_page(p, page, gv.rights).is_some();
+            }
             // Legacy permissive pager: a fault on an unmapped page with no VMA
             // gets a fresh RW page (kept for raw guests that touch fixed high
             // addresses without mmap). A fault on an already-mapped page with no
