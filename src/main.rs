@@ -1932,6 +1932,7 @@ fn shm_release(id: usize) {
         free_now = true;
     }
     if free_now {
+        node_shm_map().retain(|_, &mut v| v != id);
         if let Some(f) = sf.get_mut(id).and_then(|x| x.take()) {
             for (_pg, slot) in f.pages.into_iter() { free_frame(slot, 0); }
         }
@@ -1948,6 +1949,72 @@ fn shm_page_slot(id: usize, idx: u64) -> Option<usize> {
     let (slot, _objid) = alloc_frame_zeroed()?;
     f.pages.insert(idx, slot);
     Some(slot)
+}
+
+/// Regular VFS files mapped MAP_SHARED (Chromium creates shared memory as
+/// /tmp/.org.chromium.Chromium.XXXXXX + ftruncate + mmap(MAP_SHARED), then
+/// unlinks and passes the fd): keyed by VFS node index, backed by a ShmFile.
+static mut NODE_SHM: Option<BTreeMap<usize, usize>> = None;
+fn node_shm_map() -> &'static mut BTreeMap<usize, usize> {
+    unsafe { if NODE_SHM.is_none() { NODE_SHM = Some(BTreeMap::new()); } NODE_SHM.as_mut().unwrap() }
+}
+fn node_shm_lookup(node: usize) -> Option<usize> {
+    let id = *node_shm_map().get(&node)?;
+    if shm_files().get(id).and_then(|x| x.as_ref()).is_some() { Some(id) } else { None }
+}
+fn node_for_shm(id: usize) -> Option<usize> {
+    node_shm_map().iter().find(|(_, &v)| v == id).map(|(&k, _)| k)
+}
+/// Get (or create) the shared backing for VFS node `node` mapped MAP_SHARED.
+fn node_shm_get(node: usize) -> Option<usize> {
+    if let Some(id) = node_shm_lookup(node) { return Some(id); }
+    node_shm_map().remove(&node);
+    let size = { let v = vfs(); if node >= v.nodes.len() { return None; } v.size_of(node) as usize };
+    let data = { let v = vfs(); let i = v.upper_materialised(node).ok()?; v.nodes[i].data.clone() };
+    let id = shm_create(size, None)?;
+    let mut off = 0usize;
+    while off < data.len() {
+        let pg = (off / 4096) as u64;
+        let poff = off % 4096;
+        let n = core::cmp::min(data.len() - off, 4096 - poff);
+        let slot = shm_page_slot(id, pg)?;
+        frame_write(slot, poff, &data[off..off + n]);
+        off += n;
+    }
+    node_shm_map().insert(node, id);
+    Some(id)
+}
+/// Read `out.len()` bytes at byte offset `off` from shm object `id`.
+fn shm_read_at(id: usize, off: usize, out: &mut [u8]) -> usize {
+    let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(sf) => sf.size, None => return 0 };
+    if off >= size { return 0; }
+    let want = core::cmp::min(out.len(), size - off);
+    let mut done = 0usize;
+    while done < want {
+        let o = off + done; let pg = (o / 4096) as u64; let poff = o % 4096;
+        let n = core::cmp::min(want - done, 4096 - poff);
+        if let Some(&slot) = shm_files().get(id).and_then(|x| x.as_ref()).and_then(|sf| sf.pages.get(&pg)) {
+            frame_read(slot, poff, &mut out[done..done + n]);
+        } else {
+            for b in out[done..done + n].iter_mut() { *b = 0; }
+        }
+        done += n;
+    }
+    want
+}
+/// Write `data` at byte offset `off` into shm object `id` (allocating pages).
+fn shm_write_at(id: usize, off: usize, data: &[u8]) -> usize {
+    if shm_files().get(id).and_then(|x| x.as_ref()).is_none() { return 0; }
+    let end = off + data.len();
+    if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { if end > sf.size { sf.size = end; } }
+    let mut done = 0usize;
+    while done < data.len() {
+        let o = off + done; let pg = (o / 4096) as u64; let poff = o % 4096;
+        let n = core::cmp::min(data.len() - done, 4096 - poff);
+        if let Some(slot) = shm_page_slot(id, pg) { frame_write(slot, poff, &data[done..done + n]); } else { break; }
+        done += n;
+    }
+    done
 }
 
 /// SysV shared-memory key -> SHM_FILES id (shmget(2) objects).
@@ -2593,6 +2660,18 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return done as i64;
         }
         if fdinfo.is_dir { return -21; } // EISDIR
+        if fdinfo.is_dev == 0 {
+            if let Some(id) = node_shm_lookup(fdinfo.file) {
+                let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(sf) => sf.size, None => 0 };
+                if fdinfo.pos >= size { return 0; }
+                let n = core::cmp::min(len, size - fdinfo.pos);
+                let mut tmp = alloc::vec![0u8; n];
+                let got = shm_read_at(id, fdinfo.pos, &mut tmp);
+                let w = gwrite(p, ptr, &tmp[..got]) as usize;
+                if let Some(f) = p.fds.get_mut(fd) { f.pos += w; }
+                return w as i64;
+            }
+        }
         let v = vfs();
         if fdinfo.file >= v.nodes.len() { return -9; }
         let size = v.size_of(fdinfo.file);
@@ -2841,6 +2920,17 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
                 let got = gread(p, ptr, &mut tmp);
                 let _ = cg_write(&cpath, &tmp[..got]);
                 return got as i64;
+            }
+        }
+        if fdinfo.is_dev == 0 {
+            if let Some(id) = node_shm_lookup(fdinfo.file) {
+                if shm_files().get(id).and_then(|x| x.as_ref()).map(|sf| sf.seals & 0x8 != 0).unwrap_or(false) { return -1; }
+                let mut tmp = alloc::vec![0u8; len.min(65536)];
+                let got = gread(p, ptr, &mut tmp);
+                let pos = match p.fds.get(fd) { Some(f) => f.pos, None => return -9 };
+                let w = shm_write_at(id, pos, &tmp[..got]);
+                if let Some(f) = p.fds.get_mut(fd) { f.pos += w; }
+                return w as i64;
             }
         }
         // Regular file write. Previous code returned 0 when len > 64 KiB,
@@ -3181,16 +3271,45 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     ret = proc_read(p, fd, ptr, len);
                     return ret;
                 }
-                let v = vfs();
-                if f.file >= v.nodes.len() { ret = -9; }
-                else if off as u64 >= v.size_of(f.file) { ret = 0; }
-                else {
-                    let n = core::cmp::min(len as u64, v.size_of(f.file) - off as u64) as usize;
-                    let written = match vfs().read_at(f.file, off as usize, n) {
-                        Ok(tmp) => gwrite(p, ptr, &tmp) as i64,
-                        Err(_) => 0,
-                    };
-                    ret = written;
+                if f.is_dev == 14 { // shm pread (does not move the fd offset)
+                    let id = f.file;
+                    let size = shm_files().get(id).and_then(|x| x.as_ref()).map(|sf| sf.size).unwrap_or(0);
+                    if off >= size { ret = 0; }
+                    else {
+                        let want = core::cmp::min(len, size - off);
+                        let mut tmp = alloc::vec![0u8; want];
+                        let mut done = 0usize;
+                        while done < want {
+                            let o = off + done; let pg = (o / 4096) as u64; let poff = o % 4096;
+                            let n = core::cmp::min(want - done, 4096 - poff);
+                            if let Some(slot) = shm_files().get(id).and_then(|x| x.as_ref()).and_then(|sf| sf.pages.get(&pg).copied()) {
+                                frame_read(slot, poff, &mut tmp[done..done + n]);
+                            }
+                            done += n;
+                        }
+                        ret = gwrite(p, ptr, &tmp) as i64;
+                    }
+                } else if let Some(id) = node_shm_lookup(f.file) {
+                    let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(sf) => sf.size, None => 0 };
+                    if off >= size { ret = 0; }
+                    else {
+                        let want = core::cmp::min(len, size - off);
+                        let mut tmp = alloc::vec![0u8; want];
+                        let got = shm_read_at(id, off, &mut tmp);
+                        ret = gwrite(p, ptr, &tmp[..got]) as i64;
+                    }
+                } else {
+                    let v = vfs();
+                    if f.file >= v.nodes.len() { ret = -9; }
+                    else if off as u64 >= v.size_of(f.file) { ret = 0; }
+                    else {
+                        let n = core::cmp::min(len as u64, v.size_of(f.file) - off as u64) as usize;
+                        let written = match vfs().read_at(f.file, off as usize, n) {
+                            Ok(tmp) => gwrite(p, ptr, &tmp) as i64,
+                            Err(_) => 0,
+                        };
+                        ret = written;
+                    }
                 }
             } else { ret = -9; }
         }
@@ -3202,15 +3321,40 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     ret = proc_write(p, fd, ptr, len);
                     return ret;
                 }
-                let mut tmp = alloc::vec![0u8; len];
-                let got = gread(p, ptr, &mut tmp);
-                let v = vfs();
-                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
-                let d = &mut v.nodes[i].data;
-                let end = off + got;
-                if end > d.len() { d.resize(end, 0); }
-                d[off..end].copy_from_slice(&tmp[..got]);
-                ret = got as i64;
+                if f.is_dev == 14 { // shm pwrite (does not move the fd offset)
+                    let id = f.file;
+                    if shm_files().get(id).and_then(|x| x.as_ref()).map(|sf| sf.seals & 0x8 != 0).unwrap_or(false) { ret = -1; }
+                    else {
+                        let mut tmp = alloc::vec![0u8; len.min(65536)];
+                        let got = gread(p, ptr, &mut tmp);
+                        let end = off + got;
+                        if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { if end > sf.size { sf.size = end; } }
+                        let mut done = 0usize;
+                        while done < got {
+                            let o = off + done; let pg = (o / 4096) as u64; let poff = o % 4096;
+                            let n = core::cmp::min(got - done, 4096 - poff);
+                            if let Some(slot) = shm_page_slot(id, pg) {
+                                frame_write(slot, poff, &tmp[done..done + n]);
+                            } else { break; }
+                            done += n;
+                        }
+                        ret = done as i64;
+                    }
+                } else if let Some(id) = node_shm_lookup(f.file) {
+                    let mut tmp = alloc::vec![0u8; len.min(65536)];
+                    let got = gread(p, ptr, &mut tmp);
+                    ret = shm_write_at(id, off, &tmp[..got]) as i64;
+                } else {
+                    let mut tmp = alloc::vec![0u8; len];
+                    let got = gread(p, ptr, &mut tmp);
+                    let v = vfs();
+                    let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
+                    let d = &mut v.nodes[i].data;
+                    let end = off + got;
+                    if end > d.len() { d.resize(end, 0); }
+                    d[off..end].copy_from_slice(&tmp[..got]);
+                    ret = got as i64;
+                }
             } else { ret = -9; }
         }
         19 => { // readv(fd, iov, iovcnt)
@@ -3437,6 +3581,21 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let fb_fd = !anon && p.fds.get(fd).map(|f| f.is_dev == 6).unwrap_or(false);
             let drm_fd = !anon && p.fds.get(fd).map(|f| f.is_dev == DRM_DEV_CARD || f.is_dev == DRM_DEV_RENDER).unwrap_or(false);
             let shm_id = if anon { None } else { p.fds.get(fd).filter(|f| f.is_dev == 14).map(|f| f.file) };
+            let shm_id = if shm_id.is_some() { shm_id } else if !anon && !fb_fd && !drm_fd && (flags & 1) != 0 {
+                // MAP_SHARED on a regular VFS file (Chromium temp-file shared
+                // memory): back it with a shared ShmFile and convert this fd.
+                match p.fds.get(fd).filter(|f| f.is_dev == 0).map(|f| f.file) {
+                    Some(node) => match node_shm_get(node) {
+                        Some(id) => {
+                            if let Some(ff) = p.fds.get_mut(fd) { ff.is_dev = 14; ff.file = id; }
+                            if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
+                            Some(id)
+                        }
+                        None => None,
+                    },
+                    None => None,
+                }
+            } else { None };
             if let Some(id) = shm_id {
                 // Shared memory object (memfd / /dev/shm): map the object's own
                 // Frames so writes are visible to every process mapping it.
@@ -4113,8 +4272,15 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     else if n > oldsz && seals & 0x4 != 0 { ret = -1; } // F_SEAL_GROW
                     else {
                         if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) { sf.size = n; }
+                        if let Some(node) = node_for_shm(f.file) {
+                            if let Ok(i) = vfs().upper_materialised(node) { vfs().nodes[i].data.resize(n, 0); }
+                        }
                         ret = 0;
                     }
+                } else if let Some(id) = node_shm_lookup(f.file) {
+                    if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.size = n; }
+                    if let Ok(i) = vfs().upper_materialised(f.file) { vfs().nodes[i].data.resize(n, 0); }
+                    ret = 0;
                 } else {
                     let v = vfs();
                     let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return ret; } };
@@ -9631,26 +9797,26 @@ fn proc_write_bytes(p: &mut Proc, fd: i32, data: &[u8]) -> usize {
             return n;
         }
         if f.is_dev == 14 {
-            if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) {
-                let end = f.pos + data.len();
+            let id = f.file;
+            let end = f.pos + data.len();
+            if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) {
                 if end > sf.size { sf.size = end; }
-                let mut done = 0usize;
-                while done < data.len() {
-                    let off = f.pos + done;
-                    let pg = (off / 4096) as u64;
-                    let poff = off % 4096;
-                    let n = core::cmp::min(data.len() - done, 4096 - poff);
-                    if let Some(&slot) = sf.pages.get(&pg) {
-                        frame_write(slot, poff, &data[done..done + n]);
-                    } else {
-                        break;
-                    }
-                    done += n;
+            } else { return 0; }
+            let mut done = 0usize;
+            while done < data.len() {
+                let off = f.pos + done;
+                let pg = (off / 4096) as u64;
+                let poff = off % 4096;
+                let n = core::cmp::min(data.len() - done, 4096 - poff);
+                if let Some(slot) = shm_page_slot(id, pg) {
+                    frame_write(slot, poff, &data[done..done + n]);
+                } else {
+                    break;
                 }
-                if let Some(ff) = p.fds.get_mut(fd) { ff.pos += done; }
-                return done;
+                done += n;
             }
-            return 0;
+            if let Some(ff) = p.fds.get_mut(fd) { ff.pos += done; }
+            return done;
         }
         // regular file: append at current pos
         let v = vfs();
