@@ -806,6 +806,46 @@ fn pty_new() -> usize {
     id
 }
 
+/// POSIX timers (P0.6): timer_create/settime/gettime/getoverrun/delete.
+#[derive(Clone, Copy)]
+struct PosixTimer { id: i32, owner_pid: u64, signo: i32, value: u64, next_ms: u64, interval_ms: u64, overrun: u32, armed: bool }
+static mut PTIMERS: Option<Vec<Option<PosixTimer>>> = None;
+fn ptimers() -> &'static mut Vec<Option<PosixTimer>> {
+    unsafe { if PTIMERS.is_none() { PTIMERS = Some(Vec::new()); } PTIMERS.as_mut().unwrap() }
+}
+fn ptimer_alloc(owner: u64, signo: i32, value: u64) -> i32 {
+    let t = ptimers();
+    let id = t.len() as i32;
+    t.push(Some(PosixTimer { id, owner_pid: owner, signo, value, next_ms: 0, interval_ms: 0, overrun: 0, armed: false }));
+    id
+}
+fn ptimer_next_deadline() -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for t in ptimers().iter().flatten() {
+        if t.armed && t.next_ms != 0 { best = Some(match best { Some(b) => b.min(t.next_ms), None => t.next_ms }); }
+    }
+    best
+}
+fn ptimer_fire(procs: &mut Vec<Proc>, now: u64) -> bool {
+    let mut fired = false;
+    let mut hits: Vec<(u64, i32)> = Vec::new();
+    for t in ptimers().iter_mut().flatten() {
+        if t.armed && t.next_ms != 0 && now >= t.next_ms {
+            hits.push((t.owner_pid, t.signo));
+            if t.interval_ms != 0 { t.next_ms = now.saturating_add(t.interval_ms); t.overrun = t.overrun.saturating_add(1); }
+            else { t.armed = false; t.next_ms = 0; }
+            fired = true;
+        }
+    }
+    for (pid, sig) in hits {
+        if let Some(p) = procs.iter_mut().find(|p| p.pid == pid && !p.exited) {
+            if sig > 0 { p.sig.pending.push(sig as u32); }
+        }
+    }
+    if fired { mark_io_dirty(); }
+    fired
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -4465,6 +4505,81 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 _ => { ret = 0; }
             }
         }
+        222 => { // timer_create(clockid, sigevent*, timer_t*)
+            let mut se = [0u8; 32];
+            if a[1] != 0 { gread(p, a[1], &mut se); }
+            let signo = i32::from_le_bytes([se[8], se[9], se[10], se[11]]);
+            let notify = i32::from_le_bytes([se[12], se[13], se[14], se[15]]);
+            let value = rd64(&se, 0);
+            if notify != 0 && notify != 4 { ret = -22; }
+            else if signo != 0 && (signo < 1 || signo > 64) { ret = -22; }
+            else {
+                let sig = if signo == 0 { 14 } else { signo };
+                let id = ptimer_alloc(p.pid, sig, value);
+                if a[2] != 0 { gwrite(p, a[2], &(id as i32).to_le_bytes()); }
+                ret = 0;
+            }
+        }
+        223 => { // timer_settime(timerid, flags, new_value*, old_value*)
+            let id = a[0] as i32;
+            let itimerspec = a[2]; let old = a[3];
+            if id < 0 || id as usize >= ptimers().len() || ptimers()[id as usize].is_none() { ret = -22; }
+            else {
+                let t = ptimers()[id as usize].as_mut().unwrap();
+                if old != 0 {
+                    let mut b = [0u8; 32];
+                    let (rem_ms, iv_ms) = if t.armed && t.next_ms != 0 { (t.next_ms.saturating_sub(mono_ms()), t.interval_ms) } else { (0, 0) };
+                    b[0..8].copy_from_slice(&((iv_ms / 1000) as i64).to_le_bytes());
+                    b[8..16].copy_from_slice(&(((iv_ms % 1000) * 1_000_000) as i64).to_le_bytes());
+                    b[16..24].copy_from_slice(&((rem_ms / 1000) as i64).to_le_bytes());
+                    b[24..32].copy_from_slice(&(((rem_ms % 1000) * 1_000_000) as i64).to_le_bytes());
+                    gwrite(p, old, &b);
+                }
+                let mut nb = [0u8; 32];
+                if itimerspec != 0 { gread(p, itimerspec, &mut nb); }
+                let iv_s = i64::from_le_bytes([nb[0],nb[1],nb[2],nb[3],nb[4],nb[5],nb[6],nb[7]]);
+                let iv_ns = i64::from_le_bytes([nb[8],nb[9],nb[10],nb[11],nb[12],nb[13],nb[14],nb[15]]);
+                let val_s = i64::from_le_bytes([nb[16],nb[17],nb[18],nb[19],nb[20],nb[21],nb[22],nb[23]]);
+                let val_ns = i64::from_le_bytes([nb[24],nb[25],nb[26],nb[27],nb[28],nb[29],nb[30],nb[31]]);
+                let iv_ms = (iv_s.max(0) as u64) * 1000 + (iv_ns.max(0) as u64) / 1_000_000;
+                let val_ms = (val_s.max(0) as u64) * 1000 + (val_ns.max(0) as u64) / 1_000_000;
+                t.interval_ms = iv_ms;
+                if val_ms == 0 && val_ns == 0 { t.armed = false; t.next_ms = 0; }
+                else {
+                    if a[1] & 1 != 0 { t.next_ms = val_ms; }
+                    else { t.next_ms = mono_ms().saturating_add(val_ms.max(1)); }
+                    t.armed = true;
+                }
+                ret = 0;
+            }
+        }
+        224 => { // timer_gettime(timerid, curr_value*)
+            let id = a[0] as i32;
+            if id < 0 || id as usize >= ptimers().len() || ptimers()[id as usize].is_none() { ret = -22; }
+            else {
+                let t = ptimers()[id as usize].unwrap();
+                if a[1] != 0 {
+                    let mut b = [0u8; 32];
+                    let (rem_ms, iv_ms) = if t.armed && t.next_ms != 0 { (t.next_ms.saturating_sub(mono_ms()), t.interval_ms) } else { (0, 0) };
+                    b[0..8].copy_from_slice(&((iv_ms / 1000) as i64).to_le_bytes());
+                    b[8..16].copy_from_slice(&(((iv_ms % 1000) * 1_000_000) as i64).to_le_bytes());
+                    b[16..24].copy_from_slice(&((rem_ms / 1000) as i64).to_le_bytes());
+                    b[24..32].copy_from_slice(&(((rem_ms % 1000) * 1_000_000) as i64).to_le_bytes());
+                    gwrite(p, a[1], &b);
+                }
+                ret = 0;
+            }
+        }
+        225 => { // timer_getoverrun(timerid)
+            let id = a[0] as i32;
+            ret = if id >= 0 && (id as usize) < ptimers().len() { ptimers()[id as usize].map(|t| t.overrun as i64).unwrap_or(-22) } else { -22 };
+        }
+        226 => { // timer_delete(timerid)
+            let id = a[0] as i32;
+            if id >= 0 && (id as usize) < ptimers().len() && ptimers()[id as usize].is_some() {
+                ptimers()[id as usize] = None; ret = 0;
+            } else { ret = -22; }
+        }
         202 => { // futex(uaddr, op, val, ...) — FUTEX_WAIT/WAKE handled in the outer loop
             let op = a[1] & 0x7f;
             let op = if op == 9 { 0 } else if op == 10 { 1 } else { op };
@@ -6437,7 +6552,8 @@ fn main() -> ! {
                     let now = mono_ms();
                     if now >= last_chk_ms.wrapping_add(4) || last_chk_ms == u64::MAX {
                         last_chk_ms = now;
-                        let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
+                        let _ = ptimer_fire(&mut procs, mono_ms());
+                        let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs) | wake_flock_waiters(&mut procs);
                         if woke { continue; }
                     }
                     if have_timer {
@@ -6471,7 +6587,8 @@ fn main() -> ! {
                     if procs.iter().all(|p| p.exited) { break; }
                     if now >= last_chk_ms.wrapping_add(4) || last_chk_ms == u64::MAX {
                         last_chk_ms = now;
-                        let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
+                        let _ = ptimer_fire(&mut procs, mono_ms());
+                        let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs) | wake_flock_waiters(&mut procs);
                         if woke { continue; }
                     }
                     unsafe { ST_SPIN += 1; ST_YIELD += 1; }
@@ -7330,52 +7447,7 @@ fn main() -> ! {
         // state (rip/rsp) on the guest stack and jump to the handler. The
         // restorer is not executed (handler usually calls _exit or returns once);
         // default action for unhandled signals is ignored except SIGKILL.
-        if !procs[pi].sig.pending.is_empty() {
-            let sig = procs[pi].sig.pending.remove(0);
-            if sig == 9 { procs[pi].exited = true; procs[pi].exit_code = -9; }
-            else if let Some(&h) = procs[pi].sig.handlers.get(&sig) {
-                if h > 1 {
-                    // Full sigframe: [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
-                    // After the handler `ret`s to the restorer, RSP points at
-                    // this frame, and rt_sigreturn restores it.
-                    let mut frame = [0u8; 96];
-                    let vals = [wregs[R_RAX], wregs[R_RDI], wregs[R_RSI], wregs[R_RDX],
-                                wregs[R_RCX], wregs[R_R8], wregs[R_R9], wregs[R_R10],
-                                wregs[R_R11], wregs[R_RFLAGS], wregs[R_RSP], wregs[R_RIP]];
-                    for (i, v) in vals.iter().enumerate() { frame[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); }
-                    let sp = (wregs[R_RSP] - 128) & !0xf;
-                    gwrite(&mut procs[pi], sp, &frame);
-                    // SA_SIGINFO handlers expect valid `siginfo_t *` in RSI (128
-                    // bytes) and `ucontext_t *` in RDX. Synthesize both on the
-                    // guest stack below the frame: handlers like libecore's
-                    // SIGPIPE handler read si_signo/si_code from RSI.
-                    let si = sp - 0x100;
-                    let uc = si - 0x200;
-                    let mut siginfo = [0u8; 128];
-                    siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes()); // si_signo
-                    siginfo[8..12].copy_from_slice(&0i32.to_le_bytes());        // si_code = SI_USER
-                    if sig == 11 || sig == 7 || sig == 8 || sig == 4 {
-                        siginfo[16..24].copy_from_slice(&0u64.to_le_bytes());   // si_addr
-                    } else {
-                        siginfo[16..20].copy_from_slice(&(procs[pi].pid as i32).to_le_bytes()); // si_pid
-                        siginfo[20..24].copy_from_slice(&0u32.to_le_bytes());   // si_uid
-                    }
-                    gwrite(&mut procs[pi], si, &siginfo);
-                    let uctx = [0u8; 0x200];
-                    gwrite(&mut procs[pi], uc, &uctx);
-                    // Return address at the top of the handler stack is the restorer
-                    // (if set) so a plain `ret` from the handler runs rt_sigreturn.
-                    let sp2 = sp - 8;
-                    let rest = procs[pi].sig.restorer;
-                    gwrite(&mut procs[pi], sp2, &rest.to_le_bytes());
-                    wregs[R_RSP] = sp2;
-                    wregs[R_RDI] = sig as u64;
-                    wregs[R_RSI] = si;
-                    wregs[R_RDX] = uc;
-                    wregs[R_RIP] = h;
-                }
-            }
-        }
+        deliver_pending_signal(&mut procs, pi, &mut wregs);
         {
             let v = ret;
             if v == i64::MIN && (nr == 73 || nr == 72) {
@@ -7733,6 +7805,57 @@ fn clear_child_tid_and_wake(procs: &mut Vec<Proc>, idx: usize) {
     }
 }
 
+/// Deliver one pending signal to task `idx` (invoke its handler by rewriting
+/// the register frame, or apply the default action for SIGKILL).
+fn deliver_pending_signal(procs: &mut Vec<Proc>, idx: usize, wregs: &mut [u64; 52]) {
+        if !procs[idx].sig.pending.is_empty() {
+            let sig = procs[idx].sig.pending.remove(0);
+            if sig == 9 { procs[idx].exited = true; procs[idx].exit_code = -9; }
+            else if let Some(&h) = procs[idx].sig.handlers.get(&sig) {
+                if h > 1 {
+                    // Full sigframe: [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
+                    // After the handler `ret`s to the restorer, RSP points at
+                    // this frame, and rt_sigreturn restores it.
+                    let mut frame = [0u8; 96];
+                    let vals = [wregs[R_RAX], wregs[R_RDI], wregs[R_RSI], wregs[R_RDX],
+                                wregs[R_RCX], wregs[R_R8], wregs[R_R9], wregs[R_R10],
+                                wregs[R_R11], wregs[R_RFLAGS], wregs[R_RSP], wregs[R_RIP]];
+                    for (i, v) in vals.iter().enumerate() { frame[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); }
+                    let sp = (wregs[R_RSP] - 128) & !0xf;
+                    gwrite(&mut procs[idx], sp, &frame);
+                    // SA_SIGINFO handlers expect valid `siginfo_t *` in RSI (128
+                    // bytes) and `ucontext_t *` in RDX. Synthesize both on the
+                    // guest stack below the frame: handlers like libecore's
+                    // SIGPIPE handler read si_signo/si_code from RSI.
+                    let si = sp - 0x100;
+                    let uc = si - 0x200;
+                    let mut siginfo = [0u8; 128];
+                    siginfo[0..4].copy_from_slice(&(sig as i32).to_le_bytes()); // si_signo
+                    siginfo[8..12].copy_from_slice(&0i32.to_le_bytes());        // si_code = SI_USER
+                    if sig == 11 || sig == 7 || sig == 8 || sig == 4 {
+                        siginfo[16..24].copy_from_slice(&0u64.to_le_bytes());   // si_addr
+                    } else {
+                        siginfo[16..20].copy_from_slice(&(procs[idx].pid as i32).to_le_bytes()); // si_pid
+                        siginfo[20..24].copy_from_slice(&0u32.to_le_bytes());   // si_uid
+                    }
+                    gwrite(&mut procs[idx], si, &siginfo);
+                    let uctx = [0u8; 0x200];
+                    gwrite(&mut procs[idx], uc, &uctx);
+                    // Return address at the top of the handler stack is the restorer
+                    // (if set) so a plain `ret` from the handler runs rt_sigreturn.
+                    let sp2 = sp - 8;
+                    let rest = procs[idx].sig.restorer;
+                    gwrite(&mut procs[idx], sp2, &rest.to_le_bytes());
+                    wregs[R_RSP] = sp2;
+                    wregs[R_RDI] = sig as u64;
+                    wregs[R_RSI] = si;
+                    wregs[R_RDX] = uc;
+                    wregs[R_RIP] = h;
+                }
+            }
+        }
+}
+
 /// Earliest finite timer deadline (mono_ms) among parked tasks: nanosleep,
 /// itimer, epoll/poll/select timeouts and armed timerfds. None when every
 /// parked waiter has an infinite timeout (only external input can wake it).
@@ -7752,6 +7875,7 @@ fn next_parked_deadline_ms(procs: &[Proc]) -> Option<u64> {
         if tf.armed && tf.next_ns != 0 { consider(tf.next_ns / 1_000_000); }
     }
     if let Some(d) = sleep_waiters().earliest_deadline_ms() { consider(d); }
+    if let Some(d) = ptimer_next_deadline() { consider(d); }
     best
 }
 
@@ -7819,10 +7943,14 @@ fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
     }
     for tid in sig_tids {
         if let Some(w) = q.cancel(tid) {
-            if let Some(p) = procs.iter_mut().find(|p| p.tid as u64 == tid) {
-                let mut ww = tf_load(p);
+            if let Some(idx) = procs.iter().position(|p| p.tid as u64 == tid && !p.exited) {
+                let mut ww = tf_load(&procs[idx]);
                 ww[R_RAX] = (-4i64) as u64;
-                tf_store(p, &ww);
+                // Deliver the pending signal to the interrupted task's frame
+                // (handler runs instead of just returning EINTR; a handler
+                // that returns continues at the interrupted RIP).
+                deliver_pending_signal(procs, idx, &mut ww);
+                tf_store(&procs[idx], &ww);
                 let _ = e::reply_cap(w.token as usize, 0);
                 woke = true;
             }
@@ -8164,9 +8292,11 @@ impl easy_abirt::Personality for LinuxPersonality {
     fn has_parked(state: &mut Vec<Proc>) -> bool { has_parked(state) }
     fn parked_deadline_ms(state: &mut Vec<Proc>) -> Option<u64> { next_parked_deadline_ms(state) }
     fn on_timer(state: &mut Vec<Proc>) -> bool {
+        ptimer_fire(state, mono_ms());
         wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state) | wake_flock_waiters(state)
     }
     fn poll_waiters(state: &mut Vec<Proc>) -> bool {
+        ptimer_fire(state, mono_ms());
         wake_epoll_waiters(state) | wake_sleepers(state) | wake_pipe_waiters(state) | wake_flock_waiters(state)
     }
 }
