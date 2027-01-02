@@ -1,0 +1,7 @@
+probes/memfd_seals.c: In function 'main':
+probes/memfd_seals.c:15:5: warning: ignoring return value of 'ftruncate' declared with attribute 'warn_unused_result' [-Wunused-result]
+   15 |     ftruncate(fd, 4096);
+      |     ^~~~~~~~~~~~~~~~~~~
+probes/memfd_seals.c:16:5: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   16 |     write(fd, "abc", 3);
+      |     ^~~~~~~~~~~~~~~~~~~

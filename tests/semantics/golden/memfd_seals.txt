@@ -1,0 +1,11 @@
+create=1
+get_seals_0=1
+add_grow=1
+grow_fail=1
+shrink_ok=1
+add_write=1
+write_fail=1 errno=1
+add_seal=1
+add_after_seal_fail=1
+get_seals_mask=d
+no_sealing_fail=1

@@ -1639,6 +1639,8 @@ struct ShmFile {
     pages: BTreeMap<u64, usize>, // page index -> Frame cap slot (owned by this object)
     path: Option<Vec<u8>>,       // Some for /dev/shm/<name> (unlink removes it)
     refs: u32,                   // open fds + mappings
+    seals: u32,                  // F_SEAL_* bits (memfd seals)
+    allow_sealing: bool,         // MFD_ALLOW_SEALING was passed
 }
 static mut SHM_FILES: Option<Vec<Option<ShmFile>>> = None;
 pub fn shm_files() -> &'static mut Vec<Option<ShmFile>> {
@@ -1647,7 +1649,7 @@ pub fn shm_files() -> &'static mut Vec<Option<ShmFile>> {
 pub fn shm_create(size: usize, path: Option<Vec<u8>>) -> Option<usize> {
     let sf = shm_files();
     let id = sf.len();
-    sf.push(Some(ShmFile { size, pages: BTreeMap::new(), path, refs: 0 }));
+    sf.push(Some(ShmFile { size, pages: BTreeMap::new(), path, refs: 0, seals: 0, allow_sealing: false }));
     Some(id)
 }
 fn shm_find_path(path: &[u8]) -> Option<usize> {
@@ -2314,6 +2316,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         if fdinfo.is_dev == 12 || fdinfo.is_dev == 13 || fdinfo.is_dev == 17 { return -22; } // timerfd/signalfd/inotify are read-only
         if fdinfo.is_dev == 14 { // shm write at fd offset
             let id = fdinfo.file;
+            if shm_files().get(id).and_then(|x| x.as_ref()).map(|sf| sf.seals & 0x8 != 0).unwrap_or(false) { return -1; } // F_SEAL_WRITE
             let size = match shm_files().get(id).and_then(|x| x.as_ref()) { Some(f) => f.size, None => return -9 };
             let pos = fdinfo.pos;
             if pos >= size { return 0; }
@@ -3449,7 +3452,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if let Some(f) = p.fds.get(fd).cloned() {
                 let n = a[1] as usize;
                 if f.is_dev == 14 {
+                    let (seals, oldsz) = shm_files().get(f.file).and_then(|x| x.as_ref()).map(|sf| (sf.seals, sf.size)).unwrap_or((0, 0));
                     if n > (256 << 20) { ret = -27; }
+                    else if n < oldsz && seals & 0x2 != 0 { ret = -1; } // F_SEAL_SHRINK
+                    else if n > oldsz && seals & 0x4 != 0 { ret = -1; } // F_SEAL_GROW
                     else {
                         if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) { sf.size = n; }
                         ret = 0;
@@ -3711,7 +3717,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut fd = 3i32;
             while p.fds.get(fd).is_some() { fd += 1; }
             let flags = if a[1] & 1 != 0 { 0x80000u32 } else { 0 }; // MFD_CLOEXEC
-            if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
+            let allow_sealing = a[1] & 2 != 0; // MFD_ALLOW_SEALING
+            if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; sf.allow_sealing = allow_sealing; }
             fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 14, flags });
             ret = fd as i64;
         }
@@ -4097,6 +4104,26 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         while p.fds.get(nfd).is_some() { nfd += 1; }
                         fd_put(&mut p.fds, nfd, Fd { file: fd as usize, pos: 0, is_dir: false, is_dev: 1, flags: if cmd == 1030 { 0x80000 } else { 0 } });
                         ret = nfd as i64;
+                    } else { ret = -9; }
+                }
+                1033 => { // F_ADD_SEALS (memfd only; requires MFD_ALLOW_SEALING)
+                    let seals = a[2] as u32;
+                    if let Some(f) = p.fds.get(fd).cloned() {
+                        if f.is_dev == 14 {
+                            if let Some(sf) = shm_files().get_mut(f.file).and_then(|x| x.as_mut()) {
+                                if !sf.allow_sealing { ret = -1; } // EPERM: sealing not allowed
+                                else if seals & !(0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20) != 0 { ret = -22; } // EINVAL
+                                else if sf.seals & 0x1 != 0 { ret = -1; } // F_SEAL_SEAL: further seals forbidden
+                                else { sf.seals |= seals; ret = 0; }
+                            } else { ret = -9; }
+                        } else { ret = -22; } // EINVAL: not a memfd
+                    } else { ret = -9; }
+                }
+                1034 => { // F_GET_SEALS (memfd only)
+                    if let Some(f) = p.fds.get(fd).cloned() {
+                        if f.is_dev == 14 {
+                            ret = shm_files().get(f.file).and_then(|x| x.as_ref()).map(|sf| sf.seals as i64).unwrap_or(-9);
+                        } else { ret = -22; }
                     } else { ret = -9; }
                 }
                 5 | 6 | 7 | 36 | 37 | 38 => { // F_GETLK / F_SETLK / F_SETLKW (+ OFD variants)
