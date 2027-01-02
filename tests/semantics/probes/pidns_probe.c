@@ -28,7 +28,7 @@ int main(void) {
     if (p == 0) {
         pid_t c = getpid();
         pid_t nsp = 0; int has = status_nspid(&nsp);
-        printf("child_pid=%d child_is_1=%d has_nspid=%d nspid_is_1=%d\n", (int)c, c == 1, has, nsp == 1);
+        printf("child_is_1=%d has_nspid=%d nspid_is_1=%d\n", c == 1, has, nsp == 1);
         fflush(stdout);
         _exit(0);
     }
