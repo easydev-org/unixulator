@@ -760,6 +760,52 @@ fn inotify_watch_match(wmask: u32, evmask: u32) -> bool {
     (wmask & evmask) != 0 || (evmask & 0x8000 != 0) // IN_IGNORED always delivered
 }
 
+/// PTY / devpts (P0.10): master (/dev/ptmx) and slave (/dev/pts/N) ends of a
+/// pseudo-terminal. Each pty has two byte queues (slave->master "out" and
+/// master->slave "in"), a termios block and a winsize. is_dev 20 = master,
+/// 21 = slave; Fd.file = pty id.
+#[derive(Clone)]
+struct Pty {
+    out_q: Vec<u8>,      // written by slave, read by master
+    in_q: Vec<u8>,       // written by master, read by slave
+    termios: [u8; 60],
+    winsize: [u8; 8],    // rows, cols, xpixel, ypixel (u16 each)
+    locked: bool,        // TIOCSPTLCK: slave cannot be opened until 0
+    master_open: bool,
+    slave_open: bool,
+}
+static mut PTYS: Option<Vec<Option<Pty>>> = None;
+fn ptys() -> &'static mut Vec<Option<Pty>> {
+    unsafe { if PTYS.is_none() { PTYS = Some(Vec::new()); } PTYS.as_mut().unwrap() }
+}
+fn pty_new() -> usize {
+    let t = ptys();
+    let id = t.len();
+    // Default termios: a sane tty (ICANON|ECHO|ISIG, 38400 baud). We do not
+    // implement line discipline; the bytes are passed through verbatim.
+    let mut termios = [0u8; 60];
+    termios[0..4].copy_from_slice(&0o0000020u32.to_le_bytes()); // c_iflag
+    termios[4..8].copy_from_slice(&0o0000005u32.to_le_bytes()); // c_oflag
+    termios[8..12].copy_from_slice(&0o0000057u32.to_le_bytes()); // c_cflag
+    termios[12..16].copy_from_slice(&0o0000053u32.to_le_bytes()); // c_lflag (ISIG|ICANON|ECHO)
+    termios[16] = 4; // VEOF
+    termios[17] = 0; // VEOL
+    termios[18] = 3; // VERASE
+    termios[19] = 26; // VKILL
+    termios[20] = 28; // VINTR
+    termios[21] = 4;  // VQUIT
+    termios[22] = 19; // VSUSP
+    termios[23] = 0;  // VSTART
+    termios[24] = 0;  // VSTOP
+    termios[25] = 0;  // VMIN
+    termios[26] = 1;  // VTIME
+    let mut winsize = [0u8; 8];
+    winsize[0..2].copy_from_slice(&24u16.to_le_bytes());
+    winsize[2..4].copy_from_slice(&80u16.to_le_bytes());
+    t.push(Some(Pty { out_q: Vec::new(), in_q: Vec::new(), termios, winsize, locked: false, master_open: true, slave_open: false }));
+    id
+}
+
 struct Proc {
     pid: u64,
     tid: usize,
@@ -1751,6 +1797,15 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
                 if st == 1 { rev = EPOLLOUT; }
                 if st == 0 { rev |= EPOLLHUP; }
             }
+        } else if f.is_dev == 20 || f.is_dev == 21 { // PTY
+            if let Some(pt) = ptys().get(f.file).and_then(|x| x.as_ref()) {
+                let is_master = f.is_dev == 20;
+                let q = if is_master { &pt.out_q } else { &pt.in_q };
+                let peer_open = if is_master { pt.slave_open } else { pt.master_open };
+                if !q.is_empty() || !peer_open { rev |= EPOLLIN; }
+                if peer_open { rev |= EPOLLOUT; }
+                if !peer_open { rev |= EPOLLHUP; }
+            }
         } else if f.is_dev == 19 { // UDP: readable when datagrams queued, always writable
             rev = EPOLLOUT;
             if udp_socks().get(f.file).and_then(|x| x.as_ref()).map(|u| !u.rx.is_empty()).unwrap_or(false) { rev |= EPOLLIN; }
@@ -1975,6 +2030,15 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
 }
 fn close_fd_entry(f: &Fd) {
     if f.is_dev == 7 || fd_pipe_end(f).is_some() { mark_io_dirty(); }
+    if f.is_dev == 20 || f.is_dev == 21 {
+        let id = f.file;
+        if let Some(pt) = ptys().get_mut(id).and_then(|x| x.as_mut()) {
+            if f.is_dev == 20 { pt.master_open = false; } else { pt.slave_open = false; }
+            if !pt.master_open && !pt.slave_open { if let Some(slot) = ptys().get_mut(id) { *slot = None; } }
+        }
+        mark_io_dirty();
+        return;
+    }
     if f.is_dev == 19 {
         if let Some(slot) = udp_socks().get_mut(f.file) { *slot = None; }
         return;
@@ -2067,6 +2131,23 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 20 || fdinfo.is_dev == 21 { // PTY master/slave read
+            let id = fdinfo.file;
+            let is_master = fdinfo.is_dev == 20;
+            let t = ptys();
+            if id >= t.len() || t[id].is_none() { return -9; }
+            let pt = t[id].as_mut().unwrap();
+            let q = if is_master { &mut pt.out_q } else { &mut pt.in_q };
+            if q.is_empty() {
+                let peer_open = if is_master { pt.slave_open } else { pt.master_open };
+                if !peer_open { return 0; } // EOF when the other end closed
+                if fdinfo.flags & 0x800 != 0 { return -11; } // EAGAIN
+                return i64::MIN; // block (parked by the outer loop)
+            }
+            let n = core::cmp::min(len, q.len());
+            let data: Vec<u8> = q.drain(..n).collect();
+            return gwrite(p, ptr, &data) as i64;
+        }
         if fdinfo.is_dev == 17 { // inotify read: next queued events (16-byte header + name)
             let id = fdinfo.file;
             let t = inotifys();
@@ -2320,6 +2401,25 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             mark_io_dirty();
             return 8;
         }
+        if fdinfo.is_dev == 20 || fdinfo.is_dev == 21 { // PTY master/slave write
+            let id = fdinfo.file;
+            let is_master = fdinfo.is_dev == 20;
+            let t = ptys();
+            if id >= t.len() || t[id].is_none() { return -9; }
+            let mut tmp = alloc::vec![0u8; len.min(65536)];
+            let got = gread(p, ptr, &mut tmp);
+            if got == 0 { return 0; }
+            let pt = t[id].as_mut().unwrap();
+            if is_master {
+                if !pt.slave_open { return -5; } // EIO: no slave open
+                pt.in_q.extend_from_slice(&tmp[..got]);
+            } else {
+                if !pt.master_open { return -5; }
+                pt.out_q.extend_from_slice(&tmp[..got]);
+            }
+            mark_io_dirty();
+            return got as i64;
+        }
         if fdinfo.is_dev == 12 || fdinfo.is_dev == 13 || fdinfo.is_dev == 17 { return -22; } // timerfd/signalfd/inotify are read-only
         if fdinfo.is_dev == 14 { // shm write at fd offset
             let id = fdinfo.file;
@@ -2569,6 +2669,26 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let raw = gread_cstr(p, ptr, 256);
             let path = resolve_at(p, dirfd, &raw);
             let path = match path { Some(x) => x, None => { ret = -2; return ret; } };
+            // /dev/ptmx -> allocate a new pty, return the master fd (is_dev 20)
+            if path == b"/dev/ptmx" {
+                let id = pty_new();
+                let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
+                fd_put(&mut p.fds, fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 20, flags: ((flags as u32) & 0x80800) });
+                ret = fd as i64;
+                return ret;
+            }
+            // /dev/pts/N -> slave end of pty N (is_dev 21); must exist and be unlocked
+            if path.starts_with(b"/dev/pts/") {
+                let mut n: usize = 0; let mut ok = true;
+                for &c in &path[9..] { if !c.is_ascii_digit() { ok = false; break; } n = n * 10 + (c - b'0') as usize; }
+                if !ok || n >= ptys().len() || ptys()[n].is_none() { ret = -2; return ret; }
+                if ptys()[n].as_ref().map(|x| x.locked).unwrap_or(true) { ret = -13; return ret; } // EACCES
+                if let Some(pt) = ptys()[n].as_mut() { pt.slave_open = true; }
+                let mut fd = 3i32; while p.fds.get(fd).is_some() { fd += 1; }
+                fd_put(&mut p.fds, fd, Fd { file: n, pos: 0, is_dir: false, is_dev: 21, flags: ((flags as u32) & 0x80800) });
+                ret = fd as i64;
+                return ret;
+            }
             if let Some(oldfd) = proc_fd_path(&path) {
                 // /proc/<pid>/fd/<n>: reopen the underlying open file description.
                 let src = match p.fds.get(oldfd).cloned() { Some(f) => f, None => { ret = -9; return ret; } };
@@ -4134,6 +4254,81 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     0x4606 | 0x4611 => { let _ = e::fb_present(); ret = 0; } // FBIOPAN_DISPLAY / FBIOBLANK
                     0x40044620 => { ret = 0; } // FBIO_WAITFORVSYNC
                     _ => { ret = -25; }
+                }
+            } else if dev_fd == 20 || dev_fd == 21 { // PTY master/slave ioctls
+                let id = p.fds.get(a[0] as i32).map(|f| f.file).unwrap_or(0);
+                if id >= ptys().len() || ptys()[id].is_none() { ret = -9; }
+                else {
+                    match req {
+                        0x8004_5430 => { // TIOCGPTN: write the pty number (u32) to arg
+                            if a[2] != 0 { gwrite(p, a[2], &(id as u32).to_le_bytes()); }
+                            ret = 0;
+                        }
+                        0x4004_5431 => { // TIOCSPTLCK: arg points to an int (0 = unlock slave)
+                            let mut b = [0u8; 4];
+                            if a[2] != 0 && gread(p, a[2], &mut b) == 4 {
+                                let lock = u32::from_le_bytes(b) != 0;
+                                if let Some(pt) = ptys()[id].as_mut() { pt.locked = lock; }
+                                ret = 0;
+                            } else { ret = -14; }
+                        }
+                        0x5413 => { // TIOCGWINSZ
+                            if a[2] != 0 { let ws = ptys()[id].as_ref().map(|pt| pt.winsize).unwrap_or([0u8; 8]); gwrite(p, a[2], &ws); }
+                            ret = 0;
+                        }
+                        0x5414 => { // TIOCSWINSZ
+                            let mut ws = [0u8; 8];
+                            if a[2] != 0 && gread(p, a[2], &mut ws) == 8 {
+                                if let Some(pt) = ptys()[id].as_mut() { pt.winsize = ws; }
+                                ret = 0;
+                            } else { ret = -14; }
+                        }
+                        0x5401 => { // TCGETS: struct termios (60 bytes on x86_64)
+                            if a[2] != 0 {
+                                let t = ptys()[id].as_ref().map(|pt| pt.termios).unwrap_or([0u8; 60]);
+                                gwrite(p, a[2], &t);
+                            }
+                            ret = 0;
+                        }
+                        0x802c_542a => { // TCGETS2: struct termios2 (44 bytes: c_iflag..c_line,c_cc[19], c_ispeed, c_ospeed)
+                            if a[2] != 0 {
+                                let t = ptys()[id].as_ref().map(|pt| pt.termios).unwrap_or([0u8; 60]);
+                                // termios2 layout: 4*4 (iflag..lflag) + c_line(1) + c_cc[19] @17..36 + ispeed@36 + ospeed@40
+                                let mut t2 = [0u8; 44];
+                                t2[0..16].copy_from_slice(&t[0..16]);
+                                t2[17..36].copy_from_slice(&t[16..35]);
+                                t2[36..40].copy_from_slice(&38400u32.to_le_bytes());
+                                t2[40..44].copy_from_slice(&38400u32.to_le_bytes());
+                                gwrite(p, a[2], &t2);
+                            }
+                            ret = 0;
+                        }
+                        0x5402 | 0x5403 | 0x5404 => { // TCSETS / TCSETSW / TCSETSF (60 bytes)
+                            let mut t = [0u8; 60];
+                            if a[2] != 0 && gread(p, a[2], &mut t) == 60 {
+                                if let Some(pt) = ptys()[id].as_mut() { pt.termios = t; }
+                            }
+                            ret = 0;
+                        }
+                        0x402c_542b => { // TCSETS2 (44 bytes)
+                            let mut t2 = [0u8; 44];
+                            if a[2] != 0 && gread(p, a[2], &mut t2) == 44 {
+                                if let Some(pt) = ptys()[id].as_mut() {
+                                    pt.termios[0..16].copy_from_slice(&t2[0..16]);
+                                    pt.termios[16..35].copy_from_slice(&t2[17..36]);
+                                }
+                            }
+                            ret = 0;
+                        }
+                        0x541b => { // FIONREAD: bytes available on this end
+                            let is_master = dev_fd == 20;
+                            let n = ptys()[id].as_ref().map(|pt| if is_master { pt.out_q.len() } else { pt.in_q.len() }).unwrap_or(0);
+                            if a[2] != 0 { gwrite(p, a[2], &(n as u32).to_le_bytes()); }
+                            ret = 0;
+                        }
+                        0x5430 => { ret = 0; } // TIOCGPGRP (no job control)
+                        _ => { ret = -25; } // ENOTTY for other tty ioctls
+                    }
                 }
             } else if a[0] <= 2 && is_tty_req {
                 ret = -25; // ENOTTY
@@ -6213,7 +6408,7 @@ fn main() -> ! {
                 || p.pending_epoll.map(|(_, _, _, to, dl, _)| to >= 0 && dl != u64::MAX).unwrap_or(false)
                 || p.pending_poll.map(|(_, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
                 || p.pending_select.map(|(_, _, _, _, dl, _)| dl != u64::MAX).unwrap_or(false)
-                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
+                || p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16 || f.is_dev == 20 || f.is_dev == 21).unwrap_or(false)).unwrap_or(false)
             ));
             if has_epoll {
                 if unsafe { SOCKDBG } {
@@ -7368,7 +7563,7 @@ fn main() -> ! {
         // reply_and_wait + seL4 ReplyRecv).
         let tsc0 = if stats_enabled() { mono_ns() } else { 0 };
         let has_evdev_waiter = procs.iter().any(|p| {
-            p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
+            p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 16 || f.is_dev == 20 || f.is_dev == 21).unwrap_or(false)).unwrap_or(false)
         });
         let parked_any = has_parked(&procs);
         if tsc0 != 0 { unsafe { ST_SCAN_NS += mono_ns().saturating_sub(tsc0); } }
@@ -7564,7 +7759,7 @@ fn next_parked_deadline_ms(procs: &[Proc]) -> Option<u64> {
 fn has_parked(procs: &[Proc]) -> bool {
     procs.iter().any(|p| !p.exited && (
         p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_select.is_some() || sleep_parked(p.tid) ||
-        p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| (f.is_dev >= 9 && f.is_dev <= 13) || f.is_dev == 16).unwrap_or(false)).unwrap_or(false)
+        p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(fd).map(|f| (f.is_dev >= 9 && f.is_dev <= 13) || f.is_dev == 16 || f.is_dev == 20 || f.is_dev == 21).unwrap_or(false)).unwrap_or(false)
     ))
 }
 
@@ -7853,7 +8048,7 @@ fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
             if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
             continue;
         }
-        if f.is_dev == 7 || f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 14 || f.is_dev == 16 {
+        if f.is_dev == 7 || f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13 || f.is_dev == 14 || f.is_dev == 16 || f.is_dev == 20 || f.is_dev == 21 {
             let res = if is_write { proc_write(&mut procs[i], fd, ptr, len) } else { proc_read(&mut procs[i], fd, ptr, len) };
             if res == i64::MIN { continue; }
             procs[i].pending_pipe = None;

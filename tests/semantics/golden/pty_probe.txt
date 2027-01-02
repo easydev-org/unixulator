@@ -1,0 +1,11 @@
+openpt=1
+grantpt=1
+unlockpt=1
+ptsname=1
+open_slave=1
+m2s=11 data=from-master
+s2m=10 data=from-slave
+set_winsz=1
+get_winsz=1 rows=40 cols=120
+tcget=1
+isatty=1

@@ -1,0 +1,7 @@
+probes/pty_probe.c: In function 'main':
+probes/pty_probe.c:25:5: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   25 |     write(m, "from-master", 11);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~~
+probes/pty_probe.c:30:5: warning: ignoring return value of 'write' declared with attribute 'warn_unused_result' [-Wunused-result]
+   30 |     write(s, "from-slave", 10);
+      |     ^~~~~~~~~~~~~~~~~~~~~~~~~~
