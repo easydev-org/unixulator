@@ -4327,7 +4327,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                             ret = 0;
                         }
                         0x5430 => { ret = 0; } // TIOCGPGRP (no job control)
-                        _ => { ret = -25; } // ENOTTY for other tty ioctls
+                        _ => { ret = -0x19; } // ENOTTY for other tty ioctls
                     }
                 }
             } else if a[0] <= 2 && is_tty_req {
