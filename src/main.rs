@@ -7906,6 +7906,7 @@ fn main() -> ! {
             let target_pid = a[0] as i64;
             let sig = a[1] as u32;
             let pi_pid = procs[pi].pid as i64;
+            let caller_tid = procs[pi].tid;
             if target_pid != pi_pid && target_pid > 0 {
                 let mut killed = false;
                 for j in 0..procs.len() {
@@ -7937,8 +7938,12 @@ fn main() -> ! {
                 if killed {
                     wake_pipe_waiters(&mut procs);
                     reap_waiters(&mut procs);
-                    wregs[R_RAX] = 0;
-                    tf_store(&procs[pi], &wregs);
+                    // reap_waiters may remove entries before pi: re-locate the
+                    // caller by its tid before writing back the result.
+                    if let Some(ci) = procs.iter().position(|p| p.tid == caller_tid && !p.exited) {
+                        wregs[R_RAX] = 0;
+                        tf_store(&procs[ci], &wregs);
+                    }
                     let _ = e::reply(0);
                     continue;
                 }
