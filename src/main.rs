@@ -855,8 +855,10 @@ fn ptimer_fire(procs: &mut Vec<Proc>, now: u64) -> bool {
 pub struct MountEnt {
     pub mountpoint: Vec<u8>,
     pub source: Vec<u8>,   // real VFS path (bind source) or "/" for tmpfs/proc/sysfs
-    pub fstype: u8,        // 0 bind, 1 tmpfs, 2 proc, 3 sysfs, 4 devpts
+    pub fstype: u8,        // 0 bind, 1 tmpfs, 2 proc, 3 sysfs, 4 devpts, 5 overlay
     pub flags: u64,        // MS_RDONLY=1 etc.
+    pub lowers: Vec<Vec<u8>>,  // overlay: lowerdir list (top first), real VFS paths
+    pub upper: Vec<u8>,        // overlay: upperdir (writable), real VFS path
 }
 #[derive(Clone)]
 pub struct MntNs {
@@ -884,8 +886,38 @@ pub fn mnt_translate(ns: &MntNs, path: &[u8]) -> Vec<u8> {
             if rest.is_empty() { m.source.clone() }
             else { let mut out = m.source.clone(); if out == b"/" { out.clear(); } out.extend_from_slice(rest); out }
         }
+        Some(m) if m.fstype == 5 => {
+            // overlay: map into the upperdir (writes go there); reads that miss
+            // the upper fall back to the lowerdirs (see mnt_overlay_lower).
+            let rest = &path[m.mountpoint.len()..];
+            if m.upper.is_empty() { path.to_vec() }
+            else { let mut out = m.upper.clone(); if out == b"/" { out.clear(); } out.extend_from_slice(rest); out }
+        }
         _ => path.to_vec(),
     }
+}
+/// For a visible path under an overlay mount, return the candidate lower
+/// paths (top-first) for the same remainder, or empty if not an overlay.
+pub fn mnt_overlay_lower(ns: &MntNs, path: &[u8]) -> Vec<Vec<u8>> {
+    let mut best: Option<&MountEnt> = None;
+    for m in ns.mounts.iter() {
+        if m.fstype != 5 { continue; }
+        let mp = &m.mountpoint;
+        let is_prefix = path == mp.as_slice() || (path.len() > mp.len() && path.starts_with(mp) && path[mp.len()] == b'/');
+        if is_prefix && best.map_or(true, |b| mp.len() > b.mountpoint.len()) { best = Some(m); }
+    }
+    let mut out = Vec::new();
+    if let Some(m) = best {
+        let rest = &path[m.mountpoint.len()..];
+        for l in m.lowers.iter() {
+            let mut p = l.clone(); if p == b"/" { p.clear(); } p.extend_from_slice(rest); out.push(p);
+        }
+    }
+    out
+}
+/// True when `visible` is inside an overlay mount.
+pub fn mnt_is_overlay(ns: &MntNs, path: &[u8]) -> bool {
+    ns.mounts.iter().any(|m| { if m.fstype != 5 { return false; } let mp = &m.mountpoint; path == mp.as_slice() || (path.len() > mp.len() && path.starts_with(mp) && path[mp.len()] == b'/') })
 }
 /// Reverse translate a real VFS path to the process-visible path (for
 /// readdir/getcwd and /proc/self/mountinfo). Longest matching bind source.
@@ -2761,7 +2793,15 @@ fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
         norm_path(&base, raw)
     };
     // P1.1: translate the visible path through the process's mount table.
+    let vis = out.clone();
     out = mnt_translate(&p.mnt_ns, &out);
+    // P1.2 overlay: a path not present in the upperdir falls back to the
+    // lowerdirs (top-first); new files are created in the upper (translated).
+    if mnt_is_overlay(&p.mnt_ns, &vis) && vfs().lstat(&out).is_err() {
+        for cand in mnt_overlay_lower(&p.mnt_ns, &vis) {
+            if vfs().lstat(&cand).is_ok() { out = cand; break; }
+        }
+    }
     if slash && out != b"/" { out.push(b'/'); }
     Some(out)
 }
@@ -2862,7 +2902,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         mi.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
         let mut id = 42u32;
         for m in p.mnt_ns.mounts.iter() {
-            let ty: &[u8] = match m.fstype { 1 => b"tmpfs", 2 => b"proc", 3 => b"sysfs", 4 => b"devpts", _ => b"none" };
+            let ty: &[u8] = match m.fstype { 1 => b"tmpfs", 2 => b"proc", 3 => b"sysfs", 4 => b"devpts", 5 => b"overlay", _ => b"none" };
             // "id parent major:minor root mountpoint options - fstype source super"
             let mut line = Vec::new();
             let mut n = id; let mut digs = Vec::new();
@@ -6274,7 +6314,27 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if !is_dir { ret = -20; return ret; }
             let fstype: u8 = if fs == b"tmpfs" || fs == b"ramfs" { 1 }
                 else if fs == b"proc" { 2 } else if fs == b"sysfs" { 3 } else if fs == b"devpts" { 4 }
+                else if fs == b"overlay" { 5 }
                 else { 0 }; // bind (or unknown -> bind)
+            // overlay: parse lowerdir=/a:/b,upperdir=/u,workdir=/w
+            let mut lowers: Vec<Vec<u8>> = Vec::new();
+            let mut upper: Vec<u8> = Vec::new();
+            if fstype == 5 {
+                for part in data.split(|&c| c == b',') {
+                    if let Some(rest) = part.strip_prefix(b"lowerdir=") {
+                        for l in rest.split(|&c| c == b':') {
+                            if l.is_empty() { continue; }
+                            let raw_l = if l[0] == b'/' { l.to_vec() } else { norm_path(&p.cwd, l) };
+                            // translate through the current mount table
+                            let real_l = mnt_translate(&p.mnt_ns, &raw_l);
+                            lowers.push(real_l);
+                        }
+                    } else if let Some(rest) = part.strip_prefix(b"upperdir=") {
+                        let raw_u = if !rest.is_empty() && rest[0] == b'/' { rest.to_vec() } else { norm_path(&p.cwd, rest) };
+                        upper = mnt_translate(&p.mnt_ns, &raw_u);
+                    }
+                }
+            }
             let source = if fstype == 0 {
                 // bind: resolve source through the current mount table
                 let sp = match resolve_at(p, -100, &src) { Some(x) => x, None => { ret = -2; return ret; } };
@@ -6283,7 +6343,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if source == target && fstype == 0 { ret = -22; return ret; } // EINVAL: bind to itself
             let ns = &mut *p.mnt_ns;
             ns.mounts.retain(|m| m.mountpoint != target);
-            ns.mounts.push(MountEnt { mountpoint: target, source, fstype, flags });
+            ns.mounts.push(MountEnt { mountpoint: target, source, fstype, flags, lowers, upper });
             ret = 0;
         }
         166 => { // umount2(target, flags)
@@ -6313,7 +6373,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             ns.mounts = mounts;
             ns.root = new_root.clone();
             // New root becomes "/" for path translation: bind new_root -> "/"
-            ns.mounts.push(MountEnt { mountpoint: b"/".to_vec(), source: new_root, fstype: 0, flags: 0 });
+            ns.mounts.push(MountEnt { mountpoint: b"/".to_vec(), source: new_root, fstype: 0, flags: 0, lowers: Vec::new(), upper: Vec::new() });
             ret = 0;
         }
         272 => { // unshare(flags)
