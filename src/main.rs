@@ -4251,7 +4251,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             p.exit_code = a[0] as i32;
             ret = 0;
         }
-        247 => { ret = -38; } // waitid: handled in the outer loop (needs mutable procs)
+        247 => { ret = 0; } // waitid: handled in the outer loop (needs mutable procs)
         61 => { // wait4(pid, status*, options, rusage*)
             // handled by outer loop (needs to see child processes)
             ret = -38;
