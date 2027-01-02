@@ -4326,7 +4326,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                             if a[2] != 0 { gwrite(p, a[2], &(n as u32).to_le_bytes()); }
                             ret = 0;
                         }
-                        0x5430 => { ret = 0; } // TIOCGPGRP (no job control)
+                        0x5430 => { // TIOCGPGRP (no job control)
+                            ret = 0;
+                        }
                         _ => { ret = -0x19; } // ENOTTY for other tty ioctls
                     }
                 }
