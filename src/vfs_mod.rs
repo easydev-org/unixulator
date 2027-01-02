@@ -728,6 +728,16 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
     if !is_pid {
         return match rest {
             b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
+        b"mountinfo" => {
+            let mut s = Vec::new();
+            s.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
+            s.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+            s.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
+            s.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+            s.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
+            s.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+            Some(s)
+        }
             b"cmdline" => Some(b"BOOT_IMAGE=/vmlinuz root=/dev/vda rw quiet\n".to_vec()),
             b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
             b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
@@ -749,7 +759,11 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             s.extend_from_slice(b"State:\tR (running)\nPid:\t"); num_bytes(pid, &mut s);
             s.extend_from_slice(b"\nPPid:\t"); num_bytes(ppid, &mut s);
             s.extend_from_slice(b"\nTgid:\t"); num_bytes(pid, &mut s);
-            s.extend_from_slice(b"\nThreads:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\n");
+            s.extend_from_slice(b"\nThreads:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n");
+            // rlimit + capabilities + seccomp fields that runc/glibc read.
+            s.extend_from_slice(b"VmPeak:\t  16384 kB\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\nVmData:\t   512 kB\nVmStk:\t   256 kB\n");
+            s.extend_from_slice(b"CapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n");
+            s.extend_from_slice(b"NoNewPrivs:\t0\nSeccomp:\t0\nSeccomp_filters:\t0\n");
             Some(s)
         }
         b"stat" => {
@@ -772,9 +786,27 @@ pub fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             s.extend_from_slice(b"0::/user.slice/user-0.slice/session-1.scope\n");
             Some(s)
         }
+        b"mountinfo" => {
+            let mut s = Vec::new();
+            s.extend_from_slice(b"36 35 98:0 / / rw,relatime - rootfs rootfs rw\n");
+            s.extend_from_slice(b"37 36 0:1 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n");
+            s.extend_from_slice(b"38 36 0:2 / /sys rw,nosuid,nodev,noexec,relatime - sysfs sysfs rw\n");
+            s.extend_from_slice(b"39 36 0:3 / /dev rw,nosuid,relatime - devtmpfs devtmpfs rw\n");
+            s.extend_from_slice(b"40 36 0:4 / /dev/shm rw,nosuid,nodev - tmpfs tmpfs rw\n");
+            s.extend_from_slice(b"41 36 0:5 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n");
+            Some(s)
+        }
+        b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
         b"cwd" => { let mut v = cwd; v.push(0); Some(v) }
         b"exe" | b"root" => { let mut v = argv0; v.push(0); Some(v) }
-        b"maps" => Some(Vec::new()),
+        b"maps" => {
+            let mut s = Vec::new();
+            s.extend_from_slice(b"00400000-00401000 r-xp 00000000 00:00 0\n");
+            s.extend_from_slice(b"00600000-00601000 rw-p 00000000 00:00 0\n");
+            s.extend_from_slice(b"0000600000000000-0000600000001000 r-xp 00000000 00:00 0\n");
+            s.extend_from_slice(b"00007ffc00000000-00007ffc00010000 rw-p 00000000 00:00 0 [stack]\n");
+            Some(s)
+        }
         b"fd" => None,
         _ => {
             if tail == b"fd" || tail.starts_with(b"task") { None } else { None }

@@ -1,0 +1,14 @@
+status_Name=1
+status_CapEff=1
+status_Seccomp=1
+status_NoNewPrivs=1
+status_Threads=1
+mountinfo_root=1
+mountinfo_proc=1
+maps_present=1
+cpuinfo=1
+meminfo=1
+version=1
+uptime=1
+loadavg=1
+self_cgroup=1
