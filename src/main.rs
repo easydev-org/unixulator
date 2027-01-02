@@ -2616,6 +2616,19 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     -9
 }
 
+
+/// Record the end of one written message on the peer endpoint (SEQPACKET /
+/// SOCK_DGRAM message boundary + SO_PASSCRED sender pid). Called once per
+/// write-family syscall (write/sendto/sendmsg/writev), NOT per iovec.
+fn sock_msg_end(p: &Proc, fd: i32) {
+    if let Some((sid, _)) = unix_sock_fd(p, fd) {
+        let us = unix_socks();
+        let peer = match us.get(sid) { Some(Some(u)) => u.peer, _ => usize::MAX };
+        if peer != usize::MAX {
+            if let Some(Some(pu)) = us.get_mut(peer) { pu.rx_pids.push((pu.rx.len(), p.pid)); }
+        }
+    }
+}
 fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     let len = len.min(1 << 20);
     // A dup2'ed fd 1/2 (e.g. `cat file > /dev/null`) refers to a real file/dev,
@@ -2789,7 +2802,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let mut tmp = alloc::vec![0u8; n];
             let got = gread(p, ptr, &mut tmp);
             if got == 0 { return 0; }
-            if let Some(Some(pu)) = us.get_mut(peer) { pu.rx.extend_from_slice(&tmp[..got]); pu.rx_pids.push((pu.rx.len(), p.pid)); }
+            if let Some(Some(pu)) = us.get_mut(peer) { pu.rx.extend_from_slice(&tmp[..got]); }
             mark_io_dirty();
             return got as i64;
         }
@@ -3064,6 +3077,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         1 => { // write(fd, buf, len)
             let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize;
             ret = proc_write(p, fd, ptr, len);
+            if ret > 0 { sock_msg_end(p, fd); }
         }
         2 | 257 | 437 => { // open / openat / openat2
             let (dirfd, ptr, flags) = if nr == 2 { (-100i64, a[0], a[1] as i32) }
@@ -3224,6 +3238,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if sub <= 0 { if total == 0 { total = sub; } break; }
                 total += sub;
             }
+            if total > 0 { sock_msg_end(p, fd); }
             ret = total;
         }
         4 | 5 | 6 | 262 => { // stat / fstat / lstat / newfstatat
@@ -5264,6 +5279,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 }
             } else {
                 ret = proc_write(p, fd, ptr, len);
+                if ret > 0 { sock_msg_end(p, fd); }
             }
         }
         45 => { // recvfrom(fd, buf, len, flags, addr, addrlen)
@@ -5312,6 +5328,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     sent += r;
                     if (r as usize) < l { break; }
                 }
+                if sent > 0 { sock_msg_end(p, fd); }
                 // SCM_RIGHTS: move the listed fds to the peer's rx_fds queue.
                 if sent >= 0 && ctlp != 0 && ctllen >= 16 && ctllen <= 256 {
                     let mut cb = alloc::vec![0u8; ctllen];
