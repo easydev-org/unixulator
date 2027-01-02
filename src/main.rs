@@ -6466,6 +6466,46 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         308 => { // setns(fd, nstype): only /proc/<pid>/ns/* fds are handled; accept self
             ret = 0;
         }
+        122 => { // setfsuid: report current (accept)
+            ret = p.uid as i64;
+        }
+        123 => { // setfsgid
+            ret = p.gid as i64;
+        }
+        324 => { // membarrier: single address space, no-op
+            ret = 0;
+        }
+        325 => { // mlock2: in-memory, accept
+            ret = 0;
+        }
+        462 => { // mseal: accept
+            ret = 0;
+        }
+        159 => { // adjtimex: no-op (no NTP)
+            ret = 0;
+        }
+        305 => { // clock_adjtime: no-op
+            ret = 0;
+        }
+        312 => { // kcmp: same process
+            ret = 0;
+        }
+        441 => { // epoll_pwait2: report no events (callers fall back / poll)
+            ret = 0;
+        }
+        278 => { // vmsplice(fd, iov, nr_segs, flags): write iovec bytes to the pipe
+            let fd = a[0] as i32; let iov = a[1]; let cnt = (a[2] as usize).min(64);
+            let mut total = 0i64;
+            for i in 0..cnt {
+                let mut b = [0u8; 16];
+                if gread(p, iov + (i * 16) as u64, &mut b) < 16 { break; }
+                let base = rd64(&b, 0); let len = rd64(&b, 8) as usize;
+                let r = proc_write(p, fd, base, len);
+                if r <= 0 { break; }
+                total += r;
+            }
+            ret = total;
+        }
         317 => { // seccomp(operation, flags, args)
             let op = a[0] as u32;
             match op {

@@ -1,0 +1,6 @@
+setfsuid_self=1
+setfsgid_self=1
+membarrier=1
+mlock2=1
+kcmp_self=1
+epoll_pwait2=1

@@ -1,2 +1,2 @@
-syscall gate: table=385 arms=255 unhandled_real=130
+syscall gate: table=385 arms=264 unhandled_real=121
 SYSCALL_GATE_PASS
