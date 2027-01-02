@@ -4,8 +4,8 @@ version = 4
 
 [[package]]
 name = "easy-abi"
-version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#46f5e799adf1e9a9fe305cf74cb9f4f76f49b792"
+version = "0.0.1"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#6bc2983e50de42746e531cc824c51f85c4d51a1c"
 
 [[package]]
 name = "easy-abirt"
@@ -34,8 +34,8 @@ dependencies = [
 
 [[package]]
 name = "easyrt"
-version = "0.1.0"
-source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#46f5e799adf1e9a9fe305cf74cb9f4f76f49b792"
+version = "0.0.1"
+source = "git+https://github.com/easydev-org/easy-os-kernel.git?branch=main#6bc2983e50de42746e531cc824c51f85c4d51a1c"
 dependencies = [
  "easy-abi",
 ]
