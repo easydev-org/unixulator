@@ -1013,6 +1013,7 @@ struct Proc {
     mmap_next: Shared<u64>,
     fs_base: u64,
     fds: Shared<ux_unix::fd::FdTable<Fd>>,
+    closed012: u8,             // bitmask: fd 0/1/2 explicitly closed (absent != closed)
     exited: bool,
     exit_code: i32,
     parent_pid: u64,
@@ -1792,7 +1793,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let mut p = Proc {
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: Shared::new(Vec::new()),
         brk_base: 0, brk_cur: Shared::new(0), mmap_next: Shared::new(0x7000_0000_0000), fs_base: 0,
-        fds: Shared::new(ux_unix::fd::FdTable::new()), exited: false, exit_code: 0, parent_pid: 0,
+        fds: Shared::new(ux_unix::fd::FdTable::new()), closed012: 0, exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(), open_key: BTreeMap::new(), mnt_ns: Shared::new(MntNs::new()), ns_flags: 0, seccomp_mode: 0, seccomp_filters: 0, cap_permitted: 0x0000_01ff_ffff_ffff, cap_effective: 0x0000_01ff_ffff_ffff, sig_mask: 0, pid_ns: 0, pending_pid_ns: 0, net_ns: 0, pending_net_ns: 0, uts: Shared::new((b"easyos".to_vec(), b"(none)".to_vec())), fd_written: alloc::collections::BTreeSet::new(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
@@ -2413,6 +2414,7 @@ fn close_all_fds(p: &mut Proc) {
 }
 
 fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
+    if fd >= 0 && fd <= 2 && p.closed012 & (1 << fd) != 0 && p.fds.get(fd).is_none() { return -9; }
     if (fd == 0 && !p.fds.get(fd).is_some()) || p.fds.get(fd).map(|f| f.is_dev == 23 && f.file == 0).unwrap_or(false) {
         let st = stdin_buf();
         let n = core::cmp::min(len, st.len());
@@ -2586,7 +2588,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
                 let mut hb = [0u8; 160];
                 let hl = core::cmp::min(n, 160);
                 if let Some(Some(u)) = us.get(sid) { hb[..hl].copy_from_slice(&u.rx[..hl]); }
-                console(b" h="); for i in 0..hl { hex(hb[i] as u64); }
+                console(b" h="); for i in 0..hl { console(b" "); hex(hb[i] as u64); }
                 console(b"\n");
             }
             let mut tmp = alloc::vec![0u8; n];
@@ -2709,6 +2711,7 @@ fn sock_msg_end(p: &Proc, fd: i32) {
     }
 }
 fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
+    if fd >= 0 && fd <= 2 && p.closed012 & (1 << fd) != 0 && p.fds.get(fd).is_none() { return -9; }
     let len = len.min(1 << 20);
     // A dup2'ed fd 1/2 (e.g. `cat file > /dev/null`) refers to a real file/dev,
     // not the console.
@@ -3238,9 +3241,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         };
                         if shm_id != usize::MAX { is_dev = 14; } else { shm_id = 0; }
                     }
-                    // allocate lowest free fd >= 3
-                    let mut fd = 3i32;
+                    // allocate lowest free fd >= 0 (a slot 0/1/2 that was
+                    // explicitly closed is reusable)
+                    let mut fd = 0i32;
+                    while fd <= 2 && p.closed012 & (1 << fd) == 0 { fd += 1; }
+                    if fd > 2 { fd = 3; }
                     while p.fds.get(fd).is_some() { fd += 1; }
+                    if fd <= 2 { p.closed012 &= !(1 << fd); }
                     let file_field = if is_dev == 14 { shm_id } else { file };
                     fd_put(&mut p.fds, fd, Fd { file: file_field, pos: 0, is_dir, is_dev, flags: (flags as u32) & (0x3 | 0x400 | 0x800 | 0x1000 | 0x4000 | 0x40000 | 0x80000 | 0x200000) });
                     ret = fd as i64;
@@ -3250,7 +3257,15 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         3 => { // close
             let fd = a[0] as i32;
-            if fd <= 2 { ret = 0; }
+            if fd >= 0 && fd <= 2 {
+                // 0/1/2 are implicit console descriptors when absent. A real
+                // close() must make them absent so the next open/dup2 reuses
+                // the slot (ash does close(0); open("/dev/null", O_RDONLY)).
+                p.fds.close(fd);
+                p.open_key.remove(&fd);
+                p.closed012 |= 1 << fd;
+                ret = 0;
+            }
             else if close_fd(p, fd) { ret = 0; } else { ret = -9; }
         }
         8 => { // lseek(fd, off, whence)
@@ -3378,9 +3393,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let mut b = [0u8; 16];
                 if gread(p, iov + (i * 16) as u64, &mut b) < 16 { break; }
                 let base = rd64(&b, 0); let len = rd64(&b, 8);
+                // Zero-length iovecs are legal (musl's __stdio_write passes an
+                // empty first iov): skip them instead of treating them as EOF.
+                if len == 0 { continue; }
                 let sub = proc_write(p, fd, base, len as usize);
-                if sub <= 0 { if total == 0 { total = sub; } break; }
+                if sub < 0 { if total == 0 { total = sub; } break; }
                 total += sub;
+                if (sub as u64) < len { break; }
             }
             if total > 0 { sock_msg_end(p, fd); }
             ret = total;
@@ -4030,7 +4049,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 inc_pipe_end(&f);
                 let ok = ensure_open_key(p, old);
                 p.open_key.insert(new, ok);
-                fd_put(&mut p.fds, new, f); ret = new as i64;
+                fd_put(&mut p.fds, new, f);
+                if new <= 2 { p.closed012 &= !(1 << new); }
+                ret = new as i64;
             } else if old <= 2 {
                 // dup2 of a console fd (0/1/2 are implicit, absent from the fd
                 // map): save a console copy at `new` (is_dev 23, file=old) so a
@@ -4424,7 +4445,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if sig != 0 { p.sig.pending.push(sig); }
             ret = 0;
         }
-        130 => { e::sleep(5); ret = -4; } // rt_sigsuspend
+        130 => { // rt_sigsuspend(set*, sigsetsize): temporarily replace the
+                 // signal mask with `set` and sleep until a signal is caught.
+            // The main loop calls deliver_pending_signal after do_syscall,
+            // which invokes the handler when a pending signal is unblocked.
+            if a[0] != 0 { let mut b = [0u8; 8]; gread(p, a[0], &mut b); p.sig_mask = u64::from_le_bytes(b); }
+            // If a signal is already pending and unblocked, return EINTR right
+            // away (deliver_pending_signal runs after this).
+            let mask = p.sig_mask;
+            let has = p.sig.pending.iter().any(|&sg| sg == 9 || (mask >> ((sg.wrapping_sub(1)) & 63)) & 1 == 0);
+            if !has { e::sleep(2); }
+            ret = -4;
+        }
         34 => { ret = 0; } // pause
         62 => { // kill(pid, sig): self or own pid; threads of same process get it
             let sig = a[1] as u32;
@@ -8729,7 +8761,11 @@ fn deliver_pending_signal(procs: &mut Vec<Proc>, idx: usize, wregs: &mut [u64; 5
         if let Some(pos) = pos {
             let sig = procs[idx].sig.pending.remove(pos);
             if sig == 9 { procs[idx].exited = true; procs[idx].exit_code = -9; }
-            else if sig == 17 || sig == 23 || sig == 28 || sig == 18 { /* default: ignore */ }
+            // Signals whose default action is "ignore" (SIGCHLD/SIGURG/SIGWINCH/
+            // SIGCONT) still run an installed handler; only skip when there is
+            // no handler.
+            else if (sig == 17 || sig == 23 || sig == 28 || sig == 18)
+                && procs[idx].sig.handlers.get(&sig).map(|&h| h <= 1).unwrap_or(true) { /* default: ignore */ }
             else if let Some(&h) = procs[idx].sig.handlers.get(&sig) {
                 if h == 1 { /* SIG_IGN */ }
                 else if h == 0 {
@@ -9493,7 +9529,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64,
     let mut t = Proc {
         pid, tid, vspace: parent.vspace, pages: parent.pages.clone_shallow(), huge: parent.huge.clone_shallow(),
         vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur.clone_shallow(),
-        mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
+        mmap_next: parent.mmap_next.clone_shallow(), fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(), closed012: parent.closed012,
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
         wait_for: None, wait_id: false, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, sig_mask: parent.sig_mask, pid_ns: parent.pid_ns, pending_pid_ns: 0, net_ns: parent.net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
@@ -9535,7 +9571,7 @@ fn do_fork_settid(parent: &mut Proc, parent_w: &[u64; 52], child_rsp: u64, cctid
     let mut child = Proc {
         pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: Shared::new(*parent.brk_cur), mmap_next: Shared::new(*parent.mmap_next),
-        fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), exited: false, exit_code: 0,
+        fs_base: parent.fs_base, fds: Shared::new(fork_copy_fds(&parent.fds)), closed012: parent.closed012, exited: false, exit_code: 0,
         parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_id: false, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(), open_key: parent.open_key.clone(), mnt_ns: parent.mnt_ns.clone_shallow(), ns_flags: parent.ns_flags, seccomp_mode: parent.seccomp_mode, seccomp_filters: parent.seccomp_filters, cap_permitted: parent.cap_permitted, cap_effective: parent.cap_effective, sig_mask: parent.sig_mask, pid_ns: child_pid_ns, pending_pid_ns: 0, net_ns: child_net_ns, pending_net_ns: 0, uts: parent.uts.clone_shallow(), fd_written: parent.fd_written.clone(),
         pending_pipe: None, pending_pipe_reply: None, pending_pipe_nr: 0, pending_pipe_args: [0; 6],
         pending_epoll: None,

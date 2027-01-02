@@ -1303,8 +1303,13 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     for d in [b"/run/udev/tags".as_slice(), b"/run/udev/tags/seat"] { mkdir(v, d); }
     dfile(v, b"/run/udev/tags/seat/c226:0", b"");
     dfile(v, b"/run/udev/tags/seat/c226:128", b"");
-    // /dev/dri nodes
-    for d in [b"/dev".as_slice(), b"/dev/dri"] { mkdir(v, d); }
+    // /dev/dri nodes + the standard virtual devices (fs_open synthesises them
+    // by path; the nodes must exist for stat/open/ls: musl's sh redirects
+    // 2>/dev/null on background jobs and Xorg/i3 probe /dev/null).
+    for d in [b"/dev".as_slice(), b"/dev/dri", b"/dev/shm", b"/dev/pts", b"/dev/input"] { mkdir(v, d); }
+    for f in [b"/dev/null".as_slice(), b"/dev/zero", b"/dev/urandom", b"/dev/fb0", b"/dev/kmsg"] {
+        v.create_upper(f, KIND_FILE, Vec::new(), 0o100666);
+    }
     mkfile(v, b"/dev/dri/card0", b"");
     mkfile(v, b"/dev/dri/renderD128", b"");
     // Virtual evdev input devices consumed by the guest's Xorg evdev driver.
