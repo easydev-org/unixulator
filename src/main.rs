@@ -2156,6 +2156,7 @@ struct UnixSock {
     bound_path: Vec<u8>,        // endpoint: getsockname path
     pending: Vec<usize>,        // listener: pending peer sock ids
     rx_fds: Vec<Fd>,            // SCM_RIGHTS fds pending delivery to this endpoint
+    rx_fds_at: Vec<(usize, Vec<Fd>)>, // (rx end offset of the message, fds attached to it)
     ns: u32,                    // network namespace id (P1.6)
     rd_shut: bool,              // shutdown(SHUT_RD): reads return EOF
     wr_shut: bool,              // shutdown(SHUT_WR): writes fail EPIPE, peer reads EOF
@@ -2168,7 +2169,7 @@ fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
 }
 fn unix_new(kind: u8) -> usize {
     let us = unix_socks();
-    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new(), ns: 0, rd_shut: false, wr_shut: false, passcred: false, rx_pids: Vec::new() }));
+    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new(), rx_fds: Vec::new(), rx_fds_at: Vec::new(), ns: 0, rd_shut: false, wr_shut: false, passcred: false, rx_pids: Vec::new() }));
     us.len() - 1
 }
 /// Extract the socket address key from a sockaddr_un: pathname sockets are
@@ -2210,6 +2211,8 @@ fn sock_close(sid: usize) {
         if u.refs > 1 { u.refs -= 1; return; }
     }
     let u = match us[sid].take() { Some(x) => x, None => return };
+    for f in u.rx_fds.iter() { close_fd_entry(f); }
+    for (_, v) in u.rx_fds_at.iter() { for f in v.iter() { close_fd_entry(f); } }
     if u.kind == 1 {
         // wake the peer (EOF on read, EPIPE on write)
         if u.peer != usize::MAX {
@@ -5323,11 +5326,23 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                             let n = (clen - 16) / 4;
                             let peer = unix_sock_fd(p, fd).and_then(|(sid, _)| unix_socks().get(sid).and_then(|x| x.as_ref()).map(|u| u.peer));
                             if let Some(peer) = peer {
+                                let mut attached: Vec<Fd> = Vec::new();
                                 for k in 0..n {
                                     let fno = i32::from_le_bytes([cb[off+16+k*4],cb[off+17+k*4],cb[off+18+k*4],cb[off+19+k*4]]);
                                     if let Some(f) = p.fds.get(fno).cloned() {
                                         inc_pipe_end(&f);
-                                        if let Some(Some(pu)) = unix_socks().get_mut(peer) { pu.rx_fds.push(f); }
+                                        attached.push(f);
+                                    }
+                                }
+                                if !attached.is_empty() {
+                                    if let Some(Some(pu)) = unix_socks().get_mut(peer) {
+                                        let end = pu.rx.len();
+                                        if let Some(last) = pu.rx_fds_at.last_mut() {
+                                            if last.0 == end { last.1.extend(attached); }
+                                            else { pu.rx_fds_at.push((end, attached)); }
+                                        } else {
+                                            pu.rx_fds_at.push((end, attached));
+                                        }
                                     }
                                 }
                             }
@@ -5358,7 +5373,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some(sid) = unix_sock_fd(p, fd).map(|(s, _)| s) {
                         let us = unix_socks();
                         if let Some(Some(u)) = us.get(sid) {
-                            if let Some(&(end, _)) = u.rx_pids.last() { msg_len = end; }
+                            if let Some(&(end, _)) = u.rx_pids.first() { msg_len = end; }
                             else if !u.rx.is_empty() { msg_len = u.rx.len(); }
                         }
                     }
@@ -5391,14 +5406,29 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                             if let Some(Some(u)) = unix_socks().get_mut(sid) {
                                 passcred = u.passcred;
                                 let maxn = (ctllen - 16) / 4;
-                                // FIFO delivery order: Chromium's zygote fork request
-                                // relies on fds[0] being the PID-oracle socket.
-                                let take = core::cmp::min(maxn, u.rx_fds.len());
-                                fds.extend(u.rx_fds.drain(..take));
-                                if passcred && !u.rx_pids.is_empty() {
-                                    sender_pid = Some(u.rx_pids[u.rx_pids.len() - 1].1);
-                                    u.rx_pids.clear();
+                                // Consumed `got` bytes from the front of rx: shift the
+                                // recorded message/fd offsets and deliver the fds of the
+                                // message that just ended at offset 0.
+                                let g = if got > 0 { got as usize } else { 0 };
+                                if g > 0 {
+                                    let mut np: Vec<(usize, u64)> = Vec::new();
+                                    for (e, pid) in u.rx_pids.drain(..) {
+                                        if e > g { np.push((e - g, pid)); }
+                                        else if e == g { /* message consumed: keep its pid for sender_pid */ sender_pid = Some(pid); }
+                                    }
+                                    u.rx_pids = np;
+                                    let mut nf: Vec<(usize, Vec<Fd>)> = Vec::new();
+                                    for (e, v) in u.rx_fds_at.drain(..) {
+                                        if e > g { nf.push((e - g, v)); }
+                                        else if e == g { fds.extend(v); }
+                                        else { for f in v { close_fd_entry(&f); } }
+                                    }
+                                    u.rx_fds_at = nf;
                                 }
+                                if passcred && sender_pid.is_none() && !u.rx_pids.is_empty() {
+                                    sender_pid = Some(u.rx_pids[0].1);
+                                }
+                                if fds.len() > maxn { fds.truncate(maxn); }
                             }
                             let mut cbuf: Vec<u8> = Vec::new();
                             if !fds.is_empty() {
