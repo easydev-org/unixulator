@@ -6262,17 +6262,20 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
             ret = 0;
         }
-        99 => { // sysinfo(info*): uptime, totals, free/total RAM (basic)
+        99 => { // sysinfo(info*): struct sysinfo (x86_64): uptime@0, loads@8, totalram@32,
+               // freeram@40, sharedram@48, bufferram@56, totalswap@64, freeswap@72,
+               // procs@80(u16), pad@82, totalhigh@84, freehigh@92, mem_unit@100(u32)
             if a[0] != 0 {
                 let mut b = [0u8; 112];
                 let now_s = mono_ns() / 1_000_000_000;
                 b[0..8].copy_from_slice(&now_s.to_le_bytes()); // uptime
-                let totalram: u64 = 1024 * 1024 * 1024 / 1024; // in mem_units (KiB)
+                const MEM_UNIT: u64 = 4096;
+                let totalram: u64 = (3u64 * 1024 * 1024 * 1024) / MEM_UNIT; // 3 GiB in mem_units
                 let freeram: u64 = totalram / 2;
                 b[32..40].copy_from_slice(&totalram.to_le_bytes());
                 b[40..48].copy_from_slice(&freeram.to_le_bytes());
-                b[48..50].copy_from_slice(&1u16.to_le_bytes()); // procs-ish? keep 1
-                b[72..76].copy_from_slice(&4096u32.to_le_bytes()); // mem_unit (bytes)
+                b[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
+                b[104..108].copy_from_slice(&(MEM_UNIT as u32).to_le_bytes()); // mem_unit (bytes) at offset 104
                 gwrite(p, a[0], &b);
             }
             ret = 0;
